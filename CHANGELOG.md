@@ -11,6 +11,133 @@ the two *frozen* wire-contract tags that the analyser emits — `effect-ir/v2`
 frozen contract is called out in the entry that makes it; the contract tags move
 only on a breaking shape change, not on every module release.
 
+## [v0.8.1] - 2026-11-28
+
+A security-review hardening release. A second review closes its silent-miss
+findings — the cases where a real effect could go unreported — across the
+binder, the egress grammar, the bash and PowerShell frontends, the `--lang
+auto` join, batch mode and the knowledge base; the policy package turns
+fail-closed over effect kinds; CI pins every third-party action to a full
+commit SHA; and the regression suites move into an external `tests/` tree.
+The frozen contract tags stay at `effect-ir/v2` and `flowsh/v3`.
+
+### Added
+
+- **The report join `api.LubReports`.** Returns the least upper bound of two
+  reports of the same input analysed under different dialects: the first
+  report's presentation with the union of both effect sets, either report's
+  ⊤/conservative flags, and a score recomputed over the union so it is never
+  lower than either (`api/api.go`, `internal/analysis/auto_lub.go`). It is
+  the join a dialect-sniffing caller applies when both dialects cover the
+  input, so the sniffed presentation can never weaken the verdict.
+- **Knowledge-base `valueFrom: matched`.** A `positional` parameter may now
+  target the word it was matched by — the subcommand alias itself, so
+  `npm test` reports `CodeExec|Direct|[{test}]` for the alias rather than
+  treating `test` as an operand after it. The loader accepts the new value
+  source only on `positional` parameters and rejects it on flags and `self`
+  parameters (`kb/schema.go`); the schema stays at `effect-kb/v4`, and
+  `specs/domains/knowledge-base.md` and `docs/kb-howto.md` record the
+  contract.
+
+### Changed
+
+- **The policy package is fail-closed over effect kinds.** `policy.Config`
+  gains a `Default` action applied to every reported effect kind without an
+  `Effects` entry, and its zero value is Deny, so `Config{}` never allows a
+  covered report: an effect kind is permitted only by an explicit `Effects`
+  Allow or an explicitly configured `Default` (`policy/policy.go`). A
+  configuration that relied on the empty `Effects` map matching nothing must
+  now list the kinds it permits as `Allow`, or set `Default: Review` or
+  `Default: Allow` for a less restrictive baseline; an explicit
+  `Default: Allow` still leaves unknown and conservative analysis at Review
+  or Deny. An `effect:<Kind>` match now also names a `Default` denial for a
+  kind without an entry (`specs/domains/policy.md`, `docs/embedding.md`).
+- **CI pins every third-party action to a full commit SHA.** Every `uses:`
+  reference in the CI and release workflows names a 40-hex commit SHA with
+  the version in a trailing comment (`actions/checkout` v4.4.0,
+  `actions/setup-go` v5.6.0), a workflow-side guard step rejects any
+  reference that is not a full SHA, and a Go test in `tests/cli` enforces
+  the same invariant, so a moved upstream tag cannot run under a job holding
+  `contents: write`, `id-token: write` or `attestations: write`
+  (`.github/workflows/ci.yml`, `.github/workflows/release.yml`,
+  `tests/cli/ci_invariants_test.go`).
+- **Go 1.27.4.** The `go.mod` directive moves from `1.27` to the 1.27.4
+  security patch, which CI installs exactly through `go-version-file`; the
+  `CONTRIBUTING.md` version quote moves with it.
+- **The regression suites move into `tests/`.** The per-package regression
+  and pin suites leave the source packages for external test packages under
+  `tests/` (`analysis`, `bind`, `cli`, `engine`, `kb`, `policy`, `bash`,
+  `ps`), leaving only same-package unit tests that need unexported access.
+  The review-oriented names stand on their own behaviour pins:
+  `bind/review_fixes.go` becomes `bind/binding_corrections.go`,
+  `front/bash/review_b.go` becomes `front/bash/interp_extensions.go`, the
+  `security_review_*` corpus files become `hardening_*`, and the
+  finding-number annotations come out of comments and test names. The
+  unused race-detector constants are gone and the race-budget rationale
+  lives in `parseBudgetMicros` (`front/ps/budget_race.go`).
+
+### Fixed
+
+- **Silent-miss findings closed across the analysis stack.** Each of these
+  could report nothing — or less than the program implies — where a real
+  effect was present:
+  - **Binder and egress grammar.** socat's address options and unmodelled
+    address types no longer drop the egress the address implies; obfuscated
+    IPv4 spellings (`0x7f000001`, `2130706433`) and the Win32
+    extended-length UNC introducers (`\\?\UNC\host\share`,
+    `//?/UNC/host/share`) resolve to their host shapes; `scp`'s multi-source
+    uploads pair every source with the destination; and `ssh -o` directives
+    model what they carry — `IdentityFile`, `CertificateFile` and
+    `IdentityAgent` report the credential access `-i` does,
+    `SendEnv`/`SetEnv` forward the named environment to the server, and
+    `RemoteCommand` is the exec channel (`bind/binding_corrections.go`,
+    `bind/runner.go`, `engine/hostshape.go`).
+  - **Unbounded targets escalate.** An effect whose target is unbounded now
+    carries the canonical `CodeExec`-over-⊤ beside the named effect, so a
+    report never states a specific effect and a ⊤ without its corresponding
+    sink (`internal/analysis/analyze.go`).
+  - **Bash frontend.** The interpreter tracks the working directory — `cd`,
+    `pushd`, `popd` with `CDPATH` candidates, and `env -C` — and resolves or
+    degrades later relative paths against it; a bare `exec` redirection
+    (`exec 3<file`, `exec 3<>/dev/tcp/host/port`) persists for the commands
+    that follow, and a socket fd is remembered so the upload through it
+    pairs; `coproc` records the egress its command implies; `unset -f`
+    removes a declared function from the executable table, so
+    `curl() { :; }; unset -f curl; curl …` no longer calls the dead body;
+    `unalias` and `shopt -u expand_aliases` stop an alias from rewriting
+    later command words; and `shopt nocasematch` and `lastpipe` decide which
+    case arm runs and whether the last pipeline stage's assignments survive
+    (`front/bash/exec.go`, `front/bash/builtins.go`,
+    `front/bash/interp_extensions.go`).
+  - **PowerShell frontend.** The parser and the cmdlet models gain parameter
+    abbreviations, environment reads, remote writes, persistence payloads
+    and `RunLevel` escalation (`front/ps/parse.go`, `front/ps/lower.go`,
+    `front/ps/aliases.go`, `front/ps/wordeval.go`).
+  - **`--lang auto` joins both dialect reports.** The text is always
+    analysed under the sniffed dialect *and* the alternate shell dialect;
+    when both reports are covered the verdict is their least upper bound
+    through `api.LubReports`, so a covered-but-weaker sniffed report can no
+    longer hide a stronger one, and when neither covers, the
+    ⊤/conservative degradation carries the canonical `CodeExec`-over-⊤
+    effect beside the flags (`cmd/flowsh/main.go`, `specs/domains/cli.md`).
+  - **Batch mode tracks state across lines.** A line that changes the
+    working directory (`cd`, `pushd`, `popd`, `CDPATH`) degrades the
+    relative paths of later lines instead of resolving them against the
+    original directory; a line whose report marks a write as secret-bearing
+    (`cp /etc/shadow /tmp/s`, `ln -s /etc/shadow /tmp/s`) stages the path,
+    so a later line's read of it pairs with the staged secret; and the
+    assignment recogniser now also matches the parameter-expansion forms
+    (`${T:=word}`, `${T=word}`) (`cmd/flowsh/main.go`).
+  - **Knowledge base.** Effect-row updates across sixteen documents — the
+    package managers, toolchains, network, build and security tools among
+    them — add the subcommand, flag and value shapes the findings turned on.
+- **Corpus coverage for the findings.** Seven new hardening corpus documents
+  (bash taint/secret/stdin, binder/egress grammar, knowledge-base rows,
+  PowerShell, with POSIX and JavaScript copies of the bash-b bundle) and
+  widened name-resolution pins grow the corpus from 460 to 674 cases; the
+  latency baseline is re-pinned at 674 with `recallMisses` still 0 and all
+  latency thresholds unchanged.
+
 ## [v0.8.0] - 2026-11-08
 
 A JavaScript-precision release. The bounded JavaScript frontend stops treating
@@ -680,6 +807,8 @@ below.
   too coarse to observe the deadline, and widened the repeated-statement source
   so the timeout-to-⊤ path stays covered everywhere (ADR-0013).
 
+[v0.8.1]: https://github.com/v0lka/flowsh/compare/v0.8.0...v0.8.1
+[v0.8.0]: https://github.com/v0lka/flowsh/compare/v0.7.0...v0.8.0
 [v0.7.0]: https://github.com/v0lka/flowsh/compare/v0.6.0...v0.7.0
 [v0.6.0]: https://github.com/v0lka/flowsh/compare/v0.5.0...v0.6.0
 [v0.5.0]: https://github.com/v0lka/flowsh/compare/v0.4.0...v0.5.0
