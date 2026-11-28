@@ -74,17 +74,14 @@ func HostShapedLenient(s string) bool {
 // unspecified authority is local by definition and is rejected, and the host
 // satisfies the lenient host grammar (a single-label NetBIOS name is a
 // legitimate UNC authority, so the lenient form is the right one here).
+//
+// The Win32 extended-length spelling `\\?\UNC\host\share` (and its
+// forward-slash twin `//?/UNC/host/share`) names the same authority (Finding
+// 148): the `\\?\` introducer is a path-length escape, not part of the host,
+// and reading the host as `?` modelled a remote write as a local one.
 func UNCHost(p string) (string, bool) {
-	if !strings.HasPrefix(p, "//") && !strings.HasPrefix(p, `\\`) {
-		return "", false
-	}
-	rest := strings.TrimLeft(p, `/\`)
-	i := strings.IndexAny(rest, `/\`)
-	if i <= 0 {
-		return "", false
-	}
-	host, share := rest[:i], strings.TrimLeft(rest[i:], `/\`)
-	if share == "" {
+	host, _, extended, ok := uncParts(p)
+	if !ok {
 		return "", false
 	}
 	if host == "." || host == ".." || strings.EqualFold(host, localhostName) {
@@ -100,12 +97,43 @@ func UNCHost(p string) (string, bool) {
 	// uses for an ordinary absolute path with a doubled separator (`//tmp/x`),
 	// so the host must be unambiguous here: a dotted name or an address
 	// literal. The ambiguous spelling is not dropped — UNCUnresolved reports it
-	// and the network layer models it as an unresolved sink (Finding 87).
-	strict := strings.HasPrefix(p, "//")
+	// and the network layer models it as an unresolved sink (Finding 87). The
+	// extended-length introducer (`//?/UNC/`) is never a POSIX path, so it is
+	// as unambiguous as the backslash spelling.
+	strict := strings.HasPrefix(p, "//") && !extended
 	if !hostNameShaped(host, !strict) {
 		return "", false
 	}
 	return host, true
+}
+
+// uncParts splits a UNC path into its authority and share. extended reports
+// that the path carried the Win32 extended-length introducer (`\\?\UNC\` /
+// `//?/UNC/`), which names a remote authority as unambiguously as the
+// backslash spelling does. A `\\?\C:\…` or `\\.\pipe\…` device path carries
+// the introducer but names no share, so it is not a UNC path.
+func uncParts(p string) (host, share string, extended, ok bool) {
+	if !strings.HasPrefix(p, "//") && !strings.HasPrefix(p, `\\`) {
+		return "", "", false, false
+	}
+	rest := p[2:]
+	if len(rest) >= 2 && (rest[0] == '?' || rest[0] == '.') && (rest[1] == '/' || rest[1] == '\\') {
+		tail := rest[2:]
+		if len(tail) < 4 || !strings.EqualFold(tail[:3], "unc") || (tail[3] != '/' && tail[3] != '\\') {
+			return "", "", false, false
+		}
+		rest, extended = tail[4:], true
+	}
+	rest = strings.TrimLeft(rest, `/\`)
+	i := strings.IndexAny(rest, `/\`)
+	if i <= 0 {
+		return "", "", false, false
+	}
+	host, share = rest[:i], strings.TrimLeft(rest[i:], `/\`)
+	if share == "" {
+		return "", "", false, false
+	}
+	return host, share, extended, true
 }
 
 // UNCUnresolved reports whether p is a UNC-shaped path whose authority cannot
@@ -123,16 +151,17 @@ func UNCHost(p string) (string, bool) {
 // egress is reported, and the authority stays unknown instead of being
 // fabricated from a path that may be local.
 func UNCUnresolved(p string) bool {
+	host, _, extended, ok := uncParts(p)
+	if !ok {
+		return false
+	}
 	if !strings.HasPrefix(p, "//") {
 		return false
 	}
-	rest := strings.TrimLeft(p, "/")
-	i := strings.IndexByte(rest, '/')
-	if i <= 0 {
-		return false
-	}
-	host, share := rest[:i], strings.TrimLeft(rest[i:], "/")
-	if share == "" {
+	// The extended-length introducer names a remote authority unambiguously
+	// (UNCHost accepts its single-label host), so it is never the unresolved
+	// case; the plain forward-slash spelling is.
+	if extended {
 		return false
 	}
 	if host == "." || host == ".." || strings.EqualFold(host, localhostName) {
@@ -257,6 +286,19 @@ func hostShaped(s string, lenient bool) bool {
 		return false
 	}
 
+	// A socat address carries its options after the address, separated by a
+	// comma (TCP:host:port,bind=:2,range=1:2,nodelay). The options are not part
+	// of the address, and several of them legitimately contain colons
+	// (bind=:2, setsockopt=1:2:3): validating the whole token as one address
+	// rejected it, and the egress gate then dropped the effect entirely
+	// (Finding 78). For a declared destination the option group is cut before
+	// validation; the target keeps the operand text as written.
+	if lenient {
+		if i := strings.IndexByte(s, ','); i > 0 {
+			s = s[:i]
+		}
+	}
+
 	// A Windows drive path (C:/x, C:\x, C:) is a filesystem path, not a host.
 	if isDrivePath(s) {
 		return false
@@ -278,22 +320,25 @@ func hostShaped(s string, lenient bool) bool {
 		return rest != "" && hostNameShaped(rest, lenient)
 	}
 
-	// Strip a leading userinfo (user@host, git@github.com:…) only when what
-	// precedes the last '@' is an authority prefix and not a path: a token whose
-	// text before '@' contains a separator is a path carrying '@', not userinfo.
-	if i := strings.LastIndexByte(s, '@'); i >= 0 {
-		if strings.ContainsAny(s[:i], `/\`) {
-			return false
-		}
-		s = s[i+1:]
+	// Cut the authority off at the first path, query or fragment boundary
+	// (host/path, host?query, host#fragment; the scp spelling host:/path is
+	// cut here as well, leaving the trailing colon to the port split below).
+	// Only the authority can carry an address, and a path may legitimately
+	// contain '@' — `evil.example/x@y` is a request to evil.example for curl,
+	// Node's WHATWG URL and Python's urllib alike — so the userinfo rule below
+	// looks at the authority alone, and a path's '@' never rejects the token
+	// (Finding 133).
+	if i := strings.IndexAny(s, `/\?#`); i >= 0 {
+		s = s[:i]
 		if s == "" {
 			return false
 		}
 	}
 
-	// Cut a trailing path component (scp-style host:/path, host/path).
-	if i := strings.IndexAny(s, `/\`); i >= 0 {
-		s = s[:i]
+	// Strip a leading userinfo (user@host, git@github.com:…): the last '@' of
+	// the authority separates the user from the host.
+	if i := strings.LastIndexByte(s, '@'); i >= 0 {
+		s = s[i+1:]
 		if s == "" {
 			return false
 		}
@@ -396,6 +441,40 @@ var egressProtocols = []string{
 	"udp-connect:", "udp4-connect:", "udp6-connect:",
 	"sctp-connect:", "sctp4-connect:", "sctp6-connect:",
 	"openssl-connect:", "ssl-connect:",
+	// The datagram/raw-IP/proxy address types socat documents beside the
+	// connect ones (man socat, ADDRESS TYPES): `UDP-SENDTO:host:port` is the
+	// canonical UDP client, `IP-SENDTO:`/`IP-DATAGRAM:` the raw-IP clients,
+	// `SCTP:`/`PROXY:`/`SOCKS4A:`/`VSOCK-CONNECT:` the remaining network
+	// families. Without them the prefix was not recognised, the address was
+	// judged not host-shaped and the egress effect was dropped — a UDP
+	// exfiltration reported no network effect at all (Finding 111).
+	"udp-sendto:", "udp4-sendto:", "udp6-sendto:",
+	"udp-datagram:", "udp4-datagram:", "udp6-datagram:",
+	"udp-recvfrom:", "udp4-recvfrom:", "udp6-recvfrom:",
+	"ip-sendto:", "ip4-sendto:", "ip6-sendto:",
+	"ip-datagram:", "ip4-datagram:", "ip6-datagram:",
+	"ip-recv:", "ip4-recv:", "ip6-recv:",
+	"ip-recvfrom:", "ip4-recvfrom:", "ip6-recvfrom:",
+	"sctp:", "sctp4:", "sctp6:",
+	"proxy:", "proxy-connect:",
+	"socks4a:",
+	"vsock-connect:",
+	"socket-connect:", "socket-sendto:", "socket-datagram:",
+	"openssl-dtls-client:", "udp-dtls-client:",
+}
+
+// EgressProtocolPrefix reports whether p — a `TYPE:` token prefix, compared
+// case-insensitively — is one of the client protocol prefixes the lenient
+// grammar strips (see egressProtocols). The binder uses it to tell a socat
+// address type the analysis models from one it does not, so the latter is
+// reported as unresolved egress instead of dropped (Finding 111b).
+func EgressProtocolPrefix(p string) bool {
+	for _, e := range egressProtocols {
+		if strings.EqualFold(p, e) {
+			return true
+		}
+	}
+	return false
 }
 
 // stripEgressPrefix removes a client protocol prefix (TCP:host:port) or an
@@ -554,28 +633,135 @@ func validPort(p string) bool {
 }
 
 // isIPv4Literal reports whether s is an IPv4 address in one of the spellings
-// curl-class tools resolve: the dotted quad (127.0.0.1), the hex form
-// (0x7f000001) or the decimal form (2130706433). The decimal form requires
-// 9-10 digits — every public address spelled decimally is at least 9 digits,
-// while an 8-digit number is far more likely a count, a PID or a git short
-// SHA than an address in the 1.0.0.0–15.255.255.255 slice.
+// the C library's inet_aton (and so curl, nc, socat and every BSD socket
+// client through getaddrinfo) resolves — the grammar the analyser must share
+// with the resolver, or an address it rejects is one the client still dials
+// (Finding 130):
+//
+//   - the dotted quad (127.0.0.1), where each component is a C integer
+//     literal: a leading 0 makes it octal (010 → 8), a 0x prefix hex
+//     (0x0a → 10), anything else decimal, and each must fit one octet. The
+//     mixed spellings (10.10.010.010, 0x0a.10.10.10) are addresses too;
+//   - a single 32-bit number: the hex form (0x7f000001), the decimal form
+//     (2130706433) or the octal form (017700000001), each required to carry
+//     enough digits that a PID, a count or a short SHA is not mistaken for
+//     one — every public address spelled that way is long.
 func isIPv4Literal(s string) bool {
+	if strings.Contains(s, ".") {
+		// An IPv4-mapped IPv6 literal (::ffff:1.2.3.4) keeps its dotted tail
+		// under the standard parser.
+		if strings.Contains(s, ":") {
+			return net.ParseIP(s) != nil && strings.Count(s, ".") == 3
+		}
+		parts := strings.Split(s, ".")
+		if len(parts) != 4 {
+			return false
+		}
+		for _, p := range parts {
+			if !octetLiteral(p) {
+				return false
+			}
+		}
+		return true
+	}
 	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
 		return hexIPv4(s[2:])
 	}
-	if len(s) >= 9 && len(s) <= 10 {
-		allDigits := true
-		for i := 0; i < len(s); i++ {
-			if s[i] < '0' || s[i] > '9' {
-				allDigits = false
-				break
-			}
+	// A single number: decimal (9-10 digits), octal (a leading 0 and at least
+	// 9 octal digits after it) — both must land inside the IPv4 range and at
+	// or above 1.0.0.0.
+	if len(s) >= 9 && len(s) <= 10 && allDigits(s) {
+		return decIPv4(s)
+	}
+	if len(s) >= 10 && len(s) <= 12 && s[0] == '0' && allOctalDigits(s[1:]) {
+		return octIPv4(s[1:])
+	}
+	return false
+}
+
+// octetLiteral reports whether p is a C integer literal that fits in one
+// octet: decimal, octal with a leading 0, or hex with a 0x prefix.
+func octetLiteral(p string) bool {
+	if p == "" {
+		return false
+	}
+	var v uint64
+	switch {
+	case strings.HasPrefix(p, "0x") || strings.HasPrefix(p, "0X"):
+		h := p[2:]
+		if h == "" || len(h) > 2 {
+			return false
 		}
-		if allDigits {
-			return decIPv4(s)
+		for i := 0; i < len(h); i++ {
+			c := h[i]
+			var d uint64
+			switch {
+			case c >= '0' && c <= '9':
+				d = uint64(c - '0')
+			case c >= 'a' && c <= 'f':
+				d = uint64(c-'a') + 10
+			case c >= 'A' && c <= 'F':
+				d = uint64(c-'A') + 10
+			default:
+				return false
+			}
+			v = v<<4 | d
+		}
+	case len(p) > 1 && p[0] == '0':
+		if len(p) > 4 {
+			return false
+		}
+		for i := 1; i < len(p); i++ {
+			c := p[i]
+			if c < '0' || c > '7' {
+				return false
+			}
+			v = v<<3 | uint64(c-'0')
+		}
+	default:
+		if len(p) > 3 {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			if c < '0' || c > '9' {
+				return false
+			}
+			v = v*10 + uint64(c-'0')
 		}
 	}
-	return net.ParseIP(s) != nil && strings.Count(s, ".") == 3
+	return v <= 255
+}
+
+// octIPv4 reports whether the octal digit string s is inside the IPv4 range
+// and at least 1.0.0.0 (the octal twin of decIPv4).
+func octIPv4(s string) bool {
+	var v uint64
+	for i := 0; i < len(s); i++ {
+		v = v<<3 | uint64(s[i]-'0')
+		if v > 0xFFFFFFFF {
+			return false
+		}
+	}
+	return v >= 0x01000000 && v <= 0xFFFFFFFF
+}
+
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func allOctalDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '7' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // hexIPv4 reports whether s is 7-8 hex digits that decode inside the IPv4

@@ -18,10 +18,10 @@ import (
 // grades, while an ordinary mode stays allowed — the two directions together
 // are what makes the fix a fix rather than a blanket over-report.
 func TestFinding100SetuidModeIsDenied(t *testing.T) {
-	privDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	privDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindPrivEsc: policy.Deny,
 	}}
-	gradeDeny := policy.Config{Grades: map[engine.Destructiveness]policy.Action{
+	gradeDeny := policy.Config{Default: policy.Allow, Grades: map[engine.Destructiveness]policy.Action{
 		engine.DestructCritical: policy.Deny,
 	}}
 

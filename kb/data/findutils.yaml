@@ -77,6 +77,12 @@ commands:
       - spec: "-a"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 113: --arg-file is the documented long spelling of -a (man
+      # xargs: "-a file, --arg-file=file: Read items from file instead of
+      # standard input"); both read the file whose items become the payload.
+      - spec: "--arg-file"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
       - spec: COMMAND
         kind: positional
         effect: {kind: ProcSpawn, mode: Direct, valueFrom: args}

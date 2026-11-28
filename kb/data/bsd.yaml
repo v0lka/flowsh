@@ -217,6 +217,36 @@ commands:
       - spec: print
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      # Finding 117: `submit -l LABEL [-p PROG] [-o OUT] [-e ERR] -- COMMAND
+      # ARGS…` registers a launchd job and runs it at once, restarting it
+      # whenever it exits — a persistence primitive whose payload is an
+      # arbitrary command line. The frontend does not peel launchctl as a
+      # wrapper, so the words after `--` reach the binder only as this
+      # positional's group and nothing inside them is bindable: the job is
+      # code execution whose target is not statically known (⊤), exactly as
+      # `pm2 start SCRIPT`. The job outlives the session under its label
+      # (Persist: the -l label, otherwise an assigned one, hence ⊤).
+      - spec: submit
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+        also:
+          - kind: Persist
+            mode: Direct
+            valueFrom: env
+      - spec: "-l"
+        kind: option
+        effect: {kind: Persist, mode: Direct, valueFrom: flagValue}
+      # -p names the program instead of `--` COMMAND: the same execution.
+      - spec: "-p"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      # -o/-e redirect the job's standard output / error into a file.
+      - spec: "-o"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "-e"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
       - spec: PATH
         kind: positional
         effect: {kind: Persist, mode: Direct, valueFrom: args}

@@ -18,7 +18,7 @@ import (
 // `hash -p` spelling of the same rebinding was refused. Every channel now
 // reaches the unresolved (⊤) resolution verdict, so the deny rule fires.
 func TestFinding090CodeExecDenyCatchesPathRebinding(t *testing.T) {
-	codeExecDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	codeExecDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindCodeExec: policy.Deny,
 	}}
 	for _, src := range []string{
@@ -33,7 +33,7 @@ func TestFinding090CodeExecDenyCatchesPathRebinding(t *testing.T) {
 	}
 
 	// The F45 extension: the helper-program channels reach the same decision.
-	f45 := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	f45 := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindCodeExec: policy.Deny,
 	}}
 	for _, src := range []string{

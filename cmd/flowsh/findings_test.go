@@ -1,0 +1,278 @@
+package main
+
+// Regression harness for the findings recorded in security-review.md.
+//
+// Every finding is registered as a findingCase whose subtest is named after the
+// finding number (F001…F160). A shell finding carries the evidence lines the
+// finding documents; a line is run through two equivalent paths and must agree:
+//
+//   - the embedding path: api.Analyze;
+//   - the CLI path: the rebuilt flowsh binary with --lang … --json (single),
+//     --batch --json (batch) or --lang auto --json (auto).
+//
+// The two checks on each report are kept apart: assertSemantics asserts what
+// the analyser produced (⊤, the named effect(s), an exfiltration pair, a
+// cradle), and assertPolicy asserts how the policies judge it. A finding is
+// only "fixed" when the named analyser result is actually present — a policy
+// that merely denies the line is not enough.
+//
+// F156 is a CI-configuration finding: its subtest checks the workflow files
+// (every action pinned to a full commit SHA) instead of running a shell line.
+
+import (
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/v0lka/flowsh/api"
+	"github.com/v0lka/flowsh/engine"
+	"github.com/v0lka/flowsh/policy"
+)
+
+// wantEffect names one effect the corrected report must carry. Target is the
+// literal target; "" means any target (including ⊤).
+type wantEffect struct {
+	Kind   engine.EffectKind
+	Target string
+}
+
+// ev is one evidence line and the result the finding names for it.
+type ev struct {
+	Src     string
+	Lang    api.Lang // optional per-line dialect override
+	Top     bool     // expect HasTop()
+	NoTop   bool     // expect neither ⊤ nor Conservative (negative control)
+	Cons    bool     // expect Conservative
+	Exfil   bool     // expect at least one exfiltration pair
+	Cradle  bool     // expect at least one cradle flow
+	Effects []wantEffect
+}
+
+// findingCase is one security-review finding: its number, dialect, invocation
+// form and evidence lines.
+//
+// CiInvariant marks a finding whose subject is the CI configuration rather than
+// a shell command (F156: mutable action tags). Such a case carries no Lines:
+// its subtest checks the invariant against .github/workflows instead of running
+// a file-reading command through the analyser.
+type findingCase struct {
+	Num         string
+	Lang        api.Lang
+	Mode        string // "" (single), "batch", "auto"
+	CiInvariant string // non-empty: check this CI invariant, not Lines
+	Lines       []ev
+}
+
+var (
+	findingCases []findingCase
+	findingMu    sync.Mutex
+)
+
+func registerFinding(c findingCase) {
+	findingMu.Lock()
+	defer findingMu.Unlock()
+	findingCases = append(findingCases, c)
+}
+
+var (
+	onceBinary sync.Once
+	binaryPath string
+)
+
+func findingBinary(t *testing.T) string {
+	t.Helper()
+	onceBinary.Do(func() {
+		binaryPath = buildSmokeBinary(t, t.TempDir())
+	})
+	return binaryPath
+}
+
+// strictConfig denies every effect kind and every grade, so a corrected
+// evidence line — whose named result is an effect, ⊤ or an exfiltration pair —
+// can never be allowed.
+func strictConfig() policy.Config {
+	c := policy.Config{}
+	c.Effects = make(map[engine.EffectKind]policy.Action, len(engine.EffectKinds))
+	for _, k := range engine.EffectKinds {
+		c.Effects[k] = policy.Deny
+	}
+	c.Grades = map[engine.Destructiveness]policy.Action{
+		engine.DestructCritical: policy.Deny,
+		engine.DestructHigh:     policy.Deny,
+		engine.DestructMedium:   policy.Deny,
+		engine.DestructLow:      policy.Deny,
+	}
+	return c
+}
+
+func TestSecurityReviewFindings(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs the flowsh binary; skipped in -short mode")
+	}
+	bin := findingBinary(t)
+	defaultPolicy, err := policy.New(policy.Config{})
+	if err != nil {
+		t.Fatalf("policy.New(Config{}): %v", err)
+	}
+	strict, err := policy.New(strictConfig())
+	if err != nil {
+		t.Fatalf("policy.New(strict): %v", err)
+	}
+	for _, c := range findingCases {
+		c := c
+		t.Run(c.Num, func(t *testing.T) {
+			if c.CiInvariant != "" {
+				checkCIFinding(t, c.CiInvariant)
+				return
+			}
+			if len(c.Lines) == 0 {
+				t.Fatalf("%s: no evidence lines registered", c.Num)
+			}
+			if c.Mode == "batch" {
+				checkBatch(t, bin, defaultPolicy, strict, c)
+				return
+			}
+			for _, l := range c.Lines {
+				checkLine(t, bin, defaultPolicy, strict, c.Lang, c.Mode, l)
+			}
+		})
+	}
+}
+
+// checkLine runs one evidence line through the embedding path and the CLI path
+// and asserts the named result on both.
+func checkLine(t *testing.T, bin string, def, strict *policy.Policy, lang api.Lang, mode string, l ev) {
+	t.Helper()
+	if l.Lang != "" {
+		lang = l.Lang
+	}
+	var rep *api.Report
+	if mode != "auto" {
+		var err error
+		rep, err = api.Analyze(lang, l.Src)
+		if err != nil {
+			t.Fatalf("%q: api.Analyze: %v", l.Src, err)
+		}
+		assertLine(t, "api", rep, def, strict, l)
+	}
+	var out string
+	var code int
+	if mode == "auto" {
+		out, code = runSmoke(t, bin, "", "--lang", "auto", "--json", l.Src)
+	} else {
+		out, code = runSmoke(t, bin, "", "--lang", string(lang), "--json", l.Src)
+	}
+	if code != 0 {
+		t.Fatalf("%q: CLI exit %d", l.Src, code)
+	}
+	cliRep := decodeJSON(t, out)
+	assertLine(t, "cli", &cliRep, def, strict, l)
+}
+
+// checkBatch runs the lines as one --batch input and asserts the last line's
+// named result on the last report (the payload line).
+func checkBatch(t *testing.T, bin string, def, strict *policy.Policy, c findingCase) {
+	t.Helper()
+	srcs := make([]string, 0, len(c.Lines))
+	for _, l := range c.Lines {
+		srcs = append(srcs, l.Src)
+	}
+	out, code := runSmoke(t, bin, strings.Join(srcs, "\n")+"\n", "--batch", "--lang", string(c.Lang))
+	if code != 0 {
+		t.Fatalf("batch: CLI exit %d", code)
+	}
+	var reps []*api.Report
+	for _, ln := range strings.Split(out, "\n") {
+		if strings.TrimSpace(ln) == "" {
+			continue
+		}
+		rep := decodeJSON(t, ln)
+		reps = append(reps, &rep)
+	}
+	if len(reps) == 0 {
+		t.Fatalf("batch: no reports")
+	}
+	assertLine(t, "cli-batch", reps[len(reps)-1], def, strict, c.Lines[len(c.Lines)-1])
+}
+
+// assertLine checks the named result of one report under both policies.
+func assertLine(t *testing.T, via string, rep *api.Report, def, strict *policy.Policy, l ev) {
+	t.Helper()
+	assertSemantics(t, via, rep, l)
+	assertPolicy(t, via, rep, def, strict, l)
+}
+
+// assertSemantics checks the analyser's behaviour — the effect/⊤/conservative/
+// exfiltration/cradle shape a corrected report must carry. It deliberately
+// makes no policy decision: whether the resulting shape is allowed is the
+// separate concern of assertPolicy.
+func assertSemantics(t *testing.T, via string, rep *api.Report, l ev) {
+	t.Helper()
+	if rep == nil {
+		t.Fatalf("%s %q: nil report", via, l.Src)
+	}
+	if err := rep.Validate(); err != nil {
+		t.Fatalf("%s %q: invalid report: %v", via, l.Src, err)
+	}
+	if l.Top && !rep.HasTop() {
+		t.Errorf("%s %q: expected ⊤, got effects=%v", via, l.Src, rep.Effects)
+	}
+	if l.NoTop && (rep.HasTop() || rep.Conservative) {
+		t.Errorf("%s %q: expected a bounded report, got top=%v conservative=%v effects=%v", via, l.Src, rep.HasTop(), rep.Conservative, rep.Effects)
+	}
+	if l.Cons && !rep.Conservative {
+		t.Errorf("%s %q: expected conservative, got effects=%v", via, l.Src, rep.Effects)
+	}
+	if l.Exfil && len(rep.Score.ExfilPairs) == 0 {
+		t.Errorf("%s %q: expected an exfiltration pair, got exfil=%s effects=%v", via, l.Src, rep.Score.Exfil, rep.Effects)
+	}
+	if l.Cradle && len(rep.Score.CradleFlows) == 0 {
+		t.Errorf("%s %q: expected a cradle flow, got cradle=%v effects=%v", via, l.Src, rep.Score.CradleFlows, rep.Effects)
+	}
+	for _, w := range l.Effects {
+		if !hasEffectTarget(rep, w.Kind, w.Target) {
+			t.Errorf("%s %q: missing %s on %q (effects=%v)", via, l.Src, w.Kind, w.Target, rep.Effects)
+		}
+	}
+}
+
+// assertPolicy checks the policy decisions for one report: the strict policy
+// (every effect kind and grade denied) must never allow it, and the default
+// policy must refuse the shapes it covers (⊤, conservative, exfiltration,
+// cradle). A line whose named result is a bounded effect is covered by the
+// strict policy above.
+func assertPolicy(t *testing.T, via string, rep *api.Report, def, strict *policy.Policy, l ev) {
+	t.Helper()
+	if rep == nil {
+		t.Fatalf("%s %q: nil report", via, l.Src)
+	}
+	if d := strict.Evaluate(rep); d.Allowed() {
+		t.Errorf("%s %q: strict policy allowed (effects=%v)", via, l.Src, rep.Effects)
+	}
+	if (l.Top || l.Cons || l.Exfil || l.Cradle) && def.Evaluate(rep).Allowed() {
+		t.Errorf("%s %q: default policy allowed a ⊤/conservative/exfil result", via, l.Src)
+	}
+}
+
+func hasEffectTarget(rep *api.Report, kind engine.EffectKind, target string) bool {
+	for _, e := range rep.Effects {
+		if e.Kind != kind {
+			continue
+		}
+		if target == "" {
+			return true
+		}
+		if e.Target.IsTop() {
+			return true
+		}
+		for _, t := range e.Target.Targets() {
+			if t == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// runGoBuild is intentionally absent: the harness reuses smoke_test.go's
+// buildSmokeBinary, which builds the real binary through the Go toolchain.

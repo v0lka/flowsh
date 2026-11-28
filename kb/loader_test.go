@@ -873,21 +873,20 @@ func TestFileRefValidation(t *testing.T) {
 }
 
 // TestEmbeddedFileRefParams guards the embedded dataset: curl's data-carrying
-// flags use the @file convention; its header flag does not.
+// flags use the @file convention — the body/form flags and, since curl 7.55,
+// the header flags (`-H @file` adds the file's lines as headers, Finding 104).
 func TestEmbeddedFileRefParams(t *testing.T) {
 	k := mustLoad(t)
 	c, ok := k.Command("curl")
 	if !ok {
 		t.Fatal("curl not in the knowledge base")
 	}
-	for _, spec := range []string{"-d", "--data", "--data-binary", "-F", "--form"} {
+	for _, spec := range []string{"-d", "--data", "--data-binary", "-F", "--form",
+		"-H", "--header", "--proxy-header"} {
 		p, ok := c.Param(spec)
 		if !ok || !p.Effect.FileRef {
 			t.Errorf("curl %s must carry fileRef: %+v", spec, p)
 		}
-	}
-	if p, ok := c.Param("-H"); !ok || p.Effect.FileRef {
-		t.Errorf("curl -H must not carry fileRef: %+v", p)
 	}
 }
 
@@ -1034,6 +1033,12 @@ var egressDialects = map[Dialect]string{
 	DialectPkgmgr:    "strict",  // operands are packages/subcommands
 	DialectSystemd:   "lenient", // -H/--host flag values declare a destination host
 	DialectSecurity:  "strict",  // gpg key servers
+	// serve (the static file server) carries the egress sink of the directory
+	// it serves (Finding 144): its target is the unresolved ⊤ of whoever
+	// connects, which the strict tier passes through unchanged, so no host
+	// grammar decision is involved yet. A build-dialect command that names a
+	// concrete NetEgress destination must be reviewed against this tier.
+	DialectBuild: "strict",
 }
 
 // TestNetEgressDialectInventory pins that every KB command declaring a

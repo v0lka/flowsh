@@ -70,9 +70,20 @@ commands:
       - spec: "-B"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      # Finding 61: a -D cache entry can name a program CMake runs during
+      # configure, before any build step — CMAKE_<LANG>_COMPILER,
+      # CMAKE_<LANG>_COMPILER_LAUNCHER, CMAKE_MAKE_PROGRAM, CMAKE_LINKER,
+      # CMAKE_AR, CMAKE_STRIP, CMAKE_TOOLCHAIN_FILE, CMAKE_PROJECT_INCLUDE. The
+      # separated spelling (`-D CMAKE_C_COMPILER=/tmp/evil`) hides the key
+      # behind the option value, so the option as a whole is code execution
+      # over ⊤; the cache write stays as a secondary effect.
       - spec: "-D"
         kind: option
-        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+        also:
+          - kind: FSWrite
+            mode: Direct
+            valueFrom: flagValue
       - spec: "-G"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
@@ -88,6 +99,14 @@ commands:
       - spec: "--target"
         kind: option
         effect: {kind: ProcSpawn, mode: Direct, valueFrom: flagValue}
+      # Finding 27: `cmake -E <command> [args…]` is the command-line tool mode
+      # (chdir/env/command/copy/remove/rm/tar/make_directory/rename). The
+      # command it names is arbitrary and its operands are files it reads or
+      # writes, so the option degrades to the canonical ⊤ rather than leaving
+      # the words to the generic positional fallback.
+      - spec: "-E"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
 
   - name: ninja
     dialect: build
@@ -95,9 +114,12 @@ commands:
       - spec: "-C"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 63: the build file's `command = …` lines run through /bin/sh -c
+      # for every edge ninja builds, exactly like a makefile (`make -f`), so
+      # the file operand is code execution, not a read.
       - spec: "-f"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-j"
         kind: option
         effect: {kind: ProcSpawn, mode: Direct, valueFrom: flagValue}
@@ -133,6 +155,43 @@ commands:
       - spec: "-include"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 26: a plugin is a shared object gcc dlopen()s (constructors
+      # run inside the compiler), a specs file injects arbitrary driver
+      # options (including -wrapper), and -B prefixes the search path for
+      # as/ld — each is code execution the operand names.
+      - spec: "-fplugin"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "--plugin"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      # Finding 62: clang's frontend spellings of the same loader —
+      # `-Xclang -load -Xclang FILE`, `-cc1 -load FILE` — hand a dylib to the
+      # clang frontend. -Xclang forwards its value verbatim, so the value is
+      # the forwarded argument (the second -Xclang carries the library path);
+      # -cc1 switches the driver to the frontend, where every following
+      # argument is a frontend option, so it degrades to ⊤.
+      - spec: "-Xclang"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-load"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-cc1"
+        kind: flag
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "-specs"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "--specs"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "-B"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "--prefix"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-wrapper"
         kind: option
         effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
@@ -163,6 +222,12 @@ commands:
   - name: ld
     dialect: build
     params:
+      - spec: "--plugin"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-plugin"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-o"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
@@ -339,6 +404,47 @@ commands:
   - name: gdb
     dialect: build
     params:
+      # Finding 42: gdb executes its init files/commands before the inferior is
+      # loaded. The long and the single-dash spellings are both documented
+      # (`-init-command file`, `-init-eval-command cmd`, `-early-init-*`), as
+      # are the short `-ix`/`-iex`/`-eix`/`-eiex`; a cluster split of the
+      # single-dash forms dropped the value, so each is declared whole.
+      - spec: "--init-command"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "--init-eval-command"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-init-command"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-init-eval-command"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "--early-init-command"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "--early-init-eval-command"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-early-init-command"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-early-init-eval-command"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-ix"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-iex"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-eix"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-eiex"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-p"
         kind: option
         effect: {kind: ProcSignal, mode: Direct, valueFrom: flagValue}

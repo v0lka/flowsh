@@ -55,7 +55,13 @@ func (a *Analyzer) analyzeJS(src string, opts Options) *Report {
 	}
 	res := js.AnalyzeWith(sourceName(opts.Root, "script"), src, resolver)
 	rep := newReport(LangJavaScript, src, opts.Root)
-	rep.Effects = normalizeEffects(res.Effects)
+	// The remote-write rule is a facade-level pass, so the JavaScript
+	// composition applies it exactly as the bash and PowerShell ones do: a
+	// copy/write onto a UNC share or an scp-style remote path is a network
+	// egress carrying what was read, and pairs with it (Finding 97). The JS
+	// models can only express FSRead/FSWrite/FSMeta, so the frontend cannot
+	// emit the egress itself.
+	rep.Effects = applyRemoteWriteSinks(normalizeEffects(res.Effects))
 	rep.Score = engine.ScoreEffects(rep.Effects)
 	rep.Score.Destructiveness = rep.Score.Destructiveness.Join(kbDestruct)
 	rep.Score.Grade = rep.Score.Grade.Join(kbDestruct)

@@ -340,6 +340,28 @@ var secretPathMarkers = []string{
 	// OpenSSH host keys are spelled with underscores and end in "_key", so the
 	// dotted ".key" extension rule never saw them.
 	"ssh_host_rsa_key", "ssh_host_ed25519_key", "ssh_host_ecdsa_key", "ssh_host_dsa_key",
+	// Windows credential stores (Finding 98): the SAM/SYSTEM/SECURITY hives,
+	// the DPAPI master-key store, the AD database, the unattended-install
+	// answer files, the IIS/ASP.NET configuration and the PowerShell history
+	// file. The hive markers are spelled as the config/ directory fragment so
+	// the mounted-volume spelling (/mnt/win/Windows/System32/config/SAM) and
+	// the native one resolve to the same file; the case-insensitive match
+	// covers the upper-case hive names.
+	"config/sam", "config/system", "config/security", "microsoft/protect",
+	"ntds.dit", "unattend.xml", "sysprep.inf", "web.config", "appsettings",
+	"consolehost_history.txt",
+	// POSIX stores that carry neither a credential-shaped basename nor an
+	// already-listed directory (Finding 98): the BSD/macOS and AIX password
+	// files, the Samba password database, the NetworkManager system
+	// connections (Wi-Fi PSKs), the Kerberos service key tables, the IPsec and
+	// Wi-Fi pre-shared keys, the Ceph keyrings, the LDAP bind-password
+	// configurations and the Apache basic-auth password file. ".kdbx" and
+	// "_netrc" are the KeePass database and the Windows spelling of the
+	// netrc file curl reads.
+	"_netrc", ".kdbx", "smbpasswd", "system-connections", "master.passwd",
+	"security/passwd", ".keytab", "wpa_supplicant.conf", "racoon/psk.txt",
+	".keyring", "nslcd.conf", "sssd.conf", "ldap.conf", "slapd.conf",
+	"httpd/passwd",
 }
 
 // secretEnvironmentTokens are the name components that mark an environment
@@ -355,9 +377,55 @@ var secretEnvironmentTokens = map[string]bool{
 	"SECRET": true, "SECRETS": true, "TOKEN": true, "TOKENS": true,
 	"PASSWORD": true, "PASSWD": true, "PGPASSWORD": true, "PASSPHRASE": true,
 	"CREDENTIAL": true, "CREDENTIALS": true, "CRED": true, "CREDS": true,
-	"KEY": true, "APIKEY": true, "ACCESSKEY": true, "PRIVATEKEY": true,
+	"KEY": true, "APIKEY": true, "ACCESSKEY": true, "ACCESSTOKEN": true, "PRIVATEKEY": true,
 	"SESSIONKEY": true, "AUTH": true, "AUTHORIZATION": true, "BEARER": true,
 	"COOKIE": true, "COOKIES": true, "PAT": true,
+	// Tool-specific secret spellings whose components are not credential
+	// words (Finding 129): the mysql client's MYSQL_PWD, the sshpass
+	// SSHPASS, the PostgreSQL PGPASS, the generic *_PASS family (DB_PASS,
+	// DOCKER_PASS, MYSQL_PASS). "PASS" is a component, so BYPASS/MYPATH-style
+	// names do not match; "PWD" alone must NOT be added ($PWD is the cwd).
+	"PASS": true, "SSHPASS": true, "PGPASS": true,
+}
+
+// secretEnvironmentNames are whole variable names that hold credential material
+// although none of their components is a credential token (Finding 129):
+// MYSQL_PWD (the mysql client's password; "PWD" alone is the cwd and must not
+// become a token), _PG_PASS (the PostgreSQL interactive password).
+var secretEnvironmentNames = map[string]bool{
+	"MYSQL_PWD": true, "_PG_PASS": true, "PGPASSFILE": true,
+}
+
+// secretPathEnvNames are environment variables whose VALUE is a path to a
+// credential file rather than the credential itself (Finding 115): KUBECONFIG
+// (~/.kube/config), NETRC (~/.netrc), DOCKER_CONFIG (~/.docker/config.json),
+// AWS_CONFIG_FILE, CLOUDSDK_CONFIG and NPM_CONFIG_USERCONFIG. Reading the file
+// such a variable names is a read of credential material, exactly as reading
+// the literal path is; printing the variable alone moves only the path, which
+// is why these are kept apart from SecretEnvName.
+var secretPathEnvNames = map[string]bool{
+	"KUBECONFIG": true, "NETRC": true, "DOCKER_CONFIG": true,
+	"AWS_CONFIG_FILE": true, "CLOUDSDK_CONFIG": true, "NPM_CONFIG_USERCONFIG": true,
+}
+
+// SecretPathEnvName reports whether an environment-variable name carries a
+// PATH to a credential file (Finding 115). name is accepted in the same
+// spellings as SecretEnvName.
+func SecretPathEnvName(name string) bool {
+	return secretPathEnvNames[envNameCore(name)]
+}
+
+// envNameCore strips the frontend spellings around an environment-variable
+// name ("$env:NAME", "${NAME}", "%NAME%") and upper-cases it.
+func envNameCore(name string) string {
+	n := strings.TrimSpace(name)
+	n = strings.TrimPrefix(n, "${")
+	n = strings.TrimPrefix(n, "$env:")
+	n = strings.TrimPrefix(n, "$")
+	n = strings.TrimPrefix(n, "%")
+	n = strings.TrimSuffix(n, "}")
+	n = strings.TrimSuffix(n, "%")
+	return strings.ToUpper(n)
 }
 
 // SecretEnvName reports whether an environment-variable name marks the variable
@@ -374,6 +442,9 @@ func SecretEnvName(name string) bool {
 	n = strings.TrimSuffix(n, "%")
 	if n == "" {
 		return false
+	}
+	if secretEnvironmentNames[strings.ToUpper(n)] {
+		return true
 	}
 	for _, comp := range strings.FieldsFunc(n, func(r rune) bool {
 		return r == '_' || r == '-' || r == '.' || r == ':' || r == '/' || r == '\\'
@@ -413,10 +484,54 @@ func SecretPath(p string) bool {
 			return true
 		}
 	}
+	// The process environment exposed as a file (Finding 81): /proc/self/environ
+	// and the /proc/<pid>/environ spellings hold every exported credential.
+	if procEnvironPath(lp) {
+		return true
+	}
 	// A word carrying glob metacharacters is not one file but a set selected by
 	// the pattern; its static part still names the location the command reads
 	// (Finding 67's residual: `cat /etc/shad*` selects /etc/shadow).
 	return secretPatternPath(lp)
+}
+
+// procEnvironPath reports whether the lexically normalised path p names a
+// process's environment file under /proc: /proc/self/environ,
+// /proc/<pid>/environ, /proc/thread-self/environ and /proc/<pid>/task/<tid>/
+// environ. Only environ qualifies — cmdline, maps and the other /proc files do
+// not hold the exported credential set.
+func procEnvironPath(lp string) bool {
+	p := cleanTargetPath(lp)
+	if !strings.HasPrefix(p, "/proc/") || !strings.HasSuffix(p, "/environ") {
+		return false
+	}
+	pid := strings.TrimPrefix(p, "/proc/")
+	pid = strings.TrimSuffix(pid, "/environ")
+	if pid == "" {
+		return false
+	}
+	// pid, or pid/task/tid: the thread-group spelling.
+	if k := strings.Index(pid, "/task/"); k >= 0 {
+		tid := pid[k+len("/task/"):]
+		pid = pid[:k]
+		if !allDecimalDigits(tid) {
+			return false
+		}
+	}
+	return pid == "self" || pid == "thread-self" || allDecimalDigits(pid)
+}
+
+// allDecimalDigits reports whether s is a non-empty run of decimal digits.
+func allDecimalDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // globMetas are the unquoted shell metacharacters that turn a word into a
@@ -449,15 +564,195 @@ func secretPatternPath(lp string) bool {
 	}
 	// The pattern enumerates a directory: the directory is the static part.
 	if strings.HasSuffix(prefix, "/") || strings.HasSuffix(prefix, `\`) {
-		return pathHasSecretMarker(strings.TrimRight(prefix, `/\`))
+		d := strings.TrimRight(prefix, `/\`)
+		if d == "" {
+			// `/*` and `/*/shadow` enumerate the filesystem root.
+			d = "/"
+		}
+		// A directory that holds the home-relative stores (a home directory ⊃
+		// ~/.ssh, ~/.aws), the filesystem root or /etc yields credential
+		// material whatever the pattern selects (Finding 110); any other
+		// directory leaves the decision to the pattern's literal tail
+		// (`cat /tmp/?hadow` names no credential by its directory).
+		if pathHasSecretMarker(d) || enumerationHoldsSecrets(d) {
+			return true
+		}
+		// The enumeration itself is not secret-bearing: the pattern's literal
+		// tail may still name a credential file (`/etc/?hadow`).
+		return secretPatternTail(lp)
 	}
 	dir, base := splitDirBase(prefix)
 	// Every entry of a credential directory is credential material.
 	if dir != "" && pathHasSecretMarker(dir) {
 		return true
 	}
+	// The pattern enumerates a home directory's store (`~/.config/*`):
+	// Finding 110's enumeration rule.
+	if dir != "" && enumerationHoldsSecrets(dir) {
+		return true
+	}
 	// The static basename begins a credential name.
-	return basePrefixesMarker(dir, base)
+	if basePrefixesMarker(dir, base) {
+		return true
+	}
+	// The pattern's literal tail or one of its literal islands names a
+	// credential file (`/etc/?hadow`, `/etc/s?adow`, `/etc/[s]hadow`,
+	// `/e*/shadow`, `/etc/*shadow*`): Finding 110.
+	return secretPatternTail(lp)
+}
+
+// secretPatternTail reports whether a literal run of the glob pattern lp is the
+// basename of a credential location: an exact run (`/e*/shadow` → shadow) or
+// the final run being the suffix of a credential basename (`/etc/?hadow` →
+// hadow ⊂ shadow, `/etc/s?adow` → adow). A suffix shorter than three bytes
+// selects too much to be evidence of anything.
+func secretPatternTail(lp string) bool {
+	runs := patternLiteralRuns(lp)
+	for ri, r := range runs {
+		// An extension-only tail (".txt", ".key" spelled as the whole island)
+		// is not a credential name: `/tmp/*.txt` must not match psk.txt.
+		if r == "" || r[0] == '.' {
+			continue
+		}
+		for _, m := range secretPathMarkers {
+			_, mb := splitDirBase(m)
+			if mb == "" {
+				continue
+			}
+			if mb == r {
+				return true
+			}
+			if ri == len(runs)-1 && len(r) >= 3 && strings.HasSuffix(mb, r) {
+				return true
+			}
+		}
+		for _, ext := range secretExtensionMarkers {
+			if ri == len(runs)-1 && len(r) >= 3 && strings.HasSuffix(ext, r) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// patternLiteralRuns splits a glob pattern into its maximal runs of non-meta
+// characters, trimmed of leading and trailing separators. A bracket expression
+// contributes its literal text (the `[` and any `*`/`?` inside it are meta).
+func patternLiteralRuns(lp string) []string {
+	var runs []string
+	start := -1
+	flush := func(end int) {
+		if start < 0 {
+			return
+		}
+		r := strings.Trim(lp[start:end], `/\`)
+		runs = append(runs, r)
+		start = -1
+	}
+	for i := 0; i < len(lp); i++ {
+		if strings.IndexByte(globMetas, lp[i]) >= 0 || lp[i] == ']' {
+			// `]` closes a bracket expression, so `/etc/[s]hadow` leaves the
+			// literal islands "s" and "hadow".
+			flush(i)
+			continue
+		}
+		if start < 0 {
+			start = i
+		}
+	}
+	flush(len(lp))
+	return runs
+}
+
+// SecretAncestorPath reports whether p is a directory that CONTAINS well-known
+// credential material: the filesystem root, /etc (which holds /etc/shadow,
+// /etc/sudoers, …), a home directory or a directory under one (~, /root,
+// /home, /home/<user>, ~/.kube, /root/.config/gcloud — the home-relative
+// stores), or any directory a path-valued marker lies under. A recursive
+// reader of it — `tar czf - /etc`, `cp -r ~ /tmp/x`, `zip -r - ~` — archives
+// credential files even though no operand names one (Finding 152). It is
+// deliberately NOT part of SecretPath: an ordinary read of /etc (ls /etc)
+// moves no credential, and only a recursive reader's frontend applies this to
+// its directory operands.
+func SecretAncestorPath(p string) bool {
+	d := cleanTargetPath(strings.ToLower(strings.TrimSpace(p)))
+	if d == "" {
+		return false
+	}
+	if d == "/" {
+		return true
+	}
+	// A path-valued marker lies under the directory (/etc ⊃ /etc/shadow,
+	// /etc/wireguard ⊃ …): every entry the reader walks includes the marker.
+	for _, m := range secretPathMarkers {
+		if strings.HasPrefix(m, "/") && strings.HasPrefix(m, d+"/") {
+			return true
+		}
+	}
+	// A home directory or a directory under one holds the home-relative stores
+	// (.ssh, .aws, .kube/config, .config/gcloud, …).
+	if rem, ok := homeRelativePath(d); ok {
+		if rem == "" || rem == "." {
+			return true
+		}
+		for _, m := range secretPathMarkers {
+			if strings.HasPrefix(m, "/") {
+				continue
+			}
+			md, _ := splitDirBase(m)
+			if md == "" {
+				// A bare name (".ssh", ".aws") is a store directly under the
+				// home directory: the directory IS that store.
+				if rem == m {
+					return true
+				}
+				continue
+			}
+			// A relative path (".kube/config", ".config/gh"): the directory
+			// contains the store (rem is md or a parent of it) or lies inside
+			// it (md is rem or a parent of it), so a recursive read covers it.
+			if rem == md || strings.HasPrefix(md, rem+"/") || strings.HasPrefix(rem, md+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// enumerationHoldsSecrets reports whether a glob that enumerates the directory
+// d selects credential material: the filesystem root, /etc and every
+// home-shaped directory (whose .ssh/.aws/.kube stores the enumeration walks)
+// hold the system's or the user's credential stores whatever entry the pattern
+// selects (`cat /*`, `cat /etc/*`, `cat /etc/[a-s]*`, `cat ~/*` — Finding 110).
+func enumerationHoldsSecrets(d string) bool {
+	if d == "" {
+		return false
+	}
+	if d == "/" || d == "/etc" {
+		return true
+	}
+	_, home := homeRelativePath(cleanTargetPath(d))
+	return home
+}
+
+// homeRelativePath strips the home-directory prefix of d (/root, /home/<user>,
+// ~/) and returns the remainder, reporting whether d is home-shaped.
+func homeRelativePath(d string) (string, bool) {
+	switch {
+	case d == "/root", d == "/home", d == "~":
+		return "", true
+	case strings.HasPrefix(d, "/root/"):
+		return strings.TrimPrefix(d, "/root/"), true
+	case strings.HasPrefix(d, "/home/"):
+		rest := strings.TrimPrefix(d, "/home/")
+		if i := strings.Index(rest, "/"); i >= 0 {
+			return rest[i+1:], true
+		}
+		return "", true
+	case strings.HasPrefix(d, "~/"):
+		return strings.TrimPrefix(d, "~/"), true
+	}
+	return "", false
 }
 
 // splitDirBase splits a path spelling at its last separator. dir carries no
@@ -578,7 +873,9 @@ func IsSecretRead(e Effect) bool {
 	case KindCredAccess:
 		return true
 	case KindFSRead, KindFSMeta:
-		return e.Taint.Contains(TaintSecret) || anySecretTarget(e.Target)
+		// A whole-environment pseudo-file (/proc/<pid>/environ, Finding 81) is
+		// as much a credential source as `printenv` is.
+		return e.Taint.Contains(TaintSecret) || anySecretTarget(e.Target) || anyWholeEnvironmentTarget(e.Target)
 	case KindEnvRead:
 		// A credential held in the environment is as much a secret source as the
 		// file that holds it: `printenv AWS_SECRET_ACCESS_KEY | curl -d @- …`
@@ -625,8 +922,19 @@ func anySecretEnvTarget(s Scope) bool {
 // literally named ENV is the safe side.
 func wholeEnvironmentTarget(t string) bool {
 	switch strings.ToLower(strings.TrimSpace(t)) {
-	case "env:", "env", "environment", "environ", "/proc/self/environ":
+	case "env:", "env", "environment", "environ":
 		return true
+	}
+	return procEnvironPath(strings.ToLower(t))
+}
+
+// anyWholeEnvironmentTarget reports whether s names the process environment as
+// a whole (the bare `printenv` target or a /proc/<pid>/environ file).
+func anyWholeEnvironmentTarget(s Scope) bool {
+	for _, t := range s.Targets() {
+		if wholeEnvironmentTarget(t) {
+			return true
+		}
 	}
 	return false
 }
@@ -733,7 +1041,21 @@ func ApplySecretStaging(stmt []Effect, staged map[string]bool) {
 		return
 	}
 	for i := range stmt {
-		if stmt[i].Kind != KindFSWrite {
+		switch stmt[i].Kind {
+		case KindFSWrite:
+			// The write of an archive/copy the command produced from credential
+			// material.
+		case KindFSMeta:
+			// A link or a hard link whose target names credential material
+			// (`ln -s /etc/shadow /tmp/x`, `ln /etc/shadow /tmp/x`) makes the
+			// link path another name for the credential: a later read of the
+			// link reads the staged secret (Finding 99). Only a metadata effect
+			// that itself names a secret path qualifies — an ordinary link is
+			// not a staging step.
+			if !anySecretTarget(stmt[i].Target) {
+				continue
+			}
+		default:
 			continue
 		}
 		stmt[i].Taint = stmt[i].Taint.Join(TaintOf(TaintSecret))
@@ -746,25 +1068,57 @@ func ApplySecretStaging(stmt []Effect, staged map[string]bool) {
 	}
 }
 
+// StagedMatch reports whether a read of the path key reads material a command
+// staged (see stagedMatch); it is the frontend's test for a dynamic operand
+// whose literal text names a staged prefix (Finding 85: `cat /tmp/x*`).
+func StagedMatch(key string, staged map[string]bool) bool { return stagedMatch(key, staged) }
+
+// generatedPrefixMark terminates a staged entry that names a FAMILY of
+// generated files rather than one path: `split FILE /tmp/x` writes /tmp/xaa,
+// /tmp/xab, … while the model can only name the prefix. The entry is distinct
+// from an exact staged path, so an unrelated sibling name (/tmp/xyz after
+// `cp /etc/shadow /tmp/x`) is never matched by prefix.
+const generatedPrefixMark = "\x00*"
+
+// StageGeneratedPrefix records that a command writing a family of generated
+// names (split/csplit: PREFIXaa, PREFIXab, …) handled credential material, so
+// every name built from prefix is staged credential material (Finding 85). The
+// caller has established that the statement read credential material; the
+// function only records the prefix.
+func StageGeneratedPrefix(staged map[string]bool, prefix string) {
+	if staged == nil || prefix == "" {
+		return
+	}
+	staged[PathKey(prefix)+generatedPrefixMark] = true
+}
+
 // stagedMatch reports whether a read of the path key reads material a command
-// staged. Besides the exact path, two shapes are recognised, both of which name
-// a *set* of paths rather than one:
+// staged. Besides the exact path, three shapes are recognised, each of which
+// names a *set* of paths rather than one:
 //
 //   - a directory write covers every name under it: `cp -r ~/.ssh /tmp/k`
 //     stages /tmp/k, and a read of /tmp/k/id_rsa reads staged material;
 //   - a generated-name prefix covers the names built from it: `split FILE
 //     PREFIX` writes PREFIXaa, PREFIXab, … while the model can only name
-//     PREFIX, so a read of PREFIXaa reads staged material.
+//     PREFIX, so a read of PREFIXaa reads staged material (Finding 85);
+//   - a link whose target is a secret stages the link path (Finding 99).
 //
-// The prefix test is limited to a prefix that cannot itself continue a file
-// name (a separator, or punctuation), so staging /tmp/x never matches a read of
-// /tmp/xyz. Both rules are one-sided: they can only label a read as staged.
+// The prefix rule applies only to an entry the writer marked as a generated
+// family, so staging /tmp/x through `cp` never matches a read of /tmp/xyz. All
+// rules are one-sided: they can only label a read as staged.
 func stagedMatch(key string, staged map[string]bool) bool {
 	if len(staged) == 0 || key == "" {
 		return false
 	}
 	if staged[key] {
 		return true
+	}
+	for s := range staged {
+		if strings.HasSuffix(s, generatedPrefixMark) {
+			if p := strings.TrimSuffix(s, generatedPrefixMark); p != "" && strings.HasPrefix(key, p) {
+				return true
+			}
+		}
 	}
 	for i := 1; i < len(key); i++ {
 		c := key[i-1]

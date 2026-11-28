@@ -373,6 +373,12 @@ commands:
   - name: sed
     dialect: posix
     params:
+      - spec: "-l"
+        kind: option
+        effect: {kind: Stdio, mode: Direct, valueFrom: flagValue}
+      - spec: "--line-length"
+        kind: option
+        effect: {kind: Stdio, mode: Direct, valueFrom: flagValue}
       - spec: "-i"
         kind: flag
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}

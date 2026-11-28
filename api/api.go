@@ -117,6 +117,14 @@ func AnalyzeWith(lang Lang, src string, opts Options) (*Report, error) {
 	return analysis.AnalyzeWith(lang, src, opts)
 }
 
+// LubReports returns the least upper bound of two reports of the same input
+// analysed under different dialects: the first report's presentation with the
+// union of both effect sets, either report's ⊤/conservative flags, and a
+// score that is never lower than either. It is the join a dialect-sniffing
+// caller applies when both dialects cover the input, so the sniffed
+// presentation can never weaken the verdict (Finding 106).
+func LubReports(a, b *Report) *Report { return analysis.LubReports(a, b) }
+
 // NewAnalyzer returns an analyser over the embedded knowledge base. Reuse it
 // across many Analyse/AnalyzeWith calls to amortise the KB load.
 func NewAnalyzer() (*Analyzer, error) { return analysis.NewAnalyzer() }

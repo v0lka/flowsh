@@ -39,6 +39,7 @@ func TestInvalidConfiguration(t *testing.T) {
 		{Unknown: policy.Allow}, {Conservative: policy.Allow},
 		{Unknown: "inspect"}, {Conservative: "inspect"},
 		{Exfiltration: "inspect"}, {Cradle: "inspect"}, {Ingest: "inspect"},
+		{Default: "inspect"},
 		{Effects: map[engine.EffectKind]policy.Action{"FSWrte": policy.Deny}},
 		{Effects: map[engine.EffectKind]policy.Action{engine.KindFSWrite: ""}},
 		{Grades: map[engine.Destructiveness]policy.Action{99: policy.Deny}},
@@ -126,25 +127,32 @@ func TestJavaScriptReportsUseUncertaintyRules(t *testing.T) {
 		t.Fatalf("grade = %v, want %v", r.Score.Grade, engine.DestructCritical)
 	}
 	for _, tc := range []struct {
-		name   string
-		config policy.Config
-		want   policy.Action
+		name    string
+		config  policy.Config
+		want    policy.Action
+		matches []policy.Match
 	}{
-		{"defaults", policy.Config{}, policy.Deny},
+		{"defaults", policy.Config{}, policy.Deny, []policy.Match{
+			{Code: "conservative", Action: policy.Review},
+			{Code: "effect:CodeExec", Action: policy.Deny},
+			{Code: "unknown", Action: policy.Deny},
+		}},
 		{"review", policy.Config{
 			Unknown: policy.Review, Conservative: policy.Review,
 			Effects: map[engine.EffectKind]policy.Action{engine.KindCodeExec: policy.Allow},
 			Grades:  map[engine.Destructiveness]policy.Action{engine.DestructCritical: policy.Allow},
-		}, policy.Review},
+		}, policy.Review, []policy.Match{
+			{Code: "conservative", Action: policy.Review},
+			{Code: "unknown", Action: policy.Review},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newPolicy(t, tc.config).Evaluate(r)
 			if d.Action != tc.want || d.Allowed() {
 				t.Fatalf("got %+v, want %s", d, tc.want)
 			}
-			want := []policy.Match{{Code: "conservative", Action: policy.Review}, {Code: "unknown", Action: tc.want}}
-			if !slices.Equal(d.Matches, want) {
-				t.Fatalf("got matches %+v, want %+v", d.Matches, want)
+			if !slices.Equal(d.Matches, tc.matches) {
+				t.Fatalf("got matches %+v, want %+v", d.Matches, tc.matches)
 			}
 		})
 	}
@@ -167,12 +175,87 @@ func TestUncertaintyCannotBeAllowed(t *testing.T) {
 	}
 	r := report(engine.KindFSRead)
 	r.Conservative = true
-	if d := newPolicy(t, policy.Config{}).Evaluate(r); d.Action != policy.Review {
-		t.Fatalf("conservative default = %+v", d)
+	// The effect is unconfigured, so the fail-closed default denies it even
+	// before the conservative signal is considered.
+	if d := newPolicy(t, policy.Config{}).Evaluate(r); d.Action != policy.Deny {
+		t.Fatalf("conservative default with unconfigured effect = %+v", d)
+	}
+	// An explicit Allow for the effect cannot lift a conservative report above
+	// Review, and cannot lift a ⊤ report above Deny.
+	allowRead := policy.Config{
+		Effects: map[engine.EffectKind]policy.Action{engine.KindFSRead: policy.Allow},
+	}
+	if d := newPolicy(t, allowRead).Evaluate(r); d.Action != policy.Review {
+		t.Fatalf("conservative with explicit effect Allow = %+v", d)
 	}
 	r.Top = true
-	if d := newPolicy(t, policy.Config{}).Evaluate(r); d.Action != policy.Deny {
-		t.Fatalf("unknown default = %+v", d)
+	if d := newPolicy(t, allowRead).Evaluate(r); d.Action != policy.Deny {
+		t.Fatalf("unknown with explicit effect Allow = %+v", d)
+	}
+}
+
+// TestEmptyConfigDeniesEveryEffect pins the fail-closed zero configuration:
+// an effect kind without an explicit Effects entry is denied by Default, so
+// Config{} never grants permission for a covered report.
+func TestEmptyConfigDeniesEveryEffect(t *testing.T) {
+	p := newPolicy(t, policy.Config{})
+	for _, kind := range []engine.EffectKind{
+		engine.KindFSRead, engine.KindFSWrite, engine.KindNetEgress,
+		engine.KindCodeExec, engine.KindCredAccess,
+	} {
+		d := p.Evaluate(report(kind))
+		if d.Action != policy.Deny || d.Allowed() {
+			t.Fatalf("%s: empty config = %+v, want deny", kind, d)
+		}
+		want := []policy.Match{{Code: "effect:" + string(kind), Action: policy.Deny}}
+		if !slices.Equal(d.Matches, want) {
+			t.Fatalf("%s: got matches %+v, want %+v", kind, d.Matches, want)
+		}
+	}
+}
+
+// TestExplicitEffectAllowIsRequiredPerKind pins the other half: an explicit
+// Effects Allow permits that kind, and an unconfigured kind in the same report
+// still denies.
+func TestExplicitEffectAllowIsRequiredPerKind(t *testing.T) {
+	p := newPolicy(t, policy.Config{Effects: map[engine.EffectKind]policy.Action{
+		engine.KindFSRead: policy.Allow,
+	}})
+	if d := p.Evaluate(report(engine.KindFSRead)); !d.Allowed() {
+		t.Fatalf("explicitly allowed kind = %+v, want allow", d)
+	}
+	d := p.Evaluate(report(engine.KindFSRead, engine.KindFSWrite))
+	if d.Action != policy.Deny {
+		t.Fatalf("partially configured report = %+v, want deny", d)
+	}
+	want := []policy.Match{{Code: "effect:FSWrite", Action: policy.Deny}}
+	if !slices.Equal(d.Matches, want) {
+		t.Fatalf("got matches %+v, want %+v", d.Matches, want)
+	}
+}
+
+// TestUncertaintyOutranksExplicitAllow pins the priority rule: a bounded report
+// may be allowed by explicit rules, but a conservative report is still Review
+// and a ⊤ report is still Deny, regardless of an Allow rule for its effects.
+func TestUncertaintyOutranksExplicitAllow(t *testing.T) {
+	cfg := policy.Config{
+		Default: policy.Allow,
+		Effects: map[engine.EffectKind]policy.Action{engine.KindCodeExec: policy.Allow},
+	}
+	bounded := report(engine.KindCodeExec)
+	if d := newPolicy(t, cfg).Evaluate(bounded); !d.Allowed() {
+		t.Fatalf("bounded explicitly allowed report = %+v, want allow", d)
+	}
+	conservative := report(engine.KindCodeExec)
+	conservative.Conservative = true
+	if d := newPolicy(t, cfg).Evaluate(conservative); d.Action != policy.Review || d.Allowed() {
+		t.Fatalf("conservative report = %+v, want review", d)
+	}
+	top := report(engine.KindCodeExec)
+	top.Top = true
+	top.Effects[0].Target = engine.ScopeTop()
+	if d := newPolicy(t, cfg).Evaluate(top); d.Action != policy.Deny || d.Allowed() {
+		t.Fatalf("⊤ report = %+v, want deny", d)
 	}
 }
 
@@ -208,7 +291,7 @@ func TestRulesAndPrecedence(t *testing.T) {
 
 func TestFlowRulesUseReportedFlows(t *testing.T) {
 	r := report(engine.KindNetEgress, engine.KindFSWrite, engine.KindCodeExec)
-	p := newPolicy(t, policy.Config{Cradle: policy.Deny, Ingest: policy.Review})
+	p := newPolicy(t, policy.Config{Default: policy.Allow, Cradle: policy.Deny, Ingest: policy.Review})
 	if got := p.Evaluate(r); !got.Allowed() {
 		t.Fatalf("co-occurrence must not fabricate a flow: %+v", got)
 	}
@@ -222,7 +305,7 @@ func TestFlowRulesUseReportedFlows(t *testing.T) {
 		t.Fatalf("flow matches = %+v", got)
 	}
 	// Explicit Allow disables only the selected flow rule.
-	p = newPolicy(t, policy.Config{Exfiltration: policy.Allow, Cradle: policy.Review})
+	p = newPolicy(t, policy.Config{Default: policy.Allow, Exfiltration: policy.Allow, Cradle: policy.Review})
 	if got := p.Evaluate(r); got.Action != policy.Review || len(got.Matches) != 1 {
 		t.Fatalf("explicit flow configuration = %+v", got)
 	}
@@ -236,7 +319,7 @@ func TestConcurrentEvaluationPreservesReportAndRedactsDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := newPolicy(t, policy.Config{Effects: map[engine.EffectKind]policy.Action{engine.KindFSWrite: policy.Deny}})
+	p := newPolicy(t, policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{engine.KindFSWrite: policy.Deny}})
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
@@ -255,7 +338,7 @@ func TestConcurrentEvaluationPreservesReportAndRedactsDecision(t *testing.T) {
 }
 
 func TestAnalysisIntegration(t *testing.T) {
-	p := newPolicy(t, policy.Config{Cradle: policy.Deny})
+	p := newPolicy(t, policy.Config{Default: policy.Allow, Cradle: policy.Deny})
 	for _, tc := range []struct {
 		lang api.Lang
 		src  string
@@ -276,6 +359,36 @@ func TestAnalysisIntegration(t *testing.T) {
 			}
 			if got := p.Evaluate(r); got.Action != tc.want {
 				t.Fatalf("got %+v, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDefaultConfigDeniesRealReports pins the fail-closed default end to end:
+// an ordinary covered report from each non-JavaScript frontend is denied by
+// Config{} because its effect kinds are not explicitly permitted.
+func TestDefaultConfigDeniesRealReports(t *testing.T) {
+	p := newPolicy(t, policy.Config{})
+	for _, tc := range []struct {
+		lang api.Lang
+		src  string
+	}{
+		{api.LangBash, `echo hello > /tmp/flowsh-policy-example`},
+		{api.LangPOSIX, `cat /etc/passwd`},
+		{api.LangPowerShell, `Get-Content example.txt`},
+	} {
+		t.Run(tc.src, func(t *testing.T) {
+			r, err := api.Analyze(tc.lang, tc.src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !r.Covered() || r.Top || r.Conservative {
+				t.Fatalf("expected a covered, bounded report: covered=%v top=%v conservative=%v",
+					r.Covered(), r.Top, r.Conservative)
+			}
+			d := p.Evaluate(r)
+			if d.Action != policy.Deny || d.Allowed() {
+				t.Fatalf("Config{} must not permit an unconfigured effect: %+v", d)
 			}
 		})
 	}

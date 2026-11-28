@@ -17,8 +17,8 @@ import (
 // `Exfiltration: Deny` rule nor a network rule fired on the credential copied
 // under the mount point.
 func TestFinding099NFSMountIsDenied(t *testing.T) {
-	exfilDeny := policy.Config{Exfiltration: policy.Deny}
-	netDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	exfilDeny := policy.Config{Default: policy.Allow, Exfiltration: policy.Deny}
+	netDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindNetEgress: policy.Deny,
 	}}
 	for _, src := range []string{

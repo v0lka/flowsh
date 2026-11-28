@@ -528,6 +528,12 @@ commands:
       - spec: "-o"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      # Finding 126: `-so` writes the archive (or the extracted files) to
+      # standard output instead of the filesystem, like `zip -`; the binder
+      # re-targets the operation's write to the stdout marker when it is set.
+      - spec: "-so"
+        kind: flag
+        effect: {kind: Stdio, mode: Direct, valueFrom: args}
       - spec: "-y"
         kind: flag
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
@@ -574,6 +580,12 @@ commands:
       - spec: "-o"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      # Finding 126: `-so` writes the archive (or the extracted files) to
+      # standard output instead of the filesystem, like `zip -`; the binder
+      # re-targets the operation's write to the stdout marker when it is set.
+      - spec: "-so"
+        kind: flag
+        effect: {kind: Stdio, mode: Direct, valueFrom: args}
       - spec: "-y"
         kind: flag
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}

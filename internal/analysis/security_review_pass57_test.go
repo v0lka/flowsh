@@ -3,10 +3,21 @@ package analysis
 // Regression tests for the findings recorded in security-review.md, pass 57.
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/v0lka/flowsh/engine"
 )
+
+// aliasOn enables alias expansion for an alias-declaring source, as bash
+// requires in a non-interactive shell (Finding 35: without `shopt -s
+// expand_aliases` an alias does not rewrite the following command).
+func aliasOn(src string) string {
+	if strings.HasPrefix(src, "alias ") {
+		return "shopt -s expand_aliases; " + src
+	}
+	return src
+}
 
 // TestFinding088AliasBodyEnvEffects pins F88: an alias body's environment
 // assignments carry the same effects as a directly written invocation. Before
@@ -29,7 +40,7 @@ func TestFinding088AliasBodyEnvEffects(t *testing.T) {
 		`alias x='env GIT_SSH_COMMAND=rm git fetch'; x`,
 		`alias x='env RSYNC_RSH=rm rsync a b:/x'; x`,
 	} {
-		rep := a.Analyze(LangBash, src)
+		rep := a.Analyze(LangBash, aliasOn(src))
 		if !hasKind(rep, engine.KindCodeExec) {
 			t.Errorf("%q: missing CodeExec (effects=%v)", src, rep.Effects)
 		}
@@ -45,7 +56,7 @@ func TestFinding088AliasBodyEnvEffects(t *testing.T) {
 		`alias x='env A=1 true'; x`,
 		`alias x='env A=1 echo hi'; x`,
 	} {
-		rep := a.Analyze(LangBash, src)
+		rep := a.Analyze(LangBash, aliasOn(src))
 		mustEffect(t, rep, engine.KindEnvWrite, "A", src)
 		if !rep.Covered() {
 			t.Errorf("%q: report is not covered (effects=%v grade=%s)", src, rep.Effects, rep.Score.Grade)
@@ -54,12 +65,12 @@ func TestFinding088AliasBodyEnvEffects(t *testing.T) {
 
 	// Controls: an ordinary body keeps its declared effect and gains no
 	// fabricated CodeExec, and a wrapper chain still elevates.
-	rep := a.Analyze(LangBash, `alias x='cat /etc/hostname'; x`)
+	rep := a.Analyze(LangBash, aliasOn(`alias x='cat /etc/hostname'; x`))
 	mustEffect(t, rep, engine.KindFSRead, "/etc/hostname", `alias x='cat /etc/hostname'; x`)
 	if hasKind(rep, engine.KindCodeExec) {
 		t.Errorf("plain alias body fabricated CodeExec: %v", rep.Effects)
 	}
-	rep = a.Analyze(LangBash, `alias s='sudo id'; s`)
+	rep = a.Analyze(LangBash, aliasOn(`alias s='sudo id'; s`))
 	if !hasKind(rep, engine.KindPrivEsc) {
 		t.Errorf("alias wrapper chain lost PrivEsc: %v", rep.Effects)
 	}

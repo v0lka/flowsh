@@ -79,6 +79,21 @@ commands:
   - name: git
     dialect: git
     params:
+      - spec: "-x"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "--exec-path"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "--config-env"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "--parent-filter"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "--subdirectory-filter"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-C"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
@@ -136,6 +151,13 @@ commands:
       - spec: "--force"
         kind: flag
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      # Finding 29: `git init --template=DIR` copies a template directory's
+      # hooks (pre-commit, commit-msg, post-checkout) into the new repository,
+      # where the next git action executes them; the directory operand is
+      # therefore code execution.
+      - spec: "--template"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: clone
         kind: positional
         effect: {kind: NetEgress, mode: Direct, valueFrom: args}
@@ -209,9 +231,6 @@ commands:
         kind: flag
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
       - spec: "-f"
-        kind: flag
-        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
-      - spec: "-x"
         kind: flag
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
       - spec: "-d"

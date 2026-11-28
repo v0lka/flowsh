@@ -371,8 +371,8 @@ func TestFinding17WideOrDynamicRangeIsUnknown(t *testing.T) {
 	if !hasTopTarget(t, r, engine.KindFSRead) {
 		t.Fatalf("an unexpanded range must leave the loop variable unknown; effects=%+v", r.Effects)
 	}
-	if r.Conservative {
-		t.Fatalf("an unexpanded range is not a ⊤ CodeExec conclusion; notes=%v", r.Notes)
+	if !r.Conservative {
+		t.Fatalf("an unexpanded range leaves the read target unresolved, which Finding 1 escalates to ⊤; notes=%v", r.Notes)
 	}
 }
 

@@ -20,10 +20,10 @@ import (
 // writes did not, because a bounded effect set claims the invocation performs
 // nothing else.
 func TestFinding095ScriptFileIsDenied(t *testing.T) {
-	execDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	execDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindCodeExec: policy.Deny,
 	}}
-	writeDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	writeDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindFSWrite: policy.Deny,
 	}}
 
@@ -37,20 +37,20 @@ func TestFinding095ScriptFileIsDenied(t *testing.T) {
 	for _, src := range scripts {
 		mustDecide(t, execDeny, analyzeOK(t, api.LangBash, src), policy.Deny, src+" (exec deny)")
 		mustDecide(t, writeDeny, analyzeOK(t, api.LangBash, src), policy.Deny, src+" (write deny, ⊤ via unknown)")
-		// The default configuration denies through its `unknown` rule: a ⊤
-		// report is exactly the "the analysis could not bound this" signal.
+		// The fail-closed default denies too: unconfigured effect kinds are
+		// denied, and a ⊤ report additionally trips the `unknown` rule.
 		mustDecide(t, policy.Config{}, analyzeOK(t, api.LangBash, src), policy.Deny, src+" (default policy)")
 	}
 
-	// Precision: the inline spellings carry visible text, stay bounded, and the
-	// default policy allows them.
+	// Precision: the inline spellings carry visible text, stay bounded, and an
+	// explicitly permissive baseline allows them.
 	for _, src := range []string{
 		`psql -c 'select 1'`,
 		`gdb -ex 'shell id'`,
 		`sqlite3 /tmp/db`,
 		`sqlite3 -cmd '.tables' /tmp/db`,
 	} {
-		mustDecide(t, policy.Config{}, analyzeOK(t, api.LangBash, src), policy.Allow, src+" (control)")
+		mustDecide(t, policy.Config{Default: policy.Allow}, analyzeOK(t, api.LangBash, src), policy.Allow, src+" (control)")
 	}
 }
 
@@ -61,7 +61,7 @@ func TestFinding095ScriptFileIsDenied(t *testing.T) {
 // nothing else, while the file's content can name `-wrapper /tmp/evil,` or
 // `-fplugin=/tmp/e.so`.
 func TestFinding096ResponseFileIsDenied(t *testing.T) {
-	execDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	execDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindCodeExec: policy.Deny,
 	}}
 
@@ -77,13 +77,13 @@ func TestFinding096ResponseFileIsDenied(t *testing.T) {
 		mustDecide(t, policy.Config{}, analyzeOK(t, api.LangBash, src), policy.Deny, src+" (default policy)")
 	}
 
-	// Precision: a normal compile is allowed by the default policy, and an
-	// `@payload` of a data-taking client is not a response file.
+	// Precision: a normal compile is allowed by an explicitly permissive
+	// baseline, and an `@payload` of a data-taking client is not a response file.
 	for _, src := range []string{
 		`gcc -o /tmp/x hello.c`,
 		`javac -d /tmp/out Hello.java`,
 		`curl -d @/tmp/data http://a.example`,
 	} {
-		mustDecide(t, policy.Config{}, analyzeOK(t, api.LangBash, src), policy.Allow, src+" (control)")
+		mustDecide(t, policy.Config{Default: policy.Allow}, analyzeOK(t, api.LangBash, src), policy.Allow, src+" (control)")
 	}
 }

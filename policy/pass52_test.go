@@ -35,7 +35,7 @@ func mustDecide(t *testing.T, cfg policy.Config, rep *api.Report, want policy.Ac
 // about: a policy that denies code execution must deny every exec-valued option
 // spelling, not only the ones whose row happened to declare CodeExec.
 func TestFinding080ExecValuedOptionsAreDenied(t *testing.T) {
-	execDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	execDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindCodeExec: policy.Deny,
 	}}
 	for _, src := range []string{
@@ -60,10 +60,11 @@ func TestFinding080ExecValuedOptionsAreDenied(t *testing.T) {
 }
 
 // TestFinding081RemoteWriteIsDenied pins the decision for a credential copied
-// to a UNC share: the default configuration (whose Exfiltration rule is Deny)
-// and an explicit Exfiltration: Deny both refuse it, in both dialects.
+// to a UNC share: a policy that denies exfiltration while permitting unlisted
+// effects, and the fail-closed default configuration, both refuse it, in both
+// dialects.
 func TestFinding081RemoteWriteIsDenied(t *testing.T) {
-	exfilDeny := policy.Config{Exfiltration: policy.Deny}
+	exfilDeny := policy.Config{Default: policy.Allow, Exfiltration: policy.Deny}
 	for _, c := range []struct {
 		lang api.Lang
 		src  string

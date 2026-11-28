@@ -409,7 +409,7 @@ func TestExecFunctionsAndAliases(t *testing.T) {
 		t.Fatalf("function body not executed: %v", effectKeys(res))
 	}
 
-	res = bash.ExecBash(`alias killall='rm -rf'; killall /tmp/a`, r)
+	res = bash.ExecBash(`shopt -s expand_aliases; alias killall='rm -rf'; killall /tmp/a`, r)
 	if !hasEffect(res, engine.KindFSWrite, "/tmp/a") {
 		t.Fatalf("alias not expanded: %v", effectKeys(res))
 	}

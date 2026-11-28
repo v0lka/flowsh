@@ -236,14 +236,33 @@ func TestCommonBinaryInventory(t *testing.T) {
 	}
 }
 
+// bareBuildToolsExecuteCode are the build drivers whose bare invocation loads
+// and executes their own build definition (security-review.md Finding 2): `sbt`,
+// `gradle`, `mvn`, … must degrade to ⊤. An invocation with an argument (`sbt
+// compile`, `mvn package`) names the operation and stays bounded, so those are
+// covered by the family probes instead.
+var bareBuildToolsExecuteCode = map[string]bool{
+	"mvn": true, "mvnw": true, "gradle": true, "mix": true, "turbo": true,
+	"nx": true, "lerna": true, "gulp": true, "grunt": true, "sbt": true,
+	"mill": true, "lein": true,
+}
+
 // TestCommonBinaryResolvesWithoutTop binds every binary in the maintained
 // inventory as a bare invocation and asserts it does not degrade to ⊤: the
 // name resolves to a command (or builtin), the result is not conservative, and
-// no effect is the ⊤ CodeExec marker.
+// no effect is the ⊤ CodeExec marker. The build drivers listed above are the
+// deliberate exception: their bare form executes the build definition, so the
+// report must degrade to ⊤ (Finding 2).
 func TestCommonBinaryResolvesWithoutTop(t *testing.T) {
 	b := newBinder(t)
 	for _, name := range commonBinaries {
 		res := bindSrc(t, b, name)
+		if bareBuildToolsExecuteCode[name] {
+			if !res.Conservative && !topCodeExec(res) {
+				t.Errorf("%s: bare build tool did not degrade to ⊤", name)
+			}
+			continue
+		}
 		if res.Resolution.Kind == bind.ResolveUnknown || res.Resolution.Name == "" {
 			t.Errorf("%s: resolved to unknown (⊤)", name)
 			continue

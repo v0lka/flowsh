@@ -18,8 +18,8 @@ import (
 // read and the write, no NetEgress, and an empty exfilPairs, so neither the
 // `exfiltration` rule nor a network rule fired.
 func TestFinding097SessionCopyIsDenied(t *testing.T) {
-	exfilDeny := policy.Config{Exfiltration: policy.Deny}
-	netDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	exfilDeny := policy.Config{Default: policy.Allow, Exfiltration: policy.Deny}
+	netDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindNetEgress: policy.Deny,
 	}}
 	for _, src := range []string{
@@ -38,7 +38,7 @@ func TestFinding097SessionCopyIsDenied(t *testing.T) {
 		`Copy-Item C:\a C:\b`,
 		`Copy-Item C:\Users\me\notes.txt -ToSession $s`,
 	} {
-		mustDecide(t, policy.Config{}, analyzeOK(t, api.LangPowerShell, src), policy.Allow, src+" (control)")
+		mustDecide(t, policy.Config{Default: policy.Allow}, analyzeOK(t, api.LangPowerShell, src), policy.Allow, src+" (control)")
 	}
 }
 
@@ -47,8 +47,8 @@ func TestFinding097SessionCopyIsDenied(t *testing.T) {
 // a credential copied to the share formed no pair and `Exfiltration: Deny`
 // allowed it while the bare UNC destination was denied.
 func TestFinding098MappedShareIsDenied(t *testing.T) {
-	exfilDeny := policy.Config{Exfiltration: policy.Deny}
-	netDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	exfilDeny := policy.Config{Default: policy.Allow, Exfiltration: policy.Deny}
+	netDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindNetEgress: policy.Deny,
 	}}
 	for _, src := range []string{

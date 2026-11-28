@@ -146,11 +146,12 @@ const (
 	ValueCwd       ValueSource = "cwd"       // the current working directory
 	ValueSelf      ValueSource = "self"      // the command's own binary/image
 	ValueLiteral   ValueSource = "literal"   // a literal encoded in the flag value
+	ValueMatched   ValueSource = "matched"   // the positional word matched by value (a subcommand alias)
 )
 
 // ValueSources is every valid value source, in canonical order.
 var ValueSources = []ValueSource{
-	ValueArgs, ValueFlagValue, ValueStdin, ValueEnv, ValueCwd, ValueSelf, ValueLiteral,
+	ValueArgs, ValueFlagValue, ValueStdin, ValueEnv, ValueCwd, ValueSelf, ValueLiteral, ValueMatched,
 }
 
 var valueSourceSet = setOf(ValueSources)
@@ -290,6 +291,12 @@ func (p Param) Validate() error {
 	// operand and losing its effect.
 	if p.Kind == ParamOption && p.Effect.ValueFrom == ValueArgs {
 		return fmt.Errorf("param %q: kind %q takes its value from the flag, so valueFrom must be %q, not %q", p.Spec, string(p.Kind), string(ValueFlagValue), string(ValueArgs))
+	}
+	// `matched` names the word a positional was matched by (a subcommand alias
+	// such as `npm test`, whose script is the alias itself and not an operand
+	// after it); a flag or an intrinsic parameter has no such word.
+	if p.Effect.ValueFrom == ValueMatched && p.Kind != ParamPositional {
+		return fmt.Errorf("param %q: valueFrom %q is only valid for kind %q, got %q", p.Spec, string(ValueMatched), string(ParamPositional), string(p.Kind))
 	}
 	if err := p.Effect.Validate(); err != nil {
 		return fmt.Errorf("param %q: effect: %w", p.Spec, err)

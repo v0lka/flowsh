@@ -141,11 +141,14 @@ func TestRmRecurseForceIsPSNotBash(t *testing.T) {
 	if r.Style != StylePS {
 		t.Fatalf("style: got %q want %q", r.Style, StylePS)
 	}
-	if r.Conservative {
-		t.Fatalf("rm should not be conservative; notes=%v", r.Notes)
+	// Finding 1: the deletion target is the unresolved `$HOME`, so the write
+	// may land anywhere; the canonical ⊤ accompanies the named FSWrite and the
+	// report is conservative (unknown → Deny), exactly as the bash spelling
+	// `rm -rf "$TARGET"` is.
+	if !r.Conservative {
+		t.Fatalf("an unresolved deletion target must be conservative; notes=%v", r.Notes)
 	}
-	// Exactly one effect: FSWrite. Crucially no bash-style effect and no ⊤.
-	onlyKinds(t, r, engine.KindFSWrite)
+	onlyKinds(t, r, engine.KindFSWrite, engine.KindCodeExec)
 	if !targetHas(r, engine.KindFSWrite, "$HOME") {
 		t.Fatalf("FSWrite target must contain $HOME; effects=%+v", r.Effects)
 	}
@@ -204,8 +207,12 @@ func TestCredentialReadGivesCredAccessAndFSRead(t *testing.T) {
 	r := Lower(p)
 	// The $env:USERPROFILE reference is now itself reported (EnvRead), the
 	// unresolved path degrades to ⊤ instead of a fabricated literal, and the
-	// credential-material read is still flagged.
-	onlyKinds(t, r, engine.KindFSRead, engine.KindCredAccess, engine.KindEnvRead)
+	// credential-material read is still flagged. Finding 1: the unresolved read
+	// target is accompanied by the canonical ⊤, so the report is conservative.
+	onlyKinds(t, r, engine.KindFSRead, engine.KindCredAccess, engine.KindEnvRead, engine.KindCodeExec)
+	if !r.Conservative {
+		t.Fatalf("an unresolved credential read must be conservative; notes=%v", r.Notes)
+	}
 	if !hasKind(r, engine.KindFSRead) {
 		t.Fatalf("expected FSRead; effects=%+v", r.Effects)
 	}

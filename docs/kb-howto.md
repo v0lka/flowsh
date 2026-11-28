@@ -107,7 +107,7 @@ commands:
 | `params[].kind` | `flag` \| `option` \| `positional` \| `assign` \| `self` | How the parameter is written. `self` is the intrinsic parameter: an effect the command contributes by the mere fact of being invoked, with no token on the command line to bind it to. |
 | `params[].effect.kind` | effect kind | From the core's closed set (`FSRead`, `FSWrite`, `NetEgress`, `CredAccess`, …). |
 | `params[].effect.mode` | `Direct` \| `Transitive` \| `Ambient` \| `Conditional` | How the effect happens. |
-| `params[].effect.valueFrom` | `args` \| `flagValue` \| `stdin` \| `env` \| `cwd` \| `self` \| `literal` | Which token of the invocation becomes the effect's target. An `option` consumes the token that follows it, so its value is `flagValue` and never `args`; a `self` parameter requires `self`. |
+| `params[].effect.valueFrom` | `args` \| `flagValue` \| `stdin` \| `env` \| `cwd` \| `self` \| `literal` \| `matched` | Which token of the invocation becomes the effect's target. An `option` consumes the token that follows it, so its value is `flagValue` and never `args`; a `self` parameter requires `self`; `matched` (positional only) targets the subcommand word itself (`npm test` → `CodeExec[{test}]`). |
 | `params[].effect.fileRef` | bool | Optional; `@file` convention, valid only with `valueFrom: flagValue`. |
 | `params[].also` | list of effect | Optional secondary effects the same token contributes. Each entry is an ordinary effect — of a kind the primary and the other entries do not already use, and never carrying `fileRef`. |
 

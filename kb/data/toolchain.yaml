@@ -579,6 +579,18 @@ commands:
       - spec: "--settings"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 67: `-Dmaven.ext.class.path=DIR` names where Maven looks for
+      # core extensions — jars whose classes run before the POM is read, with
+      # or without a goal on the command line; `-Dclassworlds.conf=FILE` swaps
+      # the launcher's class-world. Both are glued spellings, so the longest
+      # declared spec binds the value and the generic -D below stays a plain
+      # system property.
+      - spec: "-Dmaven.ext.class.path"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-Dclassworlds.conf"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-D"
         kind: option
         effect: {kind: EnvWrite, mode: Direct, valueFrom: flagValue}
@@ -627,12 +639,15 @@ commands:
       - spec: TASK
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+      # Finding 64: the build file is a Groovy/Kotlin program Gradle compiles and
+      # runs (tasks, `doLast`, `exec`), so the operand is code execution —
+      # the same class as -I/--init-script below.
       - spec: "-b"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "--build-file"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-p"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
@@ -654,6 +669,13 @@ commands:
       - spec: "--exclude-task"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 64: `org.gradle.jvmargs` is the argument list of the build JVM,
+      # which accepts -javaagent:/-agentlib:/-agentpath:/-XX:OnError=; the
+      # value is a glued property, so the longest declared spec binds it and
+      # the generic -D stays a plain system property.
+      - spec: "-Dorg.gradle.jvmargs"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-D"
         kind: option
         effect: {kind: EnvWrite, mode: Direct, valueFrom: flagValue}
@@ -1485,21 +1507,46 @@ commands:
       - spec: build
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      # Finding 154: `vite preview` serves the build output directory over
+      # HTTP ("serve the build output directory (--outDir) over HTTP", Vite
+      # CLI reference), so the directory is read and its files leave to
+      # whoever connects: an egress whose destination the analysis cannot
+      # know (⊤), beside the listening NetIngress the row already declared.
+      # The same egress is not attached to `dev`: it serves the project root
+      # rather than a secret-bearing output directory.
       - spec: preview
         kind: positional
         effect: {kind: NetIngress, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: env
       - spec: optimize
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
       - spec: "--host"
         kind: flag
         effect: {kind: NetIngress, mode: Direct, valueFrom: args}
+      # Finding 154: --outDir is written by build/optimize and read by preview
+      # (and dev); one row cannot tell the subcommands apart, so the option
+      # carries both effects — the read is the one the preview server's
+      # disclosure needs, the write the one build performs. The read is an
+      # over-report for build/optimize and the write for preview/dev.
       - spec: "--outDir"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+        also:
+          - kind: FSRead
+            mode: Direct
+            valueFrom: flagValue
+      # Finding 24: a Vite config is a JS module executed when loaded.
       - spec: "--config"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        also:
+          - kind: CodeExec
+            mode: Direct
+            valueFrom: flagValue
       - spec: "--version"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}
@@ -1961,9 +2008,11 @@ commands:
   - name: pm2
     dialect: pkgmgr
     params:
+      # Finding 41: `pm2 start SCRIPT` / `pm2 start npm -- …` runs the script
+      # or package script, which is arbitrary code.
       - spec: start
         kind: positional
-        effect: {kind: ProcSpawn, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: restart
         kind: positional
         effect: {kind: ProcSpawn, mode: Direct, valueFrom: args}
@@ -2048,9 +2097,13 @@ commands:
   - name: uvx
     dialect: pkgmgr
     params:
+      # The executed tool comes from a package the command line names only
+      # indirectly (`uvx rm`, `uvx --from pkg x`), so the payload target is not
+      # statically known: degrade to the canonical ⊤ (Finding 2) rather than
+      # report a bounded CodeExec of the first word.
       - spec: COMMAND
         kind: positional
-        effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Transitive, valueFrom: env}
       - spec: "--from"
         kind: option
         effect: {kind: NetEgress, mode: Direct, valueFrom: flagValue}
@@ -2591,6 +2644,22 @@ commands:
       - spec: trust
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      # Finding 147: `--notebook-dir=DIR` (and its underscore spelling) names
+      # the directory tree the notebook server serves over HTTP — the secrets
+      # under it are what a client downloads — so the directory is read.
+      # `--ip=ADDR` binds the listener; a non-loopback address (0.0.0.0, a
+      # host address) exposes those reads to the network, so it is the egress
+      # sink the read pairs with. A wildcard the host grammar rejects drops
+      # the sink; an empty or dynamic value leaves it unresolved (⊤).
+      - spec: "--notebook-dir"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      - spec: "--notebook_dir"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      - spec: "--ip"
+        kind: option
+        effect: {kind: NetEgress, mode: Direct, valueFrom: flagValue}
       - spec: "--version"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}
@@ -2601,12 +2670,27 @@ commands:
   - name: twine
     dialect: pkgmgr
     params:
+      # Finding 143: `twine upload|register FILE…` reads each local
+      # distribution and uploads it — to the repository -r/--repository-url
+      # names, otherwise to the configured one (.pypirc / TWINE_REPOSITORY_URL,
+      # hence ⊤: valueFrom env). The file operand used to bind to the NetEgress
+      # positional, where the host-shaped gate dropped it as a non-address, so
+      # the upload showed no read and formed no pair; the read is now the
+      # positional's primary effect and the registry contact rides on it.
       - spec: upload
         kind: positional
-        effect: {kind: NetEgress, mode: Direct, valueFrom: args}
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: env
       - spec: register
         kind: positional
-        effect: {kind: NetEgress, mode: Direct, valueFrom: args}
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: env
       - spec: check
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
@@ -2666,6 +2750,12 @@ commands:
   - name: javac
     dialect: pkgmgr
     params:
+      - spec: "-Xplugin"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-J"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       # Finding 26: javac writes Hello.class beside the source when -d is
       # absent (the default output root is the source's directory).
       - spec: SRC
@@ -2735,6 +2825,15 @@ commands:
   - name: javadoc
     dialect: pkgmgr
     params:
+      - spec: "-doclet"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-docletpath"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-J"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: SRC
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
@@ -2790,6 +2889,9 @@ commands:
   - name: jar
     dialect: pkgmgr
     params:
+      - spec: "-J"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: c
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
@@ -2875,6 +2977,9 @@ commands:
   - name: jshell
     dialect: pkgmgr
     params:
+      - spec: "-J"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: SCRIPT
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
@@ -2893,9 +2998,14 @@ commands:
       - spec: "-D"
         kind: option
         effect: {kind: EnvWrite, mode: Direct, valueFrom: flagValue}
+      # Finding 52: --startup/--add-startup name a file jshell executes as code
+      # (the one-run replacement for / addition to the startup definitions).
       - spec: "--startup"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue, fileRef: true}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "--add-startup"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "--execution"
         kind: option
         effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
@@ -2954,9 +3064,14 @@ commands:
       - spec: "-providerclass"
         kind: option
         effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      # Finding 49: -J<flag> is handed to the JVM before keytool itself runs;
+      # -javaagent:/-agentlib:/-agentpath: load an agent whose premain executes
+      # first (proven on JDK 25). The flag is a VM option, not an environment
+      # variable, so the value is code execution, as for every other JDK
+      # launcher.
       - spec: "-J"
         kind: option
-        effect: {kind: EnvWrite, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-genkeypair"
         kind: flag
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
@@ -3040,6 +3155,9 @@ commands:
   - name: scala
     dialect: pkgmgr
     params:
+      - spec: "-J"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: SCRIPT
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
@@ -3077,6 +3195,9 @@ commands:
   - name: scalac
     dialect: pkgmgr
     params:
+      - spec: "-J"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: SRC
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
@@ -3123,6 +3244,12 @@ commands:
       - spec: TASK
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+      # Finding 66: `-J<flag>` is passed to the sbt launcher's JVM, so
+      # -J-javaagent:… runs an agent's premain before sbt itself; the value is
+      # the VM option, as for every JDK launcher (Finding 49).
+      - spec: "-J"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-batch"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}
@@ -3132,6 +3259,13 @@ commands:
       - spec: "-Dsbt.log.noformat"
         kind: flag
         effect: {kind: EnvWrite, mode: Direct, valueFrom: args}
+      # Finding 66: `-Dsbtoptsfile=FILE` redirects the launcher to a file of
+      # JVM options (-J-javaagent:…), which is code execution; the glued
+      # spelling lets the longest declared spec bind it, so the generic -D
+      # stays a plain system property.
+      - spec: "-Dsbtoptsfile"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-D"
         kind: option
         effect: {kind: EnvWrite, mode: Direct, valueFrom: flagValue}
@@ -3225,6 +3359,9 @@ commands:
   - name: kotlin
     dialect: pkgmgr
     params:
+      - spec: "-J"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: SCRIPT
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
@@ -3256,6 +3393,12 @@ commands:
   - name: kotlinc
     dialect: pkgmgr
     params:
+      # Finding 49: the kotlinc launcher script appends everything after -J to
+      # the java argument list, so -J-javaagent:… loads an agent before the
+      # compiler starts.
+      - spec: "-J"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: SRC
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
@@ -3364,18 +3507,23 @@ commands:
       - spec: TARGET
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+      # Finding 65: the build file is an Ant program whose <exec>/<java>/<script>
+      # tasks run whatever the file says, so the operand is code execution —
+      # the same class as -logger/-listener below.
       - spec: "-buildfile"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-f"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-file"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      # Finding 65: a jar on -lib is added to Ant's classpath, where <taskdef>
+      # and <scriptdef> load and run its classes.
       - spec: "-lib"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-D"
         kind: option
         effect: {kind: EnvWrite, mode: Direct, valueFrom: flagValue}
@@ -3514,18 +3662,21 @@ commands:
   - name: clojure
     dialect: pkgmgr
     params:
+      - spec: "-J"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-M"
         kind: flag
-        effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-X"
         kind: flag
-        effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-T"
         kind: flag
-        effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-A"
         kind: flag
-        effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-Sdeps"
         kind: option
         effect: {kind: NetEgress, mode: Direct, valueFrom: flagValue}
@@ -3541,6 +3692,30 @@ commands:
       - spec: "-Stree"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}
+      # Finding 22: clojure.main's init/main options are passed through by the
+      # CLI script (`-e/--eval`, `-i/--init`, `-m/--main`), and a bare script
+      # operand is a Clojure program — all code execution.
+      - spec: "-e"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "--eval"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "-i"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "--init"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "-m"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "--main"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: SCRIPT
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "--version"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}
@@ -3610,6 +3785,14 @@ commands:
       - spec: "--settings"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 67 (mvnd shares mvn's command line): core-extension path and
+      # class-world configuration are code execution, not system properties.
+      - spec: "-Dmaven.ext.class.path"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+      - spec: "-Dclassworlds.conf"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: "-D"
         kind: option
         effect: {kind: EnvWrite, mode: Direct, valueFrom: flagValue}

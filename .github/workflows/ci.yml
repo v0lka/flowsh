@@ -30,10 +30,14 @@ jobs:
         shell: bash
     steps:
       - name: checkout
-        uses: actions/checkout@v4
+        # Third-party actions are pinned to full commit SHAs (version in the
+        # trailing comment), the same convention as release.yml: a `@vN` tag is
+        # mutable and would let a moved upstream tag run under this CI's token.
+        # To bump a pin: git ls-remote https://github.com/actions/checkout 'refs/tags/v4*'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: setup go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           check-latest: true
@@ -52,6 +56,35 @@ jobs:
 
       - name: vet
         run: go vet ./...
+
+      # Supply-chain integrity (security-review.md F156): every third-party
+      # action a workflow uses must be pinned to a full commit SHA, so a moved
+      # upstream tag cannot run under a job holding `contents: write`,
+      # `id-token: write` or `attestations: write`. This is the workflow-side
+      # twin of TestWorkflowActionsPinned: it guards the CI configuration even
+      # if the Go tests are skipped. Local actions and digest-pinned container
+      # images are immutable and exempt.
+      - name: actions pinned to commit SHA
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          bad=0
+          for f in .github/workflows/*.yml .github/workflows/*.yaml; do
+            [ -e "$f" ] || continue
+            while IFS= read -r ref; do
+              [ -n "$ref" ] || continue
+              case "$ref" in
+                ./*) continue ;;
+                docker://*@sha256:*) continue ;;
+              esac
+              sha="${ref##*@}"
+              if ! printf '%s\n' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+                echo "$f: action not pinned to a full commit SHA: $ref"
+                bad=1
+              fi
+            done < <(grep -hE '^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*' "$f" \
+                     | sed -E 's/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*//; s/[[:space:]]+#.*$//')
+          done
+          exit $bad
 
       # Supply-chain integrity (SECURITY.md — Build, Release & Supply-Chain
       # Integrity): verify the module graph against go.sum, then scan for known
@@ -72,7 +105,7 @@ jobs:
       # Lint with the repository's pinned configuration (.golangci.yml). The
       # action validates that config against the schema for the pinned version.
       - name: lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.14.0
 

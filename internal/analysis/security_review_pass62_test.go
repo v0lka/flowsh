@@ -240,9 +240,15 @@ func TestPass62BuildDriverRunsRecipes(t *testing.T) {
 			t.Errorf("%q: grade %s, want Critical", src, rep.Score.Grade)
 		}
 	}
-	// Control: an ordinary test run is a spawn of the runner, not code loading.
-	if rep := a.Analyze(LangBash, `pytest tests/`); hasKind(rep, engine.KindCodeExec) {
+	// Control: an invocation with no file or module operand only spawns the
+	// runner — it loads no code. The file-bearing form is deliberately NOT the
+	// control: a `pytest FILE` operand is executed as a test module, so it is
+	// CodeExec (Finding 58).
+	if rep := a.Analyze(LangBash, `pytest -q`); hasKind(rep, engine.KindCodeExec) {
 		t.Errorf("plain pytest gained CodeExec: %v", rep.Effects)
+	}
+	if rep := a.Analyze(LangBash, `pytest tests/`); !hasKind(rep, engine.KindCodeExec) {
+		t.Errorf("pytest FILE must execute the test module (Finding 58): %v", rep.Effects)
 	}
 }
 

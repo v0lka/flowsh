@@ -122,12 +122,22 @@ commands:
       - spec: "--ext"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 24: -f/--format loads a formatter as a JS module and executes
+      # it, exactly like the -c/--config module.
       - spec: "-f"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        also:
+          - kind: CodeExec
+            mode: Direct
+            valueFrom: flagValue
       - spec: "--format"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        also:
+          - kind: CodeExec
+            mode: Direct
+            valueFrom: flagValue
       - spec: "--max-warnings"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
@@ -189,6 +199,15 @@ commands:
         kind: flag
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
       - spec: "--config"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        also:
+          - kind: CodeExec
+            mode: Direct
+            valueFrom: flagValue
+      # Finding 25: --plugin loads a JS module and executes it, exactly like
+      # --config.
+      - spec: "--plugin"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
         also:
@@ -1365,9 +1384,25 @@ commands:
   - name: serve
     dialect: build
     params:
+      # Finding 144: `serve PATH` is a static file server: every file under
+      # PATH (or the file PATH names) is read and handed to whoever connects,
+      # in the default directory mode as much as under -s/--single. The read
+      # is modelled here for both modes, and the listening server is also an
+      # egress — the served bytes leave to an unknown destination (⊤: the
+      # clients) — so a secret read under PATH forms the exfiltration pair;
+      # NetIngress alone is not an egress sink and never paired. The egress is
+      # the row's primary effect (the dialect's egress tier is reviewed in
+      # kb/loader_test.go); the listen and the read are its secondary effects.
       - spec: PATH
         kind: positional
-        effect: {kind: NetIngress, mode: Direct, valueFrom: args}
+        effect: {kind: NetEgress, mode: Direct, valueFrom: env}
+        also:
+          - kind: NetIngress
+            mode: Direct
+            valueFrom: args
+          - kind: FSRead
+            mode: Direct
+            valueFrom: args
       - spec: "-l"
         kind: option
         effect: {kind: NetIngress, mode: Direct, valueFrom: flagValue}
@@ -1399,9 +1434,13 @@ commands:
     aliases:
       - py.test
     params:
+      - spec: "--pyargs"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      # Finding 58: a pytest file/module is executed, not merely spawned.
       - spec: FILE
         kind: positional
-        effect: {kind: ProcSpawn, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-k"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
@@ -1551,9 +1590,10 @@ commands:
     aliases:
       - coverage3
     params:
+      # Finding 58: `coverage run FILE` executes the Python file.
       - spec: run
         kind: positional
-        effect: {kind: ProcSpawn, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: report
         kind: positional
         effect: {kind: Stdio, mode: Direct, valueFrom: args}

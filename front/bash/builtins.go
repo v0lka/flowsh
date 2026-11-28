@@ -3,6 +3,7 @@ package bash
 import (
 	"encoding/base64"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -123,6 +124,119 @@ func trapHasAction(argv []string) bool {
 		return a != "-" && a != ""
 	}
 	return false
+}
+
+// trapRegistersAction reports whether a `trap` invocation registers an action:
+// trapHasAction over the expanded words, or a first operand that is not a
+// literal word (and not an option) — the text of an action the analysis could
+// not resolve is empty, but the handler still runs whatever the value holds
+// (Finding 93). args are the invocation's words (the command name excluded),
+// so args[i] carries the literalness of argv[i].
+func trapRegistersAction(argv []string, args []*Word) bool {
+	if len(argv) > 0 && !strings.HasPrefix(argv[0], "-") && wordDynamic(&Command{Args: args}, 0) {
+		return true
+	}
+	return trapHasAction(argv)
+}
+
+// fcListsHistory reports whether a `fc` invocation only lists or edits
+// nothing: the -l/--list form prints history and runs no editor. Every other
+// form (`fc`, `fc N`, `fc -e CMD`, `fc -s`) opens an editor on the selected
+// history commands and then re-executes them, so it is code execution the
+// command line does not show (Finding 75).
+func fcListsHistory(argv []string) bool {
+	for _, a := range argv {
+		if a == "--" {
+			return false
+		}
+		if a == "-l" || a == "--list" {
+			return true
+		}
+		if len(a) > 1 && a[0] == '-' && strings.ContainsRune(a[1:], 'l') && !strings.HasPrefix(a, "--") {
+			return true
+		}
+	}
+	return false
+}
+
+// fcNamesEditor reports whether a `fc` invocation names its editor explicitly
+// (-e EDITOR, --editor=EDITOR): the knowledge base then reports CodeExec over
+// the editor it runs. The form without -e picks $FCEDIT/$EDITOR/emacs at run
+// time, which the command line does not show (Finding 75).
+func fcNamesEditor(argv []string) bool {
+	for i, a := range argv {
+		if a == "--" {
+			return false
+		}
+		if a == "-e" || a == "--editor" {
+			return i+1 < len(argv)
+		}
+		if strings.HasPrefix(a, "-e") && len(a) > 2 && !strings.HasPrefix(a, "--") {
+			return true
+		}
+		if strings.HasPrefix(a, "--editor=") {
+			return true
+		}
+		if len(a) > 1 && a[0] == '-' && strings.ContainsRune(a[1:], 'l') && !strings.HasPrefix(a, "--") {
+			return true // listing form: no editor at all
+		}
+	}
+	return false
+}
+
+// shortFlagCluster reports whether one of argv's short-flag clusters (-r, -rn,
+// -R) carries one of the given letters. `--` ends the flags; the tools below
+// document no long forms for these letters.
+func shortFlagCluster(argv []string, letters ...rune) bool {
+	for _, a := range argv {
+		if a == "--" {
+			return false
+		}
+		if len(a) > 1 && a[0] == '-' && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], string(letters)) {
+			return true
+		}
+	}
+	return false
+}
+
+// historyLoads reports whether a `history`/`fc` invocation reads a history
+// file into the in-memory history: `history -r FILE`, `history -n FILE` and
+// `fc -R FILE` (Finding 112).
+func historyLoads(name string, argv []string) bool {
+	switch name {
+	case "fc":
+		return shortFlagCluster(argv, 'R')
+	case "history":
+		return shortFlagCluster(argv, 'r', 'n')
+	}
+	return false
+}
+
+// historyPrints reports whether the invocation prints the in-memory history
+// (`history`, `history N`, `fc -l`): its stdout then carries what the history
+// holds. Every other `history` flag (-c clear, -d delete, -p substitute, -s,
+// -a/-w/-n/-r file transfer) prints nothing.
+func historyPrints(name string, argv []string) bool {
+	if name == "fc" {
+		return fcListsHistory(argv)
+	}
+	if name != "history" {
+		return false
+	}
+	for _, a := range argv {
+		if a == "--" {
+			return true
+		}
+		if len(a) > 1 && a[0] == '-' && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "cdnprs") {
+			return false
+		}
+	}
+	return true
+}
+
+// historyClears reports `history -c`, which forgets the in-memory history.
+func historyClears(name string, argv []string) bool {
+	return name == "history" && shortFlagCluster(argv, 'c')
 }
 
 // shellOnlyBuiltins are builtins that only manipulate the shell's own state and
@@ -326,35 +440,85 @@ func (it *interp) base64Out(argv []string) (string, bool) {
 
 // builtinState applies the state component of a builtin's transfer function to
 // Σ. It is deliberately silent about effects: those come from the binding layer,
-// which knows the builtin's declared effect set.
-func (it *interp) builtinState(name string, argv []string) {
+// which knows the builtin's declared effect set. cmd is the invocation, whose
+// words carry the literalness of each operand: a directory builtin whose
+// operand the analysis cannot resolve makes the working directory unknown
+// instead of resolving it to a fabricated one (Finding 80).
+func (it *interp) builtinState(name string, argv []string, cmd *Command) {
 	switch name {
 	case "cd":
-		dir := it.state.envGet("HOME")
-		if len(argv) > 0 {
-			dir = argv[0]
+		dir, dynamic := cdDirectory(argv, it.state, cmd)
+		switch {
+		case dynamic:
+			it.cwdUnknown("cd operand is not statically known", cmd)
+		default:
+			it.changeDir(dir, it.cdpathCandidates(dir))
 		}
-		if dir == "-" {
-			dir = it.state.envGet("OLDPWD")
+
+	case "pushd":
+		it.pushdState(argv, cmd)
+
+	case "popd":
+		it.popdState(argv, cmd)
+
+	case "dirs":
+		// `dirs -c` clears the directory stack; the listing forms change
+		// nothing.
+		for _, a := range argv {
+			if a == "-c" || a == "--clear" {
+				it.state.Dirs = nil
+			}
 		}
-		if dir == "" {
-			dir = "/"
-		}
-		nwd := resolveCwd(it.state.PWD, dir)
-		it.state.PWD = nwd
-		it.state.SetKnown("PWD", nwd, engine.TaintBottom())
 
 	case "umask":
 		if len(argv) > 0 && !strings.HasPrefix(argv[0], "-") {
 			it.state.Umask = argv[0]
 		}
 
-	case "unset":
+	case "shopt":
+		// bash's shopt toggles optional shell behaviour. The two options that
+		// change what the analysis may assume are modelled: expand_aliases
+		// decides whether an alias rewrites a later command word, and
+		// nocasematch decides which case arm runs (Findings 35/36).
+		set := true
 		for _, a := range argv {
-			if strings.HasPrefix(a, "-") {
-				continue
+			switch a {
+			case "-s", "--set":
+				set = true
+			case "-u", "--unset":
+				set = false
+			case "expand_aliases":
+				it.state.ExpandAliases = set
+			case "nocasematch":
+				it.state.NoCaseMatch = set
+			case "lastpipe":
+				// With lastpipe the last pipeline stage runs in the current
+				// shell, so its assignments survive the pipeline (Finding 122).
+				it.state.Lastpipe = set
 			}
-			it.state.Unset(a)
+		}
+
+	case "unset":
+		// bash's `unset` defaults to variables (`-v`) and `unset -f` removes
+		// functions. Removing a function must delete it from the executable
+		// table, otherwise `curl() { :; }; unset -f curl; curl …` still calls
+		// the dead body (Finding 4).
+		unsetFuncs := false
+		for _, a := range argv {
+			switch {
+			case a == "-f" || a == "--functions":
+				unsetFuncs = true
+			case a == "-v" || a == "--variables":
+				unsetFuncs = false
+			case strings.HasPrefix(a, "-"):
+				// An option that selects neither table: ignore it.
+			default:
+				if unsetFuncs {
+					delete(it.state.Funcs, a)
+				} else {
+					it.state.Unset(a)
+				}
+			}
 		}
 
 	case "alias":
@@ -401,6 +565,42 @@ func readVars(argv []string) []string {
 	return out
 }
 
+// mapfileValueOptions are the mapfile/readarray options that take a VALUE
+// (-n N, -s N, -O N, -S N, -d DELIM, -u FD, -c COUNT, -C COMMAND); -t and -v
+// are flags. Skipping only the option letter left its value to be taken for
+// the array name (`mapfile -n 1 x` named "1"), so the array the shell really
+// fills never received the input's provenance (Finding 82).
+var mapfileValueOptions = map[string]bool{
+	"-n": true, "-s": true, "-O": true, "-S": true,
+	"-d": true, "-u": true, "-c": true, "-C": true,
+}
+
+// mapfileArrayName returns the name of the array mapfile/readarray fills: the
+// positional operand after every option and option value, MAPFILE by default.
+func mapfileArrayName(argv []string) string {
+	opts := true
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if !opts {
+			return a
+		}
+		switch {
+		case a == "--":
+			opts = false
+		case mapfileValueOptions[a]:
+			// The option's value is the next word, whatever it looks like.
+			i++
+		case strings.HasPrefix(a, "--") && strings.Contains(a, "="):
+			// --suffix-length=N and the like carry their value attached.
+		case strings.HasPrefix(a, "-"):
+			// A flag (-t, -v), a cluster, or an unknown option.
+		default:
+			return a
+		}
+	}
+	return "MAPFILE"
+}
+
 // resolveCwd resolves dir against the current working directory base, treating
 // absolute paths and $HOME-relative paths as the shell does.
 func resolveCwd(base, dir string) string {
@@ -414,4 +614,303 @@ func resolveCwd(base, dir string) string {
 		base = "/"
 	}
 	return path.Clean(path.Join(base, dir))
+}
+
+// ===========================================================================
+// Working-directory tracking: cd, pushd, popd, CDPATH (Finding 80)
+// ===========================================================================
+
+// cdOptionCluster reports whether s spells a cluster of cd's value-less
+// options: -L, -P, -e and -@ (bash: `cd [-e] [-L|-P] [@] [dir]`), so `-LP`
+// and `-Pe` are option words and not the directory operand.
+func cdOptionCluster(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		switch c {
+		case 'L', 'P', 'e', '@':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// wordDynamic reports whether the i-th operand word (argv index, the command
+// name excluded) expanded from something the analysis could not resolve.
+func wordDynamic(cmd *Command, i int) bool {
+	if cmd == nil || i < 0 || i >= len(cmd.Args) || cmd.Args[i] == nil {
+		return false
+	}
+	return !cmd.Args[i].Literal
+}
+
+// cdDirectory returns the directory a `cd` invocation changes into: the first
+// operand after the options (-L, -P, -e, -@, their clusters and `--`), `-` for
+// $OLDPWD, and $HOME when no operand is given. dynamic reports an operand the
+// analysis could not resolve, which leaves the working directory unknown
+// rather than resolved against a fabricated one (Finding 80). A literal empty
+// operand is bash's successful no-op and names the current directory.
+func cdDirectory(argv []string, st *State, cmd *Command) (dir string, dynamic bool) {
+	i := 0
+	for i < len(argv) {
+		a := argv[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if len(a) > 1 && a[0] == '-' && cdOptionCluster(a[1:]) {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(argv) {
+		return st.envGet("HOME"), false
+	}
+	if wordDynamic(cmd, i) {
+		return "", true
+	}
+	dir = argv[i]
+	if dir == "" {
+		return st.PWD, false
+	}
+	if dir == "-" {
+		return st.envGet("OLDPWD"), false
+	}
+	return dir, false
+}
+
+// cdpathCandidates lists the directories `cd NAME` may change into through
+// CDPATH: bash searches the colon-separated entries for NAME (an empty entry
+// meaning the current directory) and changes into the first that holds it,
+// falling back to ./NAME. The analysis cannot tell which entry matched, so
+// every entry other than the current directory becomes a candidate the later
+// relative operands are also resolved against; PWD keeps the fallback
+// resolution (Finding 80). A name containing a slash is never searched.
+func (it *interp) cdpathCandidates(dir string) []string {
+	if dir == "" || dir == "-" || strings.Contains(dir, "/") {
+		return nil
+	}
+	cdpath := it.state.envGet("CDPATH")
+	if cdpath == "" {
+		return nil
+	}
+	base := it.state.PWD
+	rel := resolveCwd(base, dir)
+	var out []string
+	for _, e := range strings.Split(cdpath, ":") {
+		cand := resolveCwd(base, path.Join(e, dir))
+		if cand == "" || cand == rel || slices.Contains(out, cand) {
+			continue
+		}
+		out = append(out, cand)
+	}
+	return out
+}
+
+// changeDir moves the tracked working directory to dir (resolved against the
+// current one) and records the previous one as OLDPWD, as bash does for every
+// directory-changing builtin. alt carries the CDPATH candidates of the new
+// directory. A relative dir resolved against an unknown current directory
+// stays unknown.
+func (it *interp) changeDir(dir string, alt []string) {
+	old := it.state.PWD
+	if old != "" {
+		it.state.SetKnown("OLDPWD", old, engine.TaintBottom())
+	}
+	nwd := resolveCwd(old, dir)
+	if old == "" && !strings.HasPrefix(dir, "/") {
+		nwd = ""
+	}
+	it.state.PWD = nwd
+	it.state.CwdAlt = alt
+	it.state.SetKnown("PWD", nwd, engine.TaintBottom())
+}
+
+// cwdUnknown makes the tracked working directory unknown: a later relative
+// operand can then name any file, so the report degrades to ⊤ instead of
+// resolving the operand against the previous directory (Finding 80).
+func (it *interp) cwdUnknown(why string, cmd *Command) {
+	if cmd != nil {
+		it.cwdUnknownAt(why, cmd.Name, cmd.Pos)
+		return
+	}
+	it.cwdUnknownAt(why, "cd", Pos{})
+}
+
+// cwdUnknownAt is cwdUnknown naming the construct (text, pos) that made the
+// working directory unknown in the ⊤ effect's derivation.
+func (it *interp) cwdUnknownAt(why, text string, pos Pos) {
+	it.state.PWD = ""
+	it.state.Dirs = nil
+	it.state.CwdAlt = nil
+	it.state.SetUnknown("PWD", engine.TaintBottom())
+	e := it.markTopEffect(why)
+	it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: text, Loc: sourceLoc(pos, it.prog.File)})
+}
+
+// dirStackEffect reports the metadata change a directory-changing builtin
+// performs on the directory it enters, so pushd/popd are reported like cd
+// (their knowledge-base rows are shell-only, so the binding layer emits
+// nothing for them).
+func (it *interp) dirStackEffect(cmd *Command) {
+	if it.state.PWD == "" {
+		return
+	}
+	pos := Pos{}
+	if cmd != nil {
+		pos = cmd.Pos
+	}
+	it.emit(engine.KindFSMeta, engine.ScopeOf(it.state.PWD), engine.ModeDirect, engine.CertaintyCertain,
+		engine.TaintBottom(), it.redirectAtom(pos, it.state.PWD))
+}
+
+// stackIndex parses a directory-stack operand: +N counts from the left of the
+// listing dirs prints (0 = the current directory), -N from the right.
+func stackIndex(arg string) (n int, fromEnd, ok bool) {
+	if len(arg) < 2 || (arg[0] != '+' && arg[0] != '-') {
+		return 0, false, false
+	}
+	n, err := strconv.Atoi(arg[1:])
+	if err != nil || n < 0 {
+		return 0, false, false
+	}
+	return n, arg[0] == '-', true
+}
+
+// stack returns the directory listing dirs prints: the current directory
+// followed by the pushed entries.
+func (st *State) stack() []string {
+	return append([]string{st.PWD}, st.Dirs...)
+}
+
+// pushdState applies `pushd`: with a directory operand it pushes the current
+// directory and changes into it (or, with -n, pushes without changing); with
+// no operand it exchanges the two top entries; with +N/-N it rotates the stack
+// so that the named entry becomes the current directory (Finding 80).
+func (it *interp) pushdState(argv []string, cmd *Command) {
+	i, noChange := 0, false
+	for i < len(argv) {
+		a := argv[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if _, _, ok := stackIndex(a); ok {
+			break
+		}
+		if a == "-n" || a == "--no-directory" {
+			noChange = true
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			// An option the analysis does not model (-q, --quiet, a cluster):
+			// it changes no operand position.
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(argv) {
+		if len(it.state.Dirs) > 0 {
+			top := it.state.Dirs[0]
+			it.state.Dirs[0] = it.state.PWD
+			it.changeDir(top, nil)
+			it.dirStackEffect(cmd)
+		}
+		return
+	}
+	arg := argv[i]
+	if n, fromEnd, ok := stackIndex(arg); ok {
+		it.stackRotate(n, fromEnd, noChange, cmd)
+		return
+	}
+	if wordDynamic(cmd, i) {
+		it.cwdUnknown("pushd operand is not statically known", cmd)
+		return
+	}
+	if arg == "" {
+		return
+	}
+	it.state.Dirs = append([]string{it.state.PWD}, it.state.Dirs...)
+	if noChange {
+		return
+	}
+	it.changeDir(arg, it.cdpathCandidates(arg))
+	it.dirStackEffect(cmd)
+}
+
+// stackRotate implements `pushd +N` / `pushd -N`: the Nth entry of the listing
+// becomes the top, the stack is rotated around it and — unless noChange (-n) —
+// the shell changes into it. An index out of range is bash's error: no change.
+func (it *interp) stackRotate(n int, fromEnd, noChange bool, cmd *Command) {
+	stack := it.state.stack()
+	idx := n
+	if fromEnd {
+		idx = len(stack) - n
+	}
+	if idx <= 0 || idx >= len(stack) {
+		return
+	}
+	rotated := append(append([]string{}, stack[idx:]...), stack[:idx]...)
+	it.state.Dirs = rotated[1:]
+	if noChange {
+		return
+	}
+	it.changeDir(rotated[0], nil)
+	it.dirStackEffect(cmd)
+}
+
+// popdState applies `popd`: with no operand it removes the top entry below the
+// current directory and changes into it (or, with -n, only removes it); with
+// +N/-N it removes the named entry without changing directory (Finding 80).
+func (it *interp) popdState(argv []string, cmd *Command) {
+	i, noChange := 0, false
+	for i < len(argv) {
+		a := argv[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if _, _, ok := stackIndex(a); ok {
+			break
+		}
+		if a == "-n" || a == "--no-directory" {
+			noChange = true
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(argv) {
+		if len(it.state.Dirs) == 0 {
+			return
+		}
+		top := it.state.Dirs[0]
+		it.state.Dirs = it.state.Dirs[1:]
+		if noChange {
+			return
+		}
+		it.changeDir(top, nil)
+		it.dirStackEffect(cmd)
+		return
+	}
+	if n, fromEnd, ok := stackIndex(argv[i]); ok {
+		stack := it.state.stack()
+		idx := n
+		if fromEnd {
+			idx = len(stack) - n
+		}
+		if idx <= 0 || idx > len(it.state.Dirs) {
+			return
+		}
+		it.state.Dirs = append(it.state.Dirs[:idx-1:idx-1], it.state.Dirs[idx:]...)
+	}
 }

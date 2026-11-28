@@ -73,6 +73,36 @@ type State struct {
 	Umask   string            `json:"umask"`
 	Funcs   map[string]*Func  `json:"funcs,omitempty"`
 	Aliases map[string]string `json:"aliases,omitempty"`
+	// ExpandAliases records `shopt -s expand_aliases`. bash expands aliases in
+	// a non-interactive shell only when the option is set, so an alias
+	// declared without it does not rewrite the following command (Finding 35).
+	ExpandAliases bool `json:"expandAliases,omitempty"`
+	// NoCaseMatch records `shopt -s nocasematch`: case patterns then match
+	// case-insensitively, so an arm that looks unmatched is the one bash runs
+	// (Finding 36).
+	NoCaseMatch bool `json:"nocasematch,omitempty"`
+	// Lastpipe records `shopt -s lastpipe`: the last stage of a pipeline then
+	// runs in the current shell rather than a subshell, so an assignment it
+	// performs (mapfile/read) persists after the pipeline (Finding 122).
+	Lastpipe bool `json:"lastpipe,omitempty"`
+	// HistoryTaint is the provenance of the history file a statement loaded
+	// into the in-memory history (`history -r FILE`, `fc -R FILE`): a later
+	// `history`/`fc -l` prints those lines, so its stdout carries the file's
+	// material (Finding 112). `history -c` clears it with the history.
+	HistoryTaint engine.Taint `json:"historyTaint,omitempty"`
+	// Dirs is the directory stack below its top entry: bash's DIRSTACK[1:].
+	// DIRSTACK[0] is always the current directory, which is PWD, so the stack
+	// stores only the older entries `pushd` pushed and `popd` returns to
+	// (Finding 80).
+	Dirs []string `json:"dirs,omitempty"`
+	// CwdAlt lists the other directories the current directory may be: when
+	// `cd NAME` resolves through CDPATH, bash changes into the first CDPATH
+	// entry that holds NAME, or into ./NAME when none does, and the analysis
+	// cannot tell which. PWD then keeps the relative resolution and CwdAlt
+	// carries the CDPATH candidates, so a later relative operand is resolved
+	// against every candidate as well — an over-approximation of the read,
+	// never a narrowing (Finding 80).
+	CwdAlt []string `json:"cwdAlt,omitempty"`
 }
 
 // defaultVars seeds Σ with the variables the expansion engine needs to know
@@ -139,12 +169,18 @@ func (s *State) Clone() *State {
 		return NewState()
 	}
 	out := &State{
-		Vars:    make(map[string]*Var, len(s.Vars)),
-		PWD:     s.PWD,
-		Umask:   s.Umask,
-		Funcs:   make(map[string]*Func, len(s.Funcs)),
-		Aliases: make(map[string]string, len(s.Aliases)),
+		Vars:          make(map[string]*Var, len(s.Vars)),
+		PWD:           s.PWD,
+		Umask:         s.Umask,
+		Funcs:         make(map[string]*Func, len(s.Funcs)),
+		Aliases:       make(map[string]string, len(s.Aliases)),
+		Lastpipe:      s.Lastpipe,
+		HistoryTaint:  s.HistoryTaint,
+		NoCaseMatch:   s.NoCaseMatch,
+		ExpandAliases: s.ExpandAliases,
 	}
+	out.Dirs = append(out.Dirs, s.Dirs...)
+	out.CwdAlt = append(out.CwdAlt, s.CwdAlt...)
 	for k, v := range s.Vars {
 		if v == nil {
 			continue
@@ -333,6 +369,18 @@ func joinStates(a, b *State) *State {
 	}
 	if a.PWD != b.PWD {
 		out.PWD = ""
+	}
+	// The alternative working directories survive a merge only when both
+	// branches agree on them; a branch that changed directory keeps only the
+	// candidates it shares with the other (Finding 80).
+	out.CwdAlt = nil
+	for _, d := range a.CwdAlt {
+		if slices.Contains(b.CwdAlt, d) && !slices.Contains(out.CwdAlt, d) {
+			out.CwdAlt = append(out.CwdAlt, d)
+		}
+	}
+	if !slices.Equal(a.Dirs, b.Dirs) {
+		out.Dirs = nil
 	}
 	if a.Umask != b.Umask {
 		out.Umask = ""
@@ -811,7 +859,13 @@ func (it *interp) expandLiteral(w *syntax.Word) (string, bool, engine.Taint) {
 		}
 		out, known = s, it.wordKnown(w)
 	}()
-	return out, known, it.wordTaint(w)
+	taint := it.wordTaint(w)
+	// An assignment-expanding operator inside the word (${s=$(cat key)}, used
+	// as a value or as a redirection target) assigns to the named variable, and
+	// the value it stores is the expansion's — so the provenance must reach Σ
+	// exactly as a plain assignment's does (Finding 88).
+	it.applyParamAssignments(w, taint)
+	return out, known, taint
 }
 
 // ===========================================================================
@@ -1274,6 +1328,14 @@ func (it *interp) paramTaint(p *syntax.ParamExp) engine.Taint {
 		if v.Set && v.Known && v.Value != "" {
 			if pv := it.state.Get(v.Value); pv != nil {
 				return t.Join(pv.Taint)
+			}
+			// The pointee is a variable the program never assigned, so its value
+			// comes from the process environment: a credential-shaped name
+			// (F=AWS_SECRET_ACCESS_KEY; echo "${!F}") is the credential itself
+			// (Finding 83), and the environment read is reported by the
+			// credentialEnvReads walk over the same word.
+			if engine.SecretEnvName(v.Value) || engine.SecretPathEnvName(v.Value) {
+				return t.Join(engine.TaintOf(engine.TaintSecret))
 			}
 		}
 		// The pointer is not pinned to one name: any variable may be read.

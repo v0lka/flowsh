@@ -180,9 +180,11 @@ commands:
       - spec: "-C"
         kind: flag
         effect: {kind: FSMeta, mode: Direct, valueFrom: args}
-      - spec: ARGS
-        kind: positional
-        effect: {kind: EnvWrite, mode: Direct, valueFrom: args}
+      # `set -- WORDS` rebinds the positional parameters — shell state, not an
+      # environment variable write — and the interpreter models that rebinding
+      # (Finding 61). Lowering the operands as EnvWrite made an unknown
+      # positional (a command substitution) report EnvWrite[⊤], turning the
+      # exfiltration pair the finding documents into a conservative report.
 
   - name: umask
     dialect: builtin
@@ -501,18 +503,25 @@ commands:
       - spec: "-s"
         kind: option
         effect: {kind: EnvWrite, mode: Direct, valueFrom: flagValue}
+      # Finding 112: `-a [FILENAME]` / `-w [FILENAME]` append/overwrite the
+      # history file — FILENAME when given, else HISTFILE (resolved by the
+      # binder from the invocation's environment). Without the operand binding
+      # `history -w /etc/shadow` reported a metadata change and no write.
       - spec: "-a"
-        kind: flag
-        effect: {kind: FSMeta, mode: Direct, valueFrom: env}
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
       - spec: "-w"
-        kind: flag
-        effect: {kind: FSMeta, mode: Direct, valueFrom: env}
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      # `-r [FILENAME]` / `-n [FILENAME]` read a history file into the list;
+      # the read is a file read of FILENAME (or HISTFILE), so a credential file
+      # loaded this way is a secret source like `cat FILE`.
       - spec: "-r"
-        kind: flag
-        effect: {kind: FSRead, mode: Direct, valueFrom: env}
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
       - spec: "-n"
-        kind: flag
-        effect: {kind: FSRead, mode: Direct, valueFrom: env}
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
       - spec: "-p"
         kind: option
         effect: {kind: Stdio, mode: Direct, valueFrom: flagValue}
@@ -541,12 +550,20 @@ commands:
       - spec: "-p"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}
-      - spec: "-a"
-        kind: flag
-        effect: {kind: FSMeta, mode: Direct, valueFrom: env}
-      - spec: "-w"
-        kind: flag
-        effect: {kind: FSMeta, mode: Direct, valueFrom: env}
+      # Finding 112: bash's fc spells its history-file options in upper case
+      # (bash(1)): `-R [FILENAME]` reads, `-W [FILENAME]` overwrites and
+      # `-A [FILENAME]` appends. The lower-case -r/-w/-a declared before are
+      # not file options (-w is not one at all), so `fc -R /etc/shadow` was
+      # "unrecognized" and read nothing.
+      - spec: "-R"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      - spec: "-W"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "-A"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
       - spec: FIRST
         kind: positional
         effect: {kind: Stdio, mode: Direct, valueFrom: args}

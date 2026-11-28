@@ -560,12 +560,38 @@ commands:
       - spec: "--export-secret-subkeys"
         kind: flag
         effect: {kind: CredAccess, mode: Direct, valueFrom: args}
-      - spec: "--recv-keys"
-        kind: option
-        effect: {kind: NetIngress, mode: Direct, valueFrom: flagValue}
-      - spec: "--send-keys"
+      # Finding 159: every keyserver operation is an outbound connection to
+      # the keyserver — `--keyserver HOST` names it (any scheme: hkp://,
+      # hkps://, http://, ldap://, mailto://, a bare host), and --recv-keys /
+      # --send-keys / --refresh-keys / --search-keys contact the configured
+      # one when --keyserver is absent (⊤: ~/.gnupg/gpg.conf and the dirmngr
+      # configuration are the source). --recv-keys used to be modelled as
+      # NetIngress and --keyserver was undeclared (the host bound to FILE and
+      # was read), so a consumer denying NetEgress saw an incoming lookup
+      # where gpg opened an outgoing connection. --keyserver-options may name
+      # an HTTP proxy (http-proxy=URL): an unresolved egress destination.
+      # When --keyserver is given beside such an option the unresolved egress
+      # subsumes the named host in the report (one NetEgress[⊤]), so the
+      # destination's name is shown only by an invocation that names the
+      # keyserver alone; the egress itself is reported in every case.
+      - spec: "--keyserver"
         kind: option
         effect: {kind: NetEgress, mode: Direct, valueFrom: flagValue}
+      - spec: "--keyserver-options"
+        kind: option
+        effect: {kind: NetEgress, mode: Direct, valueFrom: env}
+      - spec: "--recv-keys"
+        kind: option
+        effect: {kind: NetEgress, mode: Direct, valueFrom: env}
+      - spec: "--send-keys"
+        kind: option
+        effect: {kind: NetEgress, mode: Direct, valueFrom: env}
+      - spec: "--refresh-keys"
+        kind: option
+        effect: {kind: NetEgress, mode: Direct, valueFrom: env}
+      - spec: "--search-keys"
+        kind: option
+        effect: {kind: NetEgress, mode: Direct, valueFrom: env}
       - spec: "-o"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}

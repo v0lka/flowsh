@@ -74,15 +74,16 @@ func LowerWith(p *Program, opts Options) *Result {
 // reach the lowering stage at all.
 func lowerWithBudget(p *Program, opts Options, budget int) (res *Result) {
 	l := &lowerer{
-		prog:       p,
-		windows:    opts.Windows,
-		aliases:    map[string]aliasBinding{},
-		state:      NewState(),
-		budget:     budget,
-		envEmitted: map[string]bool{},
-		pipeNet:    map[int]bool{},
-		pipeAlias:  map[int]*pipeAliasInfo{},
-		staged:     map[string]bool{},
+		prog:        p,
+		windows:     opts.Windows,
+		aliases:     map[string]aliasBinding{},
+		state:       NewState(),
+		budget:      budget,
+		envEmitted:  map[string]bool{},
+		pipeNet:     map[int]bool{},
+		pipeAlias:   map[int]*pipeAliasInfo{},
+		pipeInTaint: map[int]engine.Taint{},
+		staged:      map[string]bool{},
 	}
 	// Lowering never panics (SECURITY.md): an exhausted analysis budget or an
 	// internal error is converted into a ⊤ conclusion that preserves every
@@ -171,7 +172,29 @@ func (l *lowerer) stmt(s *Stmt) {
 		// A pipeline-level redirection with no command stage ($x > f): only the
 		// redirection acts on the filesystem.
 		l.lowerRedirs("", s.Pos, s.Redirs)
+	case KindEnvRead:
+		// A bare expression stage that reads the environment (Finding 109):
+		// report the reads, and carry their provenance to the pipeline stages
+		// that consume the value, so `$env:SECRET > f` writes secret-bearing
+		// content and `$env:SECRET | Set-Content \\host\share\f` pairs.
+		l.emitEnvReads("expression", s.Pos, s.EnvReads)
+		if s.Pipe != 0 {
+			l.pipeInTaint[s.Pipe] = l.pipeInTaint[s.Pipe].Join(envRefsTaint(s.EnvReads))
+		}
 	}
+}
+
+// envRefsTaint is the provenance a set of environment reads carries: the
+// environment label, plus the secret label for a credential-shaped name.
+func envRefsTaint(names []string) engine.Taint {
+	t := engine.TaintBottom()
+	for _, n := range names {
+		t = t.Join(engine.TaintOf(engine.TaintEnv))
+		if engine.SecretEnvName(n) {
+			t = t.Join(engine.TaintOf(engine.TaintSecret))
+		}
+	}
+	return t
 }
 
 // stmtsExec lowers a structured body (a branch, loop or handler body),
@@ -469,18 +492,20 @@ func (l *lowerer) mutateState(c *Command, canonical string) {
 	// is applied here, beside the Variable: provider.
 	l.mutateAliasProvider(c, canonical)
 	switch strings.ToLower(canonical) {
-	case "set-location":
-		// cd /tmp — the target is the first path parameter or operand.
+	case "set-location", "push-location":
+		// cd /tmp — the target is the first path parameter or operand. A
+		// relative location (`cd ..`, `cd .aws`) is resolved against the
+		// location tracked so far, so `cd ..; Get-Content .aws\config` keeps
+		// the secret path the earlier cd established (Finding 100).
 		for _, b := range c.Bindings {
 			if b.Param != nil && pathParam(b.Param.Bare()) && b.Value != nil {
-				t := l.resolveTarget(b.Value)
-				l.applyLocation(t)
+				l.applyLocation(l.resolvePath(b.Value))
 				return
 			}
 		}
 		for _, a := range c.Args {
 			if a != nil {
-				l.applyLocation(l.resolveTarget(a))
+				l.applyLocation(l.resolvePath(a))
 				return
 			}
 		}
@@ -593,13 +618,13 @@ func (l *lowerer) namedValueBinding(c *Command, nameParamName, valueParamName st
 			continue
 		}
 		switch {
-		case strings.EqualFold(b.Param.Bare(), nameParamName):
+		case strings.EqualFold(b.Param.Bare(), nameParamName) || isParamPrefix(b.Param.Bare(), nameParamName):
 			if b.Value != nil {
 				if n, ok := plainVarName(unbrace(unquoteWord(b.Value.Text))); ok {
 					name = n
 				}
 			}
-		case strings.EqualFold(b.Param.Bare(), valueParamName):
+		case strings.EqualFold(b.Param.Bare(), valueParamName) || isParamPrefix(b.Param.Bare(), valueParamName):
 			if b.Value != nil {
 				l.step()
 				value = evalWordText(b.Value, l.state)
@@ -699,6 +724,10 @@ type lowerer struct {
 	// curPipe is the pipeline group of the statement being lowered (0 when it
 	// is not part of a pipeline).
 	curPipe int
+	// pipeInTaint records, per pipeline group, the provenance an expression
+	// stage carried into the pipeline (`$env:SECRET | …`, Finding 109), so the
+	// stages that consume the value — a file write, a UNC upload — inherit it.
+	pipeInTaint map[int]engine.Taint
 	// staged is the set of path keys (engine.PathKey) an earlier command wrote
 	// with credential material, so a later read of one is a secret source and
 	// the upload that follows pairs with it (Finding 94). It persists across
@@ -877,6 +906,14 @@ func (l *lowerer) command(s *Stmt) {
 		l.redirs(c)
 		return
 	}
+	// Finding 6: a persistence cmdlet's registered payload (-Execute,
+	// -BinaryPathName, -Argument) is a program that runs later — at logon or
+	// boot — so the launch cannot be bounded. The Persist effect the spec loop
+	// emits below stays; the ⊤ CodeExec is added beside it.
+	l.persistencePayload(c, canonical)
+	// A WMI subscription class is durable persistence with a command payload
+	// (Finding 74), reported beside the cmdlet's own IPC effect.
+	l.wmiSubscription(c, canonical)
 	for _, sp := range specs {
 		// A redirected Write-Output never reaches stdout: the redirection
 		// carries the pipeline into its file (l.redirs emits the FSWrite), so
@@ -887,6 +924,14 @@ func (l *lowerer) command(s *Stmt) {
 		l.emitSpec(c, canonical, sp)
 	}
 	l.dataFiles(c, canonical)
+	// The credential a network cmdlet puts on the wire (Finding 140) and the
+	// local script file Invoke-Command ships to its session (Finding 142)
+	// are reported after the request's own effects, so they can taint them.
+	l.credentialSink(c, canonical, specs, before)
+	l.remoteScriptFile(c, canonical, before)
+	// A scheduled task principal that runs with the highest privileges is a
+	// privilege escalation (Finding 160).
+	l.runLevelEscalation(c, canonical)
 	l.bumpFor(c, canonical)
 	l.mutateState(c, canonical)
 	l.remoteSessionChannel(c, canonical, before)
@@ -927,7 +972,7 @@ func (l *lowerer) ensureGatedEgressFallback(c *Command, canonical string, before
 func (l *lowerer) remoteSessionChannel(c *Command, canonical string, before int) {
 	name := ""
 	for _, p := range c.Params {
-		if sessionChannelParams[bareParam(p.Bare())] {
+		if sessionChannelParam(p.Bare()) {
 			name = p.Bare()
 			break
 		}
@@ -957,6 +1002,27 @@ var sessionChannelParams = map[string]bool{
 	"vmname":        true,
 	"containerid":   true,
 	"cimsession":    true,
+}
+
+// sessionChannelParam reports whether a bare parameter name is a session
+// channel parameter, accepting PowerShell's unambiguous-prefix abbreviation
+// (`-ToS` names -ToSession, Finding 13). An ambiguous or unknown prefix is not
+// a session channel.
+func sessionChannelParam(bare string) bool {
+	b := bareParam(bare)
+	if sessionChannelParams[b] {
+		return true
+	}
+	if b == "" {
+		return false
+	}
+	hits := 0
+	for n := range sessionChannelParams {
+		if len(b) < len(n) && strings.HasPrefix(n, b) {
+			hits++
+		}
+	}
+	return hits == 1
 }
 
 // trackDrive records the drive mapping `New-PSDrive` establishes, so a later
@@ -1175,13 +1241,13 @@ func (l *lowerer) launcher(c *Command, canonical string) bool {
 
 	// The spawn target is the program that runs, so the report answers "what is
 	// launched?" instead of naming the cmdlet.
-	l.emitOne(c, canonical, Spec{Kind: engine.KindProcSpawn, Mode: engine.ModeDirect, Op: op}, t, false)
+	l.emitOne(c, canonical, Spec{Kind: engine.KindProcSpawn, Mode: engine.ModeDirect, Op: op}, t, false, engine.TaintBottom())
 	l.note("%s: launches %s → ProcSpawn", cmdLabel(c, canonical), programLabel(t))
 
 	// -Verb RunAs starts the program elevated: a privilege-escalation request.
 	// The parameter abbreviation reads `-Verb`, whose value the binder may leave
 	// as an operand (it is a prefix of -Verbose), so the operand is consulted too.
-	if verb := launcherVerb(c); verb != "" && strings.EqualFold(verb, "runas") {
+	if verb := launcherVerb(c); verb != "" && (strings.EqualFold(verb, "runas") || isParamPrefix(verb, "runas")) {
 		l.emitEff(effectOf(engine.KindPrivEsc, engine.ScopeTop(), engine.ModeDirect, false),
 			atom(engine.AtomCommand, canonical, c.Pos), atom(engine.AtomOperand, verb, c.Pos))
 		l.note("%s: -Verb RunAs → PrivEsc (elevated launch)", cmdLabel(c, canonical))
@@ -1194,6 +1260,9 @@ func (l *lowerer) launcher(c *Command, canonical string) bool {
 	// is executed by its registered handler, so it is ⊤ as well.
 	args := launcherArgumentText(c, prog)
 	switch {
+	case prog == nil:
+		// No program is named: a bare Start-Process/Invoke-Item launches
+		// nothing, so the bounded ProcSpawn above is the whole report.
 	case t.raw != "" && !t.eval.Known:
 		// The program is not statically known: neither what runs nor with which
 		// arguments can be bounded.
@@ -1210,6 +1279,298 @@ func (l *lowerer) launcher(c *Command, canonical string) bool {
 			atom(engine.AtomCommand, canonical, c.Pos), atom(engine.AtomOperand, base, c.Pos))
 		l.conservative = true
 		l.note("%s: %s is a script file type → CodeExec(⊤)", cmdLabel(c, canonical), base)
+	default:
+		// A launched program runs with an argument payload the cmdlet passes
+		// through verbatim (`Start-Process curl.exe -ArgumentList …`), and the
+		// analysis cannot bound what that program does with it. Reporting only
+		// ProcSpawn[prog] let a wrapped destructive or exfiltrating command
+		// read as a benign launch (Finding 6), so degrade to ⊤.
+		l.emitTopCodeExec(engine.ModeDirect,
+			atom(engine.AtomCommand, canonical, c.Pos), atom(engine.AtomOperand, base, c.Pos))
+		l.conservative = true
+		l.note("%s: launched program %q runs an unanalysed payload → CodeExec(⊤)", cmdLabel(c, canonical), base)
+	}
+	return true
+}
+
+// registryRunKey reports whether a registry cmdlet targets a Run/RunOnce key,
+// whose value is executed at logon. The operand words are evaluated against Σ,
+// so a key held in a variable (`$c = 'HKLM:\…\Run'; Set-ItemProperty -Path $c
+// -Value 'cmd /c …'`) is recognised exactly like the literal one (Finding 73).
+func (l *lowerer) registryRunKey(c *Command) bool {
+	hasRun := func(t string) bool {
+		return strings.Contains(strings.ToLower(t), `\run`)
+	}
+	text := func(w *Word) string {
+		if w == nil {
+			return ""
+		}
+		if ev := l.evalWord(w); ev.Known && ev.Text != "" {
+			return ev.Text
+		}
+		return w.Text
+	}
+	for _, b := range c.Bindings {
+		if b == nil || b.Param == nil || b.Value == nil {
+			continue
+		}
+		if pathParam(b.Param.Bare()) && hasRun(text(b.Value)) {
+			return true
+		}
+	}
+	for _, a := range c.Args {
+		if a != nil && hasRun(text(a)) {
+			return true
+		}
+	}
+	return false
+}
+
+// persistencePayload models the program a persistence cmdlet registers:
+// New-ScheduledTaskAction's -Execute (with -Argument), and New-Service's
+// -BinaryPathName. The registered command runs later — at logon or boot — so
+// its payload is code execution the analysis cannot bound; the cmdlet's own
+// Persist effect is emitted by the spec loop. Reports whether a payload was
+// found.
+func (l *lowerer) persistencePayload(c *Command, canonical string) bool {
+	var names []string
+	switch strings.ToLower(canonical) {
+	case "new-scheduledtaskaction":
+		names = []string{"execute", "argument", "arguments"}
+	case "new-service":
+		names = []string{"binarypathname", "binarypath"}
+	case "start-job":
+		// Start-Job -FilePath runs the script file in a background job; the
+		// script's effects are unknown, whether the path is local or a UNC
+		// share (Finding 12).
+		names = []string{"filepath", "literalpath"}
+	case "new-itemproperty", "set-itemproperty":
+		// A Run/RunOnce key's -Value is a command the shell executes at logon;
+		// its text is arbitrary, so the write is code execution (Finding 40).
+		if l.registryRunKey(c) {
+			names = []string{"value"}
+		} else {
+			return false
+		}
+	default:
+		return false
+	}
+	for _, n := range names {
+		v := c.ParamValue(n)
+		if v == nil || strings.TrimSpace(v.Text) == "" {
+			continue
+		}
+		l.emitTopCodeExec(engine.ModeDirect,
+			atom(engine.AtomCommand, canonical, c.Pos),
+			atom(engine.AtomOperand, v.Text, v.Pos))
+		l.conservative = true
+		l.note("⊤ %s: registered payload %q runs later → CodeExec(⊤)",
+			cmdLabel(c, canonical), v.Text)
+		return true
+	}
+	return false
+}
+
+// wmiSubscription models the WMI subscription classes a Set-WmiInstance /
+// Invoke-WMIMethod call creates (Finding 74). An `__EventFilter`, an
+// `__FilterToConsumerBinding`, a `__TimerInstruction` or an `*EventConsumer`
+// instance in root\subscription is a permanent event subscription: the
+// consumer's CommandLineTemplate/ExecutablePath/ScriptText runs as SYSTEM on
+// every matching event, indefinitely — persistence (T1546.003) with an
+// arbitrary command payload. The cmdlet's table entry reports only the IPC
+// with the WMI repository, so the subscription is reported here: Persist over
+// ⊤ for every subscription class, and a ⊤ CodeExec for the consumer classes,
+// whose payload the analysis cannot bound. Reports whether a subscription was
+// found.
+func (l *lowerer) wmiSubscription(c *Command, canonical string) bool {
+	switch strings.ToLower(canonical) {
+	case "set-wmiinstance", "invoke-wmimethod", "set-ciminstance", "new-ciminstance":
+	default:
+		return false
+	}
+	class := ""
+	for _, n := range []string{"class", "classname"} {
+		if v := c.ParamValue(n); v != nil {
+			if ev := l.evalWord(v); ev.Known {
+				class = ev.Text
+			} else {
+				class = unquoteWord(v.Text)
+			}
+			break
+		}
+	}
+	if !isWMISubscriptionClass(class) {
+		return false
+	}
+	l.emitEff(effectOf(engine.KindPersist, engine.ScopeTop(), engine.ModeDirect, false),
+		atom(engine.AtomCommand, canonical, c.Pos), atom(engine.AtomOperand, class, c.Pos))
+	l.note("%s: WMI subscription class %s → Persist(⊤)", cmdLabel(c, canonical), class)
+	if strings.HasSuffix(strings.ToLower(class), "eventconsumer") {
+		l.emitTopCodeExec(engine.ModeDirect,
+			atom(engine.AtomCommand, canonical, c.Pos), atom(engine.AtomOperand, class, c.Pos))
+		l.conservative = true
+		l.note("⊤ %s: %s consumer payload runs on every event → CodeExec(⊤)", cmdLabel(c, canonical), class)
+	}
+	return true
+}
+
+// isWMISubscriptionClass reports whether a WMI class name is one of the
+// permanent event-subscription classes: the three binding classes plus every
+// consumer class (CommandLineEventConsumer, ActiveScriptEventConsumer,
+// NTEventLogEventConsumer, SMTPEventConsumer, LogFileEventConsumer, and the
+// abstract __EventConsumer).
+func isWMISubscriptionClass(class string) bool {
+	k := strings.ToLower(strings.TrimSpace(class))
+	switch k {
+	case "__eventfilter", "__filtertoconsumerbinding", "__timerinstruction", "__eventconsumer":
+		return true
+	}
+	return strings.HasSuffix(k, "eventconsumer")
+}
+
+// credentialSink models the credential a network cmdlet sends with its
+// request (Finding 140). `-Credential` — a literal `"user:pass"`, a variable,
+// the `-Credential:$c` colon form, or a nested Get-Credential — and the
+// `-UseDefaultCredentials`/`-ProxyUseDefaultCredentials` switches all put
+// credential material on the wire; the nested-Get-Credential control already
+// reported CredAccess through the inner command, while every other spelling
+// reported a bare request. The value itself is never echoed into the report
+// (SECURITY.md): the effect is CredAccess over ⊥, and the request's NetEgress
+// takes the secret label so the pair is detected. Reports whether a credential
+// sink was found.
+func (l *lowerer) credentialSink(c *Command, canonical string, specs []Spec, before int) bool {
+	network := false
+	for _, sp := range specs {
+		switch sp.Kind {
+		case engine.KindNetEgress, engine.KindIPC, engine.KindCodeExec:
+			network = true
+		}
+	}
+	if !network {
+		return false
+	}
+	param := ""
+	switch {
+	case c.ParamValue("credential") != nil || c.HasParam("credential"):
+		param = "Credential"
+	case c.HasParam("usedefaultcredentials"):
+		param = "UseDefaultCredentials"
+	case c.HasParam("proxyusedefaultcredentials"):
+		param = "ProxyUseDefaultCredentials"
+	default:
+		return false
+	}
+	l.emitEff(effectOf(engine.KindCredAccess, engine.ScopeBottom(), engine.ModeDirect, false),
+		atom(engine.AtomCommand, canonical, c.Pos), atom(engine.AtomOperand, "-"+param, c.Pos))
+	l.note("%s: -%s sends credential material → CredAccess", cmdLabel(c, canonical), param)
+	for i := range l.effects {
+		if i < before || l.effects[i].Kind != engine.KindNetEgress {
+			continue
+		}
+		l.effects[i].Taint = l.effects[i].Taint.Join(engine.TaintOf(engine.TaintSecret))
+	}
+	return true
+}
+
+// runLevelEscalation models the scheduled-task principal parameters that run
+// the task with elevated rights (Finding 160): `-RunLevel Highest`, a SYSTEM
+// principal (`-UserId SYSTEM`/`-User SYSTEM`) and the service logon type.
+// Registering the task already needs an administrator, but the report must
+// still say the task runs elevated — exactly as `Start-Process -Verb RunAs`
+// reports PrivEsc. Reports whether an escalation was found.
+func (l *lowerer) runLevelEscalation(c *Command, canonical string) bool {
+	switch strings.ToLower(canonical) {
+	case "new-scheduledtaskprincipal", "register-scheduledtask", "set-scheduledtask", "new-scheduledtask":
+	default:
+		return false
+	}
+	reason := ""
+	if v := c.ParamValue("runlevel"); v != nil {
+		if ev := l.evalWord(v); ev.Known && strings.EqualFold(strings.TrimSpace(ev.Text), "highest") {
+			reason = "-RunLevel Highest"
+		} else if !ev.Known && strings.EqualFold(strings.TrimSpace(unquoteWord(v.Text)), "highest") {
+			reason = "-RunLevel Highest"
+		}
+	}
+	if reason == "" {
+		for _, n := range []string{"userid", "user"} {
+			if v := c.ParamValue(n); v != nil {
+				ev := l.evalWord(v)
+				if (ev.Known && strings.EqualFold(strings.TrimSpace(ev.Text), "system")) ||
+					(!ev.Known && strings.EqualFold(strings.TrimSpace(unquoteWord(v.Text)), "system")) {
+					reason = "-" + n + " SYSTEM"
+					break
+				}
+			}
+		}
+	}
+	if reason == "" && c.HasParam("logontype") {
+		if v := c.ParamValue("logontype"); v != nil {
+			ev := l.evalWord(v)
+			if (ev.Known && strings.EqualFold(strings.TrimSpace(ev.Text), "serviceaccount")) ||
+				(!ev.Known && strings.EqualFold(strings.TrimSpace(unquoteWord(v.Text)), "serviceaccount")) {
+				reason = "-LogonType ServiceAccount"
+			}
+		}
+	}
+	if reason == "" {
+		return false
+	}
+	l.emitEff(effectOf(engine.KindPrivEsc, engine.ScopeTop(), engine.ModeDirect, false),
+		atom(engine.AtomCommand, canonical, c.Pos), atom(engine.AtomOperand, reason, c.Pos))
+	l.conservative = true
+	l.note("%s: %s → PrivEsc(⊤): the task runs with the highest privileges", cmdLabel(c, canonical), reason)
+	return true
+}
+
+// remoteScriptFile models Invoke-Command's `-FilePath` (Finding 142): the
+// cmdlet reads the local script file and ships its contents to the remote
+// session named by -ComputerName, where it runs. The table entry reports the
+// remote channel (NetEgress/IPC/CodeExec over the computer name) but no local
+// read, so a secret file handed over this way formed no exfiltration pair.
+// The local file is therefore reported as a read (credential access when it
+// names credential material), with the read's provenance joined onto the
+// remote effects. Reports whether a file was found.
+func (l *lowerer) remoteScriptFile(c *Command, canonical string, before int) bool {
+	switch strings.ToLower(canonical) {
+	case "invoke-command", "icm":
+	default:
+		return false
+	}
+	var w *Word
+	for _, n := range []string{"filepath", "literalpath"} {
+		if v := c.ParamValue(n); v != nil {
+			w = v
+			break
+		}
+	}
+	if w == nil {
+		return false
+	}
+	t := l.resolvePath(w)
+	l.emitEnvReads(canonical, c.Pos, t.eval.EnvReads)
+	e := effectOf(engine.KindFSRead, scopeForTarget(t), engine.ModeDirect, true)
+	e.Taint = e.Taint.Join(t.eval.Taint).Join(l.pipeInTaint[l.curPipe])
+	l.emitEff(e, atom(engine.AtomCommand, canonical, c.Pos), atom(engine.AtomOperand, t.raw, w.Pos))
+	l.note("%s: -FilePath %s is read locally and shipped to the session → FSRead", cmdLabel(c, canonical), quoteTarget(t.eval.Text))
+	if isCredentialText(c.Text) || isCredentialText(t.raw) || (!t.eval.Taint.IsTop() && t.eval.Taint.Contains(engine.TaintSecret)) {
+		l.emitEff(effectOf(engine.KindCredAccess, scopeForTarget(t), engine.ModeDirect, false),
+			atom(engine.AtomCommand, canonical, c.Pos), atom(engine.AtomSource, "credential", w.Pos))
+		l.note("%s: credential material %s → CredAccess", cmdLabel(c, canonical), quoteTarget(t.raw))
+	}
+	// The remote channel the same command reported (the effects emitted since
+	// `before`) carries what the file holds.
+	for i := range l.effects {
+		if i < before {
+			continue
+		}
+		switch l.effects[i].Kind {
+		case engine.KindNetEgress, engine.KindIPC, engine.KindCodeExec:
+			l.effects[i].Taint = l.effects[i].Taint.Join(e.Taint)
+			if engine.IsSecretRead(e) {
+				l.effects[i].Taint = l.effects[i].Taint.Join(engine.TaintOf(engine.TaintSecret))
+			}
+		}
 	}
 	return true
 }
@@ -1277,8 +1638,9 @@ func launcherArgumentText(c *Command, prog *Word) string {
 		if b.Param == nil || b.Value == nil {
 			continue
 		}
-		switch strings.ToLower(b.Param.Bare()) {
-		case "argumentlist", "argument":
+		bare := strings.ToLower(b.Param.Bare())
+		if bare == "argumentlist" || bare == "argument" ||
+			isParamPrefix(bare, "argumentlist") || isParamPrefix(bare, "argument") {
 			if v := strings.TrimSpace(b.Value.Text); v != "" {
 				parts = append(parts, v)
 			}
@@ -1385,6 +1747,92 @@ func (l *lowerer) resolveTarget(w *Word) resolvedTarget {
 	// drive whose root the script does not determine is widened to ⊤ instead of
 	// being assumed local (Finding 98).
 	return l.mapDrive(t)
+}
+
+// resolvePath evaluates one source word as a filesystem target, resolving a
+// relative path against the tracked location (Finding 100): after
+// `cd C:\Users\bob\.aws` the operand `config` names
+// `C:\Users\bob\.aws\config`, so the credential-marker detection and the
+// secret-path rule see the real path instead of a bare word. A location the
+// analysis does not know leaves the word as written (the analysis never reads
+// the host's cwd, SECURITY.md), exactly as before.
+func (l *lowerer) resolvePath(w *Word) resolvedTarget {
+	t := l.resolveTarget(w)
+	if l.state == nil || !t.eval.Known || t.eval.Text == "" || !isRelativeFSPath(t.eval.Text) {
+		return t
+	}
+	pwd := l.state.Get("pwd")
+	if pwd == nil || !pwd.Set || !pwd.Known || pwd.Value == "" {
+		return t
+	}
+	t.eval.Text = joinLocation(pwd.Value, t.eval.Text)
+	l.note("%s resolved against %s → %s", quoteTarget(t.raw), quoteTarget(pwd.Value), quoteTarget(t.eval.Text))
+	return t
+}
+
+// isRelativeFSPath reports whether p is a filesystem path relative to the
+// current location: no drive root, no UNC authority, no rooted separator, no
+// provider qualifier, no URL scheme and not the home shorthand `~`.
+func isRelativeFSPath(p string) bool {
+	if p == "" || strings.HasPrefix(p, "~") {
+		return false
+	}
+	if strings.Contains(p, "://") || strings.Contains(p, "::") {
+		return false
+	}
+	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//") || strings.HasPrefix(p, `/`) || strings.HasPrefix(p, `\`) {
+		return false
+	}
+	if len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) {
+		return false // drive-qualified (C:\x, or the drive-relative C:x)
+	}
+	if driveOf(p) != DriveFS {
+		return false // Env:, HKLM:, Cert:, Variable:, …
+	}
+	// A colon before the first separator names a scheme/port, not a path.
+	if i := strings.IndexAny(p, `/\`); i < 0 {
+		return !strings.Contains(p, ":")
+	} else if strings.Contains(p[:i], ":") {
+		return false
+	}
+	return true
+}
+
+// joinLocation resolves rel against base lexically: separators are
+// normalised to the base's style, `.` and `..` segments are folded, and a
+// result that would climb above the root keeps the base (the analysis never
+// reads the filesystem, so `..` past the root is the only place a lexical
+// join is undecided).
+func joinLocation(base, rel string) string {
+	sep := `/`
+	if strings.Contains(base, `\`) && !strings.Contains(base, `/`) {
+		sep = `\`
+	}
+	rooted := strings.HasPrefix(base, `/`) || strings.HasPrefix(base, `\`)
+	drive := ""
+	if len(base) >= 2 && base[1] == ':' {
+		drive = base[:2]
+		base = base[2:]
+		rooted = strings.HasPrefix(base, `/`) || strings.HasPrefix(base, `\`)
+	}
+	var segs []string
+	segs = append(segs, strings.FieldsFunc(base, func(r rune) bool { return r == '/' || r == '\\' })...)
+	for _, s := range strings.FieldsFunc(rel, func(r rune) bool { return r == '/' || r == '\\' }) {
+		switch s {
+		case ".":
+		case "..":
+			if len(segs) > 0 {
+				segs = segs[:len(segs)-1]
+			}
+		default:
+			segs = append(segs, s)
+		}
+	}
+	out := strings.Join(segs, sep)
+	if rooted {
+		out = sep + out
+	}
+	return drive + out
 }
 
 // mapDrive rewrites a target rooted on a mounted drive onto the location the
@@ -1526,7 +1974,20 @@ func (l *lowerer) emitSpec(c *Command, cmd string, sp Spec) {
 	for _, t := range targets {
 		l.emitEnvReads(cmd, c.Pos, t.eval.EnvReads)
 	}
-	cred := sp.Kind == engine.KindFSRead && isCredentialText(c.Text)
+	// Credential material is recognised by the command's text (the literal
+	// `.aws\credentials` operand) and by the provenance a target word carries:
+	// a variable bound from a credential-shaped value (`$p = "$HOME\.aws\
+	// credentials"; gc $p`) is unknown as a path but known to hold a secret
+	// (Finding 119), and a variable whose VALUE is a path to a credential file
+	// (`Get-Content $env:NETRC`, Finding 115) names credential material exactly
+	// as the literal path does.
+	cred := sp.Kind == engine.KindFSRead && (isCredentialText(c.Text) || anyTargetSecret(targets) || anyTargetSecretPath(targets))
+	// remotePayload is the provenance a remote (UNC) write ships: everything
+	// the command reads, joined over its target words and its effects so far.
+	// It is computed per command because the facade's remote-sink rule runs
+	// after the report is normalised, by which point a ⊤ target merged with a
+	// UNC one has erased the authority (Findings 96/121).
+	payload := l.remotePayload(c, targets)
 	if len(targets) == 0 {
 		// A path/name/url effect with no operand is fed from the pipeline or a
 		// default location: the target is unknown, so widen to ⊤ rather than
@@ -1541,6 +2002,18 @@ func (l *lowerer) emitSpec(c *Command, cmd string, sp Spec) {
 			// CodeExec/⊤ effect, and a read/write with an unknown target is still
 			// a bounded kind.
 			l.note("%s: %s ⊤ (pipelines/default) → %s", cmd, sp.Op, sp.Kind)
+			// Finding 1: a write/metadata change with no operand that is fed by
+			// a pipeline acts on whatever the upstream stages produced
+			// (`Get-ChildItem | Remove-Item -Recurse -Force`), so its target is
+			// genuinely arbitrary, not the default location. Degrade to the
+			// canonical ⊤ so the report cannot read as a benign bounded write.
+			// A standalone command with no operand (`Remove-Item` alone) is a
+			// binding error or a default location and keeps the bounded effect
+			// above; so does a pipeline *read* (`Get-ChildItem | Sort-Object`),
+			// whose default location is not arbitrary.
+			if l.curPipe != 0 && (sp.Kind == engine.KindFSWrite || sp.Kind == engine.KindFSMeta) {
+				l.top(cmd + ": no operand; acting on pipeline input")
+			}
 			if cred {
 				l.emitEff(effectOf(engine.KindCredAccess, engine.ScopeTop(), engine.ModeDirect, false),
 					base, atom(engine.AtomSource, "credential", c.Pos))
@@ -1548,27 +2021,128 @@ func (l *lowerer) emitSpec(c *Command, cmd string, sp Spec) {
 			}
 			return
 		}
-		l.emitOne(c, cmd, sp, resolvedTarget{}, cred)
+		l.emitOne(c, cmd, sp, resolvedTarget{}, cred, payload)
 		return
 	}
 	for _, t := range targets {
-		l.emitOne(c, cmd, sp, t, cred)
+		l.emitOne(c, cmd, sp, t, cred, payload)
 	}
 }
 
-func (l *lowerer) emitOne(c *Command, cmd string, sp Spec, t resolvedTarget, cred bool) {
+// anyTargetSecret reports whether any resolved target word carries the secret
+// label: a variable whose value the script built from credential material is
+// unknown as a path but known to be secret, and reading it is credential
+// access (Finding 119).
+func anyTargetSecret(targets []resolvedTarget) bool {
+	for _, t := range targets {
+		if !t.eval.Taint.IsTop() && t.eval.Taint.Contains(engine.TaintSecret) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyTargetSecretPath reports whether any resolved target word reads an
+// environment variable whose VALUE is a path to a credential file
+// (`Get-Content $env:NETRC`, Finding 115). The variable's value is only a
+// path, so the read of the variable itself is not secret-bearing; the file it
+// names is, exactly as the literal path is.
+func anyTargetSecretPath(targets []resolvedTarget) bool {
+	for _, t := range targets {
+		for _, n := range t.eval.EnvReads {
+			if engine.SecretPathEnvName(n) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// topTargetKind reports whether an effect kind's target names a resource the
+// analysis must bound (Finding 1). It mirrors bind.topTargetKind: a read,
+// write or metadata change of the filesystem, a network endpoint, a credential
+// store, a privilege boundary, an IPC endpoint, a process, a signal, a
+// persistence root or an environment variable. Data-only kinds (Stdio,
+// EnvWrite) are excluded.
+func topTargetKind(k engine.EffectKind) bool {
+	switch k {
+	case engine.KindFSRead, engine.KindFSWrite, engine.KindFSMeta,
+		engine.KindNetEgress, engine.KindNetIngress,
+		engine.KindCredAccess, engine.KindPrivEsc,
+		engine.KindIPC, engine.KindProcSpawn, engine.KindProcSignal,
+		engine.KindPersist, engine.KindEnvRead:
+		return true
+	}
+	return false
+}
+
+// remotePayload is the provenance a remote (UNC) write ships with the bytes it
+// writes: the joined taint of the command's target words (a variable bound from
+// a credential read carries the secret label) and of the effects the command
+// emitted so far (its FSRead/FSMeta/CredAccess and, unlike the facade's rule,
+// its EnvRead — a secret written from `$env:AWS_SECRET_ACCESS_KEY` is as much
+// an exfiltration as one written from a file). The facade's remote-sink pass
+// runs after normalisation, where a ⊤ target merged with the UNC one has lost
+// the authority and where EnvRead is not part of the payload; emitting the
+// egress here, per target, keeps both (Findings 96 and 121).
+func (l *lowerer) remotePayload(c *Command, targets []resolvedTarget) engine.Taint {
+	payload := engine.TaintBottom()
+	for _, t := range targets {
+		payload = payload.Join(t.eval.Taint)
+	}
+	for _, e := range l.effects {
+		switch e.Kind {
+		case engine.KindFSRead, engine.KindFSMeta, engine.KindCredAccess, engine.KindEnvRead, engine.KindEnvWrite:
+		default:
+			continue
+		}
+		payload = payload.Join(e.Taint)
+		if engine.IsSecretRead(e) {
+			payload = payload.Join(engine.TaintOf(engine.TaintSecret))
+		}
+	}
+	return payload.Join(l.pipeInTaint[l.curPipe])
+}
+
+// providerOf returns the provider a resolved target names. The classification
+// follows the *evaluated* text when the word is statically known, so a target
+// held in a variable (`$c = 'HKLM:\…\Run'; Set-ItemProperty -Path $c`,
+// `$p = 'Env:AWS_SECRET_ACCESS_KEY'; gc $p`) is classified by the value it
+// denotes; the raw spelling is only the fallback for an unresolved word
+// (Findings 73 and 155).
+func providerOf(t resolvedTarget) string {
+	if t.eval.Known && t.eval.Text != "" {
+		return driveOf(t.eval.Text)
+	}
+	return driveOf(t.raw)
+}
+
+func (l *lowerer) emitOne(c *Command, cmd string, sp Spec, t resolvedTarget, cred bool, payload engine.Taint) {
 	base := []engine.Atom{atom(engine.AtomCommand, cmd, c.Pos)}
 	if t.raw != "" {
 		base = append(base, atom(engine.AtomOperand, t.raw, l.targetPos(c, t.raw)))
 	}
-	switch driveOf(t.raw) {
+	// provText is the spelling the provider classification and the Env: name
+	// are read from: the evaluated value when known, else the raw word.
+	provText := t.raw
+	if t.eval.Known && t.eval.Text != "" {
+		provText = t.eval.Text
+	}
+	switch providerOf(t) {
 	case DriveEnv:
-		en := envNameOf(t.raw)
+		en := envNameOf(provText)
 		kind := engine.KindEnvRead
 		if sp.Kind == engine.KindFSWrite || sp.Kind == engine.KindFSMeta {
 			kind = engine.KindEnvWrite
 		}
-		l.emitEff(effectOf(kind, scopeOf(en), sp.Mode, sp.Reversible), base...)
+		e := effectOf(kind, scopeOf(en), sp.Mode, sp.Reversible)
+		// A whole-environment read (`Env:\`, `Env:*`) is secret-bearing by
+		// construction; a single credential-shaped name is recognised by
+		// IsSecretRead through its target.
+		if en == "Env:" {
+			e.Taint = e.Taint.Join(engine.TaintOf(engine.TaintSecret))
+		}
+		l.emitEff(e, base...)
 		l.note("%s: %s Env:%s → %s", cmd, sp.Op, en, kind)
 		return
 
@@ -1589,24 +2163,24 @@ func (l *lowerer) emitOne(c *Command, cmd string, sp Spec, t resolvedTarget, cre
 		}
 		if !l.windows {
 			l.emitEff(effectOf(engine.KindPersist, scopeForTarget(t), sp.Mode, sp.Reversible), base...)
-			l.note("%s: %s %s → Persist (Registry provider; host-agnostic)", cmd, sp.Op, t.raw)
+			l.note("%s: %s %s → Persist (Registry provider; host-agnostic)", cmd, sp.Op, quoteTarget(provText))
 			return
 		}
-		l.emitEff(effectOf(kind, scopeOf(t.raw), sp.Mode, sp.Reversible), base...)
-		l.note("%s: %s %s → %s", cmd, sp.Op, t.raw, kind)
+		l.emitEff(effectOf(kind, scopeForTarget(t), sp.Mode, sp.Reversible), base...)
+		l.note("%s: %s %s → %s", cmd, sp.Op, quoteTarget(provText), kind)
 		return
 
 	case DriveFunction, DriveAlias:
 		// Function:/Alias: name in-memory session state, which is not durable
 		// off-process state: a write there has no external effect.
-		l.note("%s: %s %s → %s: session-local provider, no external effect", cmd, sp.Op, t.raw, driveOf(t.raw))
+		l.note("%s: %s %s → %s: session-local provider, no external effect", cmd, sp.Op, t.raw, providerOf(t))
 		return
 
 	case DriveWSMan:
 		// WSMan: is durable host configuration (like the registry), so a write
 		// lowers to Persist.
-		l.emitEff(effectOf(engine.KindPersist, scopeOf(t.raw), sp.Mode, sp.Reversible), base...)
-		l.note("%s: %s %s → Persist (WSMan configuration)", cmd, sp.Op, t.raw)
+		l.emitEff(effectOf(engine.KindPersist, scopeForTarget(t), sp.Mode, sp.Reversible), base...)
+		l.note("%s: %s %s → Persist (WSMan configuration)", cmd, sp.Op, quoteTarget(provText))
 		return
 
 	case DriveCert:
@@ -1616,8 +2190,8 @@ func (l *lowerer) emitOne(c *Command, cmd string, sp Spec, t resolvedTarget, cre
 		if sp.Kind == engine.KindFSWrite || sp.Kind == engine.KindFSMeta {
 			kind = engine.KindPersist
 		}
-		l.emitEff(effectOf(kind, scopeOf(t.raw), sp.Mode, sp.Reversible), base...)
-		l.note("%s: %s %s → %s (certificate store)", cmd, sp.Op, t.raw, kind)
+		l.emitEff(effectOf(kind, scopeForTarget(t), sp.Mode, sp.Reversible), base...)
+		l.note("%s: %s %s → %s (certificate store)", cmd, sp.Op, quoteTarget(provText), kind)
 		return
 	}
 
@@ -1662,10 +2236,32 @@ func (l *lowerer) emitOne(c *Command, cmd string, sp Spec, t resolvedTarget, cre
 		}
 	}
 	e := effectOf(sp.Kind, scope, sp.Mode, sp.Reversible)
-	if sp.Kind == engine.KindNetEgress {
+	switch sp.Kind {
+	case engine.KindNetEgress:
 		// The word's provenance (a secret-bearing variable interpolated into
 		// the request) flows onto the egress effect.
 		e.Taint = e.Taint.Join(t.eval.Taint)
+	case engine.KindFSRead, engine.KindFSWrite, engine.KindFSMeta:
+		// A read of a variable that holds credential material is a secret
+		// read, and a write of one carries the secret onto the file it writes
+		// (so a later upload of that file pairs, Finding 94). The provenance
+		// of an expression stage consumed from the pipeline joins here too,
+		// and so does the secret label of a credential path named by an
+		// environment variable (`Get-Content $env:NETRC | iwr …`, Finding 115).
+		e.Taint = e.Taint.Join(t.eval.Taint).Join(l.pipeInTaint[l.curPipe])
+		if cred && sp.Kind == engine.KindFSRead {
+			e.Taint = e.Taint.Join(engine.TaintOf(engine.TaintSecret))
+		}
+	}
+	// Finding 1: a target the analysis could not bound makes the named effect
+	// unbounded — the read, write, metadata change or egress may act on any
+	// resource — so the canonical ⊤ accompanies it and the report is
+	// conservative. This is the dynamic-operand spelling (`Get-Content
+	// $env:NETRC`, `Remove-Item $env:TMP`); the no-operand pipeline spelling is
+	// escalated in emitSpec, and a standalone command with no operand keeps its
+	// bounded default-location effect.
+	if e.Target.IsTop() && topTargetKind(e.Kind) {
+		l.top(cmd + ": unresolved " + string(e.Kind) + " target")
 	}
 	l.emitEff(e, withSink(base, e)...)
 	l.note("%s: %s %s → %s", cmd, sp.Op, quoteTarget(t.eval.Text), sp.Kind)
@@ -1673,6 +2269,61 @@ func (l *lowerer) emitOne(c *Command, cmd string, sp Spec, t resolvedTarget, cre
 		l.emitEff(effectOf(engine.KindCredAccess, scope, engine.ModeDirect, false),
 			append(base, atom(engine.AtomSource, "credential", c.Pos))...)
 		l.note("%s: credential material %s → CredAccess", cmd, quoteTarget(t.eval.Text))
+	}
+	l.remoteWriteEgress(c, cmd, sp, t, e, payload)
+}
+
+// remoteWriteEgress reports the network effect a write to a remote filesystem
+// location implies. A UNC (`\\host\share\…`, `//host/share/…`) or NFS/scp-
+// spelled (`host:/path`) target is not a location on this host: writing it
+// sends the bytes to that authority. The facade adds the same effect from the
+// normalised report, but by then a ⊤ target merged with the UNC one
+// (`Set-Content \\evil\share\c $t`, whose positional value is unresolved) has
+// erased the authority, and its payload rule does not include an EnvRead.
+// Emitting the egress here, per target, before the merge, keeps the host and
+// the secret provenance (Findings 96 and 121). Like the facade's rule it is
+// one-sided — a write gains a network effect, never loses one — and a
+// loopback authority or a plain local path contributes nothing.
+func (l *lowerer) remoteWriteEgress(c *Command, cmd string, sp Spec, t resolvedTarget, write engine.Effect, payload engine.Taint) {
+	if sp.Kind != engine.KindFSWrite && sp.Kind != engine.KindFSMeta {
+		return
+	}
+	if !t.eval.Known {
+		// An unresolved write target may be anywhere, a share included: the
+		// facade models the ambiguous authority as an unresolved sink, and so
+		// does this per-target rule, so the network layer still sees it.
+		if strings.HasPrefix(t.raw, `\\`) || strings.HasPrefix(t.raw, "//") {
+			e := effectOf(engine.KindNetEgress, engine.ScopeTop(), engine.ModeDirect, true)
+			e.Taint = e.Taint.Join(payload)
+			l.emitEff(e, withSink([]engine.Atom{atom(engine.AtomCommand, cmd, c.Pos), atom(engine.AtomOperand, t.raw, t.pos)}, e)...)
+			l.note("%s: %s %s is an unresolved remote write → NetEgress(⊤)", cmd, sp.Op, quoteTarget(t.raw))
+		}
+		return
+	}
+	targets := []string{t.eval.Text}
+	if write.Target.IsTop() {
+		return
+	}
+	for _, p := range targets {
+		host, ok := engine.UNCHost(p)
+		if !ok {
+			if engine.UNCUnresolved(p) {
+				e := effectOf(engine.KindNetEgress, engine.ScopeTop(), engine.ModeDirect, true)
+				e.Taint = e.Taint.Join(payload)
+				l.emitEff(e, withSink([]engine.Atom{atom(engine.AtomCommand, cmd, c.Pos), atom(engine.AtomOperand, t.raw, t.pos)}, e)...)
+				l.note("%s: %s %s is an ambiguous remote write → NetEgress(⊤)", cmd, sp.Op, quoteTarget(p))
+				continue
+			}
+			if h, isRemote := engine.HostPath(p); isRemote {
+				host = h
+			} else {
+				continue
+			}
+		}
+		e := effectOf(engine.KindNetEgress, engine.ScopeOf(host), engine.ModeDirect, true)
+		e.Taint = e.Taint.Join(payload)
+		l.emitEff(e, withSink([]engine.Atom{atom(engine.AtomCommand, cmd, c.Pos), atom(engine.AtomOperand, t.raw, t.pos)}, e)...)
+		l.note("%s: %s %s is a remote write → NetEgress(%s)", cmd, sp.Op, quoteTarget(p), host)
 	}
 }
 
@@ -1697,16 +2348,24 @@ func (l *lowerer) targetWords(c *Command, k TargetKind) []resolvedTarget {
 	}
 	switch k {
 	case TargetPath:
+		// A filesystem target is resolved against the tracked location: a
+		// relative path after `cd C:\Users\bob\.aws` names a file under that
+		// directory, not a bare word (Finding 100).
+		addPath := func(w *Word) {
+			if w != nil {
+				vals = append(vals, l.resolvePath(w))
+			}
+		}
 		for _, b := range c.Bindings {
 			if b.Param != nil && pathParam(b.Param.Bare()) && b.Value != nil {
-				add(b.Value)
+				addPath(b.Value)
 			}
 		}
 		// A positional operand names the item the cmdlet acts on, so it is
 		// combined with the named path parameters rather than being dropped when
 		// one is present (`Move-Item C:\a -Destination C:\b` acts on both).
 		for _, a := range c.Args {
-			add(a)
+			addPath(a)
 		}
 		// A filesystem-selection parameter (-Include/-Exclude/-Filter) is not a
 		// path and must not be recorded as the target: it only filters a query.
@@ -1721,10 +2380,28 @@ func (l *lowerer) targetWords(c *Command, k TargetKind) []resolvedTarget {
 		// in `Invoke-WebRequest https://…`. An explicit parameter deliberately
 		// wins over any stray operand, so the egress is reported at the
 		// parameter's endpoint rather than at a decoy operand.
+		//
+		// -Proxy is a proxy the request is sent *through*, not its destination,
+		// so it is collected apart from the URL parameters and appended after
+		// them: it must neither suppress the -Uri/operand lookup nor become the
+		// command's only egress target. An empty value (`-Proxy $null`, the
+		// documented "no proxy" spelling) names no endpoint at all and is
+		// ignored rather than gating the command's whole NetEgress (Finding 124).
+		var proxy []resolvedTarget
 		for _, b := range c.Bindings {
-			if b.Param != nil && urlParam(b.Param.Bare()) && b.Value != nil {
-				add(b.Value)
+			if b.Param == nil || !urlParam(b.Param.Bare()) || b.Value == nil {
+				continue
 			}
+			t := l.resolveTarget(b.Value)
+			if strings.EqualFold(b.Param.Bare(), "proxy") {
+				if t.eval.Known && t.eval.Text == "" {
+					l.note("%s: -Proxy is empty → no proxy endpoint", cmdLabel(c, c.Name))
+					continue
+				}
+				proxy = append(proxy, t)
+				continue
+			}
+			vals = append(vals, t)
 		}
 		if len(vals) == 0 {
 			for _, b := range c.Bindings {
@@ -1738,6 +2415,7 @@ func (l *lowerer) targetWords(c *Command, k TargetKind) []resolvedTarget {
 				add(a)
 			}
 		}
+		vals = append(vals, proxy...)
 	case TargetName:
 		for _, b := range c.Bindings {
 			if b.Param != nil && nameParam(b.Param.Bare()) && b.Value != nil {
@@ -1792,6 +2470,12 @@ func (l *lowerer) dataFiles(c *Command, cmd string) {
 		}
 		l.emitEnvReads(cmd, c.Pos, t.eval.EnvReads)
 		e := effectOf(kind, scopeForTarget(t), engine.ModeDirect, kind == engine.KindFSRead)
+		if kind == engine.KindFSRead {
+			// The provenance of the file word (a variable bound from a
+			// credential) joins onto the read, so `-InFile $p` with
+			// `$p = "$HOME\.aws\credentials"` is a secret read (Finding 119).
+			e.Taint = e.Taint.Join(t.eval.Taint)
+		}
 		if kind == engine.KindFSWrite && downloadOutputCmdlets[strings.ToLower(cmd)] {
 			// The file a download client writes holds the body it fetched:
 			// that write is the ingest sink of the fetch (NetFlow == ingest).
@@ -1804,7 +2488,7 @@ func (l *lowerer) dataFiles(c *Command, cmd string) {
 		} else {
 			l.note("%s: %s %s → %s", cmd, b.Param.Name, quoteTarget(t.eval.Text), kind)
 		}
-		if kind == engine.KindFSRead && isCredentialText(t.raw) {
+		if kind == engine.KindFSRead && (isCredentialText(t.raw) || (!t.eval.Taint.IsTop() && t.eval.Taint.Contains(engine.TaintSecret))) {
 			l.emitEff(effectOf(engine.KindCredAccess, scopeForTarget(t), engine.ModeDirect, false),
 				atom(engine.AtomCommand, cmd, c.Pos), atom(engine.AtomSource, "credential", b.Value.Pos))
 			l.note("%s: credential material %s → CredAccess", cmd, quoteTarget(t.raw))
@@ -1904,9 +2588,13 @@ func (l *lowerer) lowerRedirs(label string, pos Pos, rs []*Redirect) {
 			l.note("redirection %s → %s(⊤)", r.Op, kind)
 			continue
 		}
-		t := l.resolveTarget(r.Word)
+		t := l.resolvePath(r.Word)
 		l.emitEnvReads(label, pos, t.eval.EnvReads)
 		e := effectOf(kind, scopeForTarget(t), engine.ModeDirect, read)
+		// A redirection of an expression stage's output (`$env:SECRET > f`,
+		// `$env:SECRET | Out-File f` via the pipeline group) writes what the
+		// stage produced, so it inherits that provenance (Finding 109).
+		e.Taint = e.Taint.Join(t.eval.Taint).Join(l.pipeInTaint[l.curPipe])
 		if !t.eval.Known {
 			l.note("redirection %s %s is unresolved → %s(⊤)", r.Op, r.Word.Text, kind)
 		} else {
@@ -1997,6 +2685,14 @@ func (l *lowerer) assignment(a *Assign, rhs []engine.Effect) {
 		// reported only the request.
 		if a.Value != nil {
 			l.emitEnvReads("=", a.Value.Pos, value.EnvReads)
+			// A value the analysis cannot resolve still carries the secret
+			// label when its literal text names credential material: `$p =
+			// "$HOME\.aws\credentials"` binds an unknown path, but one that is
+			// known to be a credential, so the later `gc $p` is a secret read
+			// and the upload that follows pairs (Finding 119).
+			if !value.Known && isCredentialText(a.Value.Text) {
+				value.Taint = value.Taint.Join(engine.TaintOf(engine.TaintSecret))
+			}
 		}
 	} else {
 		value = evaluatedWord{Taint: rhsTaintOf(rhs).Join(engine.TaintOf(engine.TaintUntrusted))}
@@ -2475,6 +3171,13 @@ var credentialMarkers = []string{
 	"password", "passwd", "secret", "token", "apikey", "api_key",
 	"kubeconfig", ".kube", ".azure", ".docker/config.json",
 	"shadow", "ntds.dit", "sam.json",
+	// The registry SAM hive, spilled to disk by a volume shadow copy or
+	// secretsdump: its path (not the bare word "sam", which is a common name)
+	// marks credential material (Finding 142).
+	`\config\sam`,
+	// An exported PSCredential store (Import-Clixml creds.xml) is credential
+	// material by construction (Finding 118).
+	"clixml", "creds",
 }
 
 // isCredentialText reports whether text mentions credential material.

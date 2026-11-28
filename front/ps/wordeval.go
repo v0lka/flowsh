@@ -1,6 +1,7 @@
 package ps
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -72,7 +73,7 @@ func evalWordText(w *Word, st *State) evaluatedWord {
 	case w.Splat:
 		// Splatting (@p, @{p}) hides the parameter set; only a statically
 		// known hashtable refines this (a later milestone).
-		return evaluatedWord{Taint: engine.TaintOf(engine.TaintUntrusted)}
+		return unknownWordEnv(text, st)
 	case strings.HasPrefix(text, "'"), strings.HasPrefix(text, "\""):
 		// A word is a quoted literal only when the *whole* word is one balanced
 		// quoted string. A word that merely starts with a quote is a
@@ -87,17 +88,39 @@ func evalWordText(w *Word, st *State) evaluatedWord {
 			}
 			return interpolate(inner, st, false)
 		}
-		return evaluatedWord{Taint: engine.TaintOf(engine.TaintUntrusted)}
+		return unknownWordEnv(text, st)
 	default:
 		// A bare argument expands variables and honours backtick escapes,
 		// exactly like a double-quoted string — but an unquoted parenthesis
 		// starts a sub-expression that executes at run time: its result is
 		// never statically known (its inner commands still lower separately).
 		if hasUnquotedParen(text) {
-			return evaluatedWord{Taint: engine.TaintOf(engine.TaintUntrusted)}
+			return unknownWordEnv(text, st)
 		}
 		return interpolate(text, st, true)
 	}
+}
+
+// unknownWordEnv builds the unknown-word result for a shape the evaluator
+// cannot resolve (a splat, a non-literal concatenation, a sub-expression), and
+// keeps the environment references the text carries: `($env:SECRET)`,
+// `"Bearer $($env:TOKEN)"` and `'x' + $env:Y` read the environment exactly as
+// the bare `$env:SECRET` does, so the read is reported and its provenance is
+// carried (Finding 90). A `$env:` the script itself assigned resolves through
+// Σ and is not re-reported.
+func unknownWordEnv(text string, st *State) evaluatedWord {
+	ev := evaluatedWord{Taint: engine.TaintOf(engine.TaintUntrusted)}
+	for _, n := range envRefsInText(text, true) {
+		if v := st.Get("env:" + strings.ToLower(n)); v != nil && v.Set && v.Known {
+			continue
+		}
+		ev.EnvReads = append(ev.EnvReads, n)
+		ev.Taint = ev.Taint.Join(engine.TaintOf(engine.TaintEnv))
+		if engine.SecretEnvName(n) {
+			ev.Taint = ev.Taint.Join(engine.TaintOf(engine.TaintSecret))
+		}
+	}
+	return ev
 }
 
 // wholeQuoted reports whether s is one balanced quoted string literal with
@@ -210,6 +233,20 @@ func interpolate(s string, st *State, bare bool) evaluatedWord {
 			out.Taint = out.Taint.Join(seg.taint)
 			out.Known = false
 		}
+	}
+	// A sub-expression (`$($env:TOKEN)`) or any other `$env:` the segment
+	// scanner folded into an unknown part still reads the environment: the
+	// textual scan recovers the read so the lowerer reports it and the value
+	// carries its provenance (Finding 90). Names already reported by a segEnv,
+	// and names the script itself assigned, are not repeated.
+	for _, n := range envRefsInText(s, bare) {
+		if v := st.Get("env:" + strings.ToLower(n)); v != nil && v.Set && v.Known {
+			continue
+		}
+		if !slices.Contains(out.EnvReads, n) {
+			out.EnvReads = append(out.EnvReads, n)
+		}
+		out.Taint = out.Taint.Join(envRefsTaint([]string{n}))
 	}
 	return out
 }

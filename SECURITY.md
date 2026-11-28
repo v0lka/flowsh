@@ -230,7 +230,7 @@ The optional `policy` library package is a pure report consumer above `api`. It 
 
 Three construction properties make that fail-closed and MUST be preserved:
 
-- `policy.New` **rejects `Allow` for the `unknown` and `conservative` actions** — an embedding application cannot configure its way into treating ⊤ as permitted. The remaining defaults are `exfiltration`→Deny, `cradle`→Review, `ingest`→Allow, and every rule map is validated against the closed `EffectKind`/grade sets.
+- `policy.New` **rejects `Allow` for the `unknown` and `conservative` actions** — an embedding application cannot configure its way into treating ⊤ as permitted. The remaining defaults are `exfiltration`→Deny, `cradle`→Review, `ingest`→Allow, and `default`→Deny for every reported effect kind without an explicit `Effects` entry — so `Config{}` permits no effect — and every rule map is validated against the closed `EffectKind`/grade sets.
 - `policy.New` **copies** the `Effects` and `Grades` maps, so a caller retaining a reference cannot mutate a live policy's rules behind its back; and a nil or zero policy denies with `invalid_policy` rather than allowing by default.
 - A `Decision` carries **only stable signal names** (`unknown`, `conservative`, `exfiltration`, `cradle`, `ingest`, `effect:<kind>`, `grade:<grade>`) and never analysed text, so a decision can be logged without laundering secret-bearing command text into an audit trail ([policy/policy.go](policy/policy.go), [specs/domains/policy.md](specs/domains/policy.md)).
 

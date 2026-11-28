@@ -129,7 +129,38 @@ func (b *Binder) resolve(c *Call) resolved {
 		}
 	}
 
-	// 4. command (PATH)
+	// 4. package/build runner — npm exec rm …, poetry run rm …, npx vitest …:
+	// the payload names the program that actually executes, so it is looked up
+	// in the knowledge base and bound with the runner's own words consumed. A
+	// runner whose declared subcommand is absent (pipenv install, go build) is
+	// not a runner form and binds through its own row below. The fail-closed
+	// shapes degrade to ⊤ in runnerPayload and here: a runner that names no
+	// literal operand, an operand outside the knowledge base (a registry fetch
+	// whose code the analysis cannot see), a shell-string option (-c/--call —
+	// an arbitrary shell string, never boundable by name resolution), and an
+	// operand that is itself a code-execution sink (npx node -e … — the
+	// frontend already forces the bare node -e … to ⊤, so the runner spelling
+	// must stay ⊤ rather than bind the interpreter's bounded signature).
+	if IsPackageRunner(c.Name) {
+		operand, rest, ok, applicable := runnerPayload(c.Name, c.Args)
+		if spec := packageRunners[c.Name]; spec.onlySinkPayload && applicable && (!ok || !bash.IsCodeExecutionSink(operand.Value)) {
+			applicable = false
+		}
+		if applicable {
+			if ok && !bash.IsCodeExecutionSink(operand.Value) {
+				if cmd, ok := b.k.Command(StripBinaryPath(operand.Value)); ok {
+					return resolved{
+						res:     Resolution{Kind: ResolveCommand, Name: cmd.Name, Invoked: c.Name},
+						command: cmd,
+						args:    rest,
+					}
+				}
+			}
+			return resolved{res: Resolution{Kind: ResolveUnknown, Name: c.Name, Invoked: c.Name}}
+		}
+	}
+
+	// 4b. command (PATH)
 	if cmd, ok := b.k.Command(c.Name); ok {
 		return resolved{
 			res:     Resolution{Kind: ResolveCommand, Name: cmd.Name, Invoked: c.Name},
@@ -161,29 +192,6 @@ func (b *Binder) resolve(c *Call) resolved {
 				args:    c.Args,
 			}
 		}
-	}
-
-	// 4b. package runner — npx vitest …, bunx tsc …: the first non-flag literal
-	// operand names the binary that actually executes, so it is looked up in
-	// the knowledge base and bound with the runner's own words consumed. The
-	// fail-closed shapes degrade to ⊤ in runnerBinaryArgs and below: a runner
-	// that names no literal operand, an operand outside the knowledge base (a
-	// registry fetch whose code the analysis cannot see), -c/--call (an
-	// arbitrary shell string — never boundable by name resolution), and an
-	// operand that is itself a code-execution sink (npx node -e … — the
-	// frontend already forces the bare node -e … to ⊤, so the runner spelling
-	// must stay ⊤ rather than bind the interpreter's bounded signature).
-	if IsPackageRunner(c.Name) {
-		if operand, rest, ok := runnerBinaryArgs(c.Args); ok && !bash.IsCodeExecutionSink(operand.Value) {
-			if cmd, ok := b.k.Command(StripBinaryPath(operand.Value)); ok {
-				return resolved{
-					res:     Resolution{Kind: ResolveCommand, Name: cmd.Name, Invoked: c.Name},
-					command: cmd,
-					args:    rest,
-				}
-			}
-		}
-		return resolved{res: Resolution{Kind: ResolveUnknown, Name: c.Name, Invoked: c.Name}}
 	}
 
 	// 5. ⊤

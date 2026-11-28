@@ -264,15 +264,22 @@ type Spec struct {
 // absent: lower.go intercepts them before this table is consulted.
 var Cmdlets = map[string][]Spec{
 	// ---- Filesystem: reads ----
-	"Get-Content":           {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
-	"Get-Item":              {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
-	"Get-ChildItem":         {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "list"}},
-	"Get-ItemProperty":      {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
-	"Get-Acl":               {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
-	"Test-Path":             {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "test"}},
-	"Get-FileHash":          {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "hash"}},
-	"Import-Csv":            {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
-	"Import-Clixml":         {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
+	"Get-Content":      {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
+	"Get-Item":         {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
+	"Get-ChildItem":    {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "list"}},
+	"Get-ItemProperty": {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
+	"Get-Acl":          {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
+	"Test-Path":        {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "test"}},
+	"Get-FileHash":     {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "hash"}},
+	"Import-Csv":       {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
+	"Import-Clixml": {
+		// An exported PSCredential (Export-Clixml → Import-Clixml, DPAPI) is
+		// credential material by construction: without CredAccess the import
+		// read as an ordinary file and `iwr -Credential (Import-Clixml …)`
+		// carried no secret (Finding 118).
+		{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"},
+		{engine.KindCredAccess, engine.ModeDirect, TargetPath, false, "credential"},
+	},
 	"Select-String":         {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
 	"Get-ItemPropertyValue": {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
 	"Import-Alias":          {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
@@ -310,6 +317,10 @@ var Cmdlets = map[string][]Spec{
 		{engine.KindFSWrite, engine.ModeDirect, TargetPath, false, "copy"},
 	},
 	"Move-Item": {
+		// A move reads the source: across volumes — and to a UNC share — it
+		// copies the contents and then deletes the source, so the source is a
+		// read exactly as Copy-Item's is (Finding 149).
+		{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"},
 		{engine.KindFSWrite, engine.ModeDirect, TargetPath, false, "move"},
 		{engine.KindFSMeta, engine.ModeDirect, TargetPath, true, "rename"},
 	},
@@ -424,7 +435,13 @@ var Cmdlets = map[string][]Spec{
 	// operand additionally trips credential detection in lower.go).
 	"Get-AuthenticodeSignature": {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
 	"Set-AuthenticodeSignature": {{engine.KindFSWrite, engine.ModeDirect, TargetPath, false, "sign"}},
-	"Get-PfxCertificate":        {{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"}},
+	// Get-PfxCertificate reads a PFX/PKCS#12 store — private key material
+	// whatever the file is named — so the cmdlet is credential access by
+	// declaration, not only through the textual ".pfx" marker (Finding 141).
+	"Get-PfxCertificate": {
+		{engine.KindFSRead, engine.ModeDirect, TargetPath, true, "read"},
+		{engine.KindCredAccess, engine.ModeDirect, TargetPath, false, "credential"},
+	},
 	// The CMS/Security cmdlets read their input file; the encrypted output is
 	// written to the -OutFile data-file parameter (lowered separately), so the
 	// declared kind is a read, not a write of the input path.
@@ -717,6 +734,11 @@ var Cmdlets = map[string][]Spec{
 		{engine.KindIPC, engine.ModeDirect, TargetName, false, "wmi"},
 		{engine.KindCodeExec, engine.ModeDirect, TargetName, false, "exec"},
 	},
+	// Set-WMIInstance/Invoke-WMIMethod reach the WMI repository over IPC; a
+	// WMI *subscription* class (__EventFilter, *EventConsumer,
+	// __FilterToConsumerBinding, __TimerInstruction) is additionally durable
+	// persistence with a command payload, modelled by lower.wmiSubscription
+	// (Finding 74).
 	"Set-WMIInstance":    {{engine.KindIPC, engine.ModeDirect, TargetName, false, "wmi"}},
 	"Remove-WMIObject":   {{engine.KindIPC, engine.ModeDirect, TargetName, false, "wmi"}},
 	"powershell_ise.exe": {{engine.KindProcSpawn, engine.ModeDirect, TargetSelf, false, "spawn"}},
@@ -777,7 +799,13 @@ var (
 		"remoteaddress", "objectid", "poolname", "class",
 	}
 	urlNames = []string{
-		"uri", "url", "connectionuri", "proxy",
+		"uri", "url", "connectionuri",
+		// -Proxy names a proxy the request is sent *through*, not the
+		// request's destination. It stays a network target, but targetWords
+		// ignores an empty value (`-Proxy $null`, the documented "no proxy"
+		// spelling) instead of letting it gate the command's whole egress
+		// (Finding 124).
+		"proxy",
 		// B13: the SMTP endpoint Send-MailMessage dials.
 		"smtpserver",
 	}
@@ -812,6 +840,62 @@ func inNames(names []string, b string) bool {
 // only there: the path/name/url/pattern tables are global approximations that
 // mix parameters of different cmdlets, so a prefix there (-Method for
 // -MethodName) would misclassify a distinct parameter.
+// paramAlias maps a documented parameter alias or a non-prefix abbreviation
+// onto its canonical parameter name. PowerShell accepts `-Args` for
+// `-ArgumentList`, and the parameter binder also resolves the camel-case
+// initialism (`-FP` for `-FilePath`, `-DP` for `-DestinationPath`), so those
+// spellings name the same parameter (Finding 13).
+var paramAlias = map[string]string{
+	"arg":           "argumentlist",
+	"args":          "argumentlist",
+	"fp":            "filepath",
+	"filep":         "filepath",
+	"cred":          "credential",
+	"des":           "destination",
+	"destinationp":  "destinationpath",
+	"pat":           "path",
+	"tos":           "tosession",
+	"outf":          "outfile",
+	"v":             "verb",
+	"runa":          "runas",
+	"binarypath":    "binarypathname",
+	"argumentl":     "argumentlist",
+	"destinationpa": "destinationpath",
+}
+
+// camelAbbrev returns the lower-cased initialism of a camel-case parameter
+// name (`FilePath` → `fp`, `DestinationPath` → `dp`), the second abbreviation
+// form PowerShell's binder accepts.
+func camelAbbrev(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 'A' && r <= 'Z' {
+			b.WriteRune(r + ('a' - 'A'))
+		}
+	}
+	return b.String()
+}
+
+// paramMatches reports whether a bound or abbreviated parameter name got names
+// the canonical parameter want: exact (case-insensitive), a documented alias,
+// a proper prefix, or the camel-case initialism (Finding 13).
+func paramMatches(got, want string) bool {
+	g, w := strings.ToLower(strings.TrimSpace(got)), strings.ToLower(strings.TrimSpace(want))
+	if g == "" || w == "" {
+		return false
+	}
+	if g == w {
+		return true
+	}
+	if paramAlias[g] == w {
+		return true
+	}
+	if len(g) < len(w) && strings.HasPrefix(w, g) {
+		return true
+	}
+	return g == camelAbbrev(w)
+}
+
 func inNamesPrefix(names []string, b string) bool {
 	if b == "" {
 		return false
@@ -821,7 +905,7 @@ func inNamesPrefix(names []string, b string) bool {
 		if n == b {
 			return true
 		}
-		if strings.HasPrefix(n, b) {
+		if paramMatches(b, n) {
 			hits = append(hits, n)
 		}
 	}
@@ -926,6 +1010,28 @@ func switchCanon(bare string) (string, bool) {
 	return canon, true
 }
 
+// takesValue reports whether a bare parameter name is known to take a value,
+// even when it is also a prefix of a common switch: `-Verb` is a prefix of
+// `-Verbose`, but PowerShell resolves the spelling to the exact `-Verb`
+// parameter a cmdlet declares, so its value must bind (Finding 13).
+func takesValue(bare string) bool {
+	b := bareParam(bare)
+	if pathParam(b) || nameParam(b) || urlParam(b) {
+		return true
+	}
+	if _, ok := dataFileKind("", b); ok {
+		return true
+	}
+	switch b {
+	case "verb", "v", "argument", "argumentlist", "args", "credential", "cred",
+		"executable", "execute", "binarypathname", "workingdirectory",
+		"windowstyle", "redirectstandardinput", "redirectstandardoutput",
+		"redirectstandarderror", "loaduserprofile", "nonewwindow":
+		return true
+	}
+	return false
+}
+
 // canonSwitch maps a switch spelling onto its canonical name.
 func canonSwitch(n string) string {
 	if c, ok := switchSynonym[n]; ok {
@@ -935,13 +1041,16 @@ func canonSwitch(n string) string {
 }
 
 // pathParam reports whether a bare parameter name carries a filesystem target
-// value: an item or container the effect applies to.
-func pathParam(bare string) bool { return inNames(pathNames, bareParam(bare)) }
+// value: an item or container the effect applies to. PowerShell's documented
+// "shortest unique prefix" rule applies (`-FP` names -FilePath, `-Dest` names
+// -Destination, `-Pat` names -Path), so an unambiguous abbreviation matches too
+// (Finding 13); an ambiguous or unknown one does not.
+func pathParam(bare string) bool { return inNamesPrefix(pathNames, bareParam(bare)) }
 
 // patternParam reports whether a bare parameter name carries a filesystem
 // *selection* pattern (-Include/-Exclude/-Filter). Such a value is not the item
 // the cmdlet acts on, so it is not a target on its own.
-func patternParam(bare string) bool { return inNames(patternNames, bareParam(bare)) }
+func patternParam(bare string) bool { return inNamesPrefix(patternNames, bareParam(bare)) }
 
 // nameParam reports whether a bare parameter name carries a named target
 // (computer, process, service, task, session, …).
@@ -994,10 +1103,23 @@ func driveOf(target string) string {
 }
 
 // envNameOf returns the variable name of an Env: drive path ("Env:FOO" → "FOO").
+//
+// PowerShell's provider separator is optional: `Env:\FOO` and `Env:FOO` name
+// the same variable, so a leading separator is not part of the name. An empty
+// remainder, a bare wildcard or a pattern over names (`Env:\`, `Env:*`,
+// `Env:\AWS*`, `Env:*SECRET*`) enumerates the environment rather than naming
+// one variable, so it is reported in the whole-environment spelling `Env:`
+// that `Get-ChildItem Env:` already yields — without this the enumeration read
+// was scoped to the literal text `\`/`*`/`\AWS*`, was not a secret read, and
+// the upload that followed never paired (Finding 91).
 func envNameOf(target string) string {
 	t := strings.TrimSpace(target)
 	if len(t) > 4 && strings.EqualFold(t[:4], "env:") {
-		return t[4:]
+		name := strings.TrimLeft(t[4:], `\/`)
+		if name == "" || strings.ContainsAny(name, "*?") {
+			return "Env:"
+		}
+		return name
 	}
 	return t
 }

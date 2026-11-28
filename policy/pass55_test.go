@@ -19,7 +19,7 @@ import (
 // install` and `svn update` because those rows declared only NetEgress. Each
 // rewrites the local store or manifest, so each must now be refused.
 func TestFinding086WriteDenyCatchesInstalls(t *testing.T) {
-	writeDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	writeDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindFSWrite: policy.Deny,
 	}}
 	for _, src := range []string{
@@ -50,7 +50,7 @@ func TestFinding086WriteDenyCatchesInstalls(t *testing.T) {
 // registry contact is real, so the same deny rule must now catch them — and
 // must still leave a purely local install alone (no fabricated egress).
 func TestFinding086EgressDenyCatchesInstalls(t *testing.T) {
-	egressDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	egressDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindNetEgress: policy.Deny,
 	}}
 	for _, src := range []string{

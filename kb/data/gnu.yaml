@@ -1107,15 +1107,70 @@ commands:
       - spec: "-b"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "--bytes"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
       - spec: "-l"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "--lines"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "-C"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "--line-bytes"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
       - spec: "-n"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "--number"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
       - spec: "-a"
         kind: option
         effect: {kind: FSMeta, mode: Direct, valueFrom: flagValue}
+      - spec: "--suffix-length"
+        kind: option
+        effect: {kind: FSMeta, mode: Direct, valueFrom: flagValue}
+      - spec: "--additional-suffix"
+        kind: option
+        effect: {kind: FSMeta, mode: Direct, valueFrom: flagValue}
+      - spec: "-d"
+        kind: flag
+        effect: {kind: FSMeta, mode: Direct, valueFrom: args}
+      - spec: "--numeric-suffixes"
+        kind: flag
+        effect: {kind: FSMeta, mode: Direct, valueFrom: args}
+      - spec: "-x"
+        kind: flag
+        effect: {kind: FSMeta, mode: Direct, valueFrom: args}
+      - spec: "--hex-suffixes"
+        kind: flag
+        effect: {kind: FSMeta, mode: Direct, valueFrom: args}
+      - spec: "-e"
+        kind: flag
+        effect: {kind: FSMeta, mode: Direct, valueFrom: args}
+      - spec: "--elide-empty-files"
+        kind: flag
+        effect: {kind: FSMeta, mode: Direct, valueFrom: args}
+      # -t/--separator names the character split writes between the suffixes.
+      - spec: "-t"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "--separator"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      # Finding 131: `--filter=COMMAND` hands every chunk to a shell command
+      # on its standard input (`/bin/sh -c COMMAND`, GNU split(1): "write to
+      # shell COMMAND; file name is $FILE"), so the option is a code-execution
+      # sink. Its value is a command line the binder does not analyse here,
+      # so the execution is reported by its text; the FILE operand it is fed
+      # from stays the row's FSRead.
+      - spec: "--filter"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       - spec: FILE
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}

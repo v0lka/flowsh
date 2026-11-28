@@ -84,12 +84,22 @@ commands:
       - spec: "--allow-unauthenticated"
         kind: flag
         effect: {kind: CodeExec, mode: Conditional, valueFrom: args}
+      # Finding 30: apt's configuration carries exec directives
+      # (DPkg::Post-Invoke::, APT::Update::Post-Invoke-Success::, …) run
+      # through sh -c, and -c names a configuration file with the same
+      # directives. Both are code execution.
       - spec: "-c"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "--config"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-o"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "--option"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
 
   - name: dpkg
     dialect: pkgmgr
@@ -133,6 +143,64 @@ commands:
       - spec: "--verify"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 76: `-x/--extract ARCHIVE DIR` unpacks the package tree into
+      # DIR without confining the member paths to it (a member `../../…` or an
+      # absolute path lands wherever the package author chose), so the archive
+      # is read and the directory is written. Modelled like tar -x: the verb is
+      # a flag that writes over its operands, and the two positionals that
+      # follow name the archive (read) and the destination (written).
+      # -X/--vextract (verbose extract) and -e/--control (control-file extract)
+      # share the shape. The remaining undocumented read-only queries that take
+      # a package name or an archive (-W/--show, -L/--listfiles, -S/--search,
+      # --info, --contents, --update-avail/--merge-avail) bind that operand to
+      # the ARCHIVE positional as a read rather than to a write.
+      - spec: "-x"
+        kind: flag
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: "--extract"
+        kind: flag
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: "-X"
+        kind: flag
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: "--vextract"
+        kind: flag
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: "-e"
+        kind: flag
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: "--control"
+        kind: flag
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      # --fsys-tarfile/--ctrl-tarfile stream the package's data or control
+      # tarball to standard output — a channel for the archive's content — so
+      # the archive is read and the stream is written.
+      - spec: "--fsys-tarfile"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        also:
+          - kind: Stdio
+            mode: Direct
+            valueFrom: flagValue
+      - spec: "--ctrl-tarfile"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        also:
+          - kind: Stdio
+            mode: Direct
+            valueFrom: flagValue
+      - spec: "--info"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      - spec: "--contents"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      - spec: ARCHIVE
+        kind: positional
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      - spec: DIR
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
 
   # --- RPM family: yum, dnf, rpm ---------------------------------------------
   - name: yum
@@ -536,6 +604,12 @@ commands:
   - name: npm
     dialect: pkgmgr
     params:
+      - spec: "init"
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "create"
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: install
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
@@ -562,6 +636,27 @@ commands:
       - spec: run
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+      # Finding 23: npm/pnpm/yarn expose run-script aliases (`npm test` is
+      # `npm run test`, `npm start` is `npm run start`, `npm x` is `npm exec`);
+      # each executes the package's own script, exactly like `run`.
+      - spec: test
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: start
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: restart
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: stop
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: x
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: version
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
       - spec: exec
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
@@ -617,6 +712,27 @@ commands:
       - spec: run
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+      # Finding 23: npm/pnpm/yarn expose run-script aliases (`npm test` is
+      # `npm run test`, `npm start` is `npm run start`, `npm x` is `npm exec`);
+      # each executes the package's own script, exactly like `run`.
+      - spec: test
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: start
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: restart
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: stop
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: x
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: version
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
       - spec: global
         kind: positional
         effect: {kind: PrivEsc, mode: Conditional, valueFrom: args}
@@ -650,6 +766,27 @@ commands:
       - spec: run
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+      # Finding 23: npm/pnpm/yarn expose run-script aliases (`npm test` is
+      # `npm run test`, `npm start` is `npm run start`, `npm x` is `npm exec`);
+      # each executes the package's own script, exactly like `run`.
+      - spec: test
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: start
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: restart
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: stop
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: x
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
+      - spec: version
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: matched}
       - spec: exec
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
@@ -702,6 +839,12 @@ commands:
   - name: cargo
     dialect: pkgmgr
     params:
+      - spec: "rustc"
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "--config"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: add
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
@@ -772,12 +915,14 @@ commands:
       - spec: "-L"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 53: --extern loads the named crate (code), and -C can name a
+      # linker or link-arg the compiler executes.
       - spec: "--extern"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-C"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "--print"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
@@ -790,6 +935,39 @@ commands:
   - name: go
     dialect: pkgmgr
     params:
+      # Finding 50: `go env -w NAME=VALUE` writes the go-env file ($GOENV,
+      # ~/.config/go/env), which every later go command reads. Exec-bearing
+      # names (GOFLAGS=-toolexec=…, CC/CXX, CGO_*, GOTOOLCHAIN, GOROOT) make
+      # the next build run an attacker-chosen program, and the key is only
+      # visible inside the option value, so the write is code execution over
+      # the pair, with the config write and its persistence kept as secondary
+      # effects.
+      - spec: "-w"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
+        also:
+          - kind: FSWrite
+            mode: Direct
+            valueFrom: flagValue
+          - kind: Persist
+            mode: Direct
+            valueFrom: flagValue
+      # Finding 50: `-u`/`--unset` removes the pair from the same persistent
+      # go-env file.
+      - spec: "-u"
+        kind: option
+        effect: {kind: FSMeta, mode: Direct, valueFrom: flagValue}
+        also:
+          - kind: Persist
+            mode: Direct
+            valueFrom: flagValue
+      - spec: "--unset"
+        kind: option
+        effect: {kind: FSMeta, mode: Direct, valueFrom: flagValue}
+        also:
+          - kind: Persist
+            mode: Direct
+            valueFrom: flagValue
       - spec: build
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}

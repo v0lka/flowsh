@@ -513,20 +513,22 @@ func optsFor(o options) api.Options {
 	return opts
 }
 
-// analyzeAuto analyses src under the sniffed dialect and, when that analysis
-// is uncovered (no effects, no ⊤, not conservative), re-analyses it under the
-// other dialect. The sniffer may choose the presentation, never the bound: a
-// dialect whose report says "nothing happened" is not allowed to hide an input
-// the other dialect reports on. When neither dialect covers the text the
-// report degrades to ⊤ instead of claiming the input is effect-free.
+// analyzeAuto analyses src under the sniffed dialect and under the other
+// shell dialect, always. The sniffer may choose the presentation, never the
+// bound: a dialect whose report says "nothing happened" is not allowed to hide
+// an input the other dialect reports on, and a dialect whose report is merely
+// covered — but weaker — is not allowed to hide a stronger one either (a
+// PowerShell marker in bash text made the sniffer pick posh, whose analysis of
+// the same text was covered yet carried no read and no exfiltration pair,
+// Finding 106). When both dialects cover the text the verdict is their least
+// upper bound; when only one covers it, that one is returned. When neither
+// covers the text the report degrades to ⊤ instead of claiming the input is
+// effect-free.
 func analyzeAuto(src string, opts api.Options) (*api.Report, error) {
 	sniffed := detectLang(src)
 	rep, err := api.AnalyzeWith(sniffed, src, opts)
 	if err != nil {
 		return nil, err
-	}
-	if rep.Covered() {
-		return rep, nil
 	}
 	alt := api.LangBash
 	if sniffed == api.LangBash {
@@ -536,9 +538,25 @@ func analyzeAuto(src string, opts api.Options) (*api.Report, error) {
 	if aerr != nil {
 		return nil, aerr
 	}
-	if altRep.Covered() {
+	switch {
+	case rep.Covered() && altRep.Covered():
+		return api.LubReports(rep, altRep), nil
+	case altRep.Covered():
 		return altRep, nil
+	case rep.Covered():
+		return rep, nil
 	}
+	// Neither dialect could bound the text. SECURITY.md requires the ⊤ flags to
+	// be accompanied by the corresponding ⊤ effect: emit the canonical
+	// CodeExec-over-⊤ shape rather than only setting the flags (Finding 158).
+	rep.Effects = append(rep.Effects, engine.Effect{
+		Kind:       engine.KindCodeExec,
+		Target:     engine.ScopeTop(),
+		Mode:       engine.ModeDirect,
+		Certainty:  engine.CertaintyCertain,
+		Taint:      engine.TaintBottom(),
+		Reversible: false,
+	})
 	rep.Top = true
 	rep.Conservative = true
 	if rep.Reason == "" {
@@ -571,11 +589,30 @@ func analyzeAuto(src string, opts api.Options) (*api.Report, error) {
 type batchState struct {
 	assigned   map[string]bool
 	positional bool
+	// cwd records that an earlier line changed the working directory (cd,
+	// pushd, popd, CDPATH). A later line's relative paths resolve against the
+	// new directory, which the per-line analysis does not know, so it is
+	// degraded instead of resolving them against the original directory
+	// (Finding 31).
+	cwd bool
+	// staged records the paths an earlier line filled with a copy of — or a
+	// link to — a secret: every FSWrite/FSMeta target of a line whose report
+	// marks that write with the secret label (`cp /etc/shadow /tmp/s`,
+	// `ln -s /etc/shadow /tmp/s`). Within one command the analysis stains the
+	// copy and the later read pairs; across batch lines the later line sees an
+	// ordinary FSRead with taint ⊥, because the per-line analysis knows nothing
+	// about the file's content (Finding 139).
+	staged map[string]bool
 }
 
 // assignTarget matches an assignment word's name, including the compound and
-// array spellings: `T=`, `T+=`, `T[0]=`.
-var assignTarget = regexp.MustCompile(`(?:^|[\s;|&(){}])([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=`)
+// array spellings (`T=`, `T+=`, `T[0]=`) and the parameter-expansion
+// assignment forms (`${T:=word}`, `${T=word}`), which also rebind T.
+var assignTarget = regexp.MustCompile(`(?:^|[\s;|&(){}"'])(?:([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=|\$\{([A-Za-z_][A-Za-z0-9_]*):?[=+])`)
+
+// cwdChange matches the commands and assignments that change the working
+// directory (cd, pushd, popd, CDPATH).
+var cwdChange = regexp.MustCompile(`(?:^|[\s;|&(){}])(?:cd|pushd|popd)(?:[\s;|&(){}]|$)|(?:^|[\s;|&(){}])CDPATH\+?=`)
 
 // loopVariable matches the assignment forms the effect model does not carry as
 // an EnvWrite target: `for NAME in …`, `select NAME in …` and `getopts SPEC NAME`.
@@ -606,6 +643,17 @@ func (s *batchState) add(name string) {
 	s.assigned[name] = true
 }
 
+// stage records one path that now holds a copy of a secret.
+func (s *batchState) stage(path string) {
+	if path == "" {
+		return
+	}
+	if s.staged == nil {
+		s.staged = make(map[string]bool)
+	}
+	s.staged[path] = true
+}
+
 // note records the names line assigns, from its own report and from the
 // assignment forms the report does not name.
 func (s *batchState) note(rep *api.Report, line string) {
@@ -618,9 +666,23 @@ func (s *batchState) note(rep *api.Report, line string) {
 				s.add(t)
 			}
 		}
+		// A write the report itself marks as secret-bearing staged a copy of
+		// the secret at its targets (Finding 139).
+		for _, e := range rep.Effects {
+			if (e.Kind != engine.KindFSWrite && e.Kind != engine.KindFSMeta) || !e.Taint.Contains(engine.TaintSecret) {
+				continue
+			}
+			for _, t := range e.Target.Targets() {
+				s.stage(t)
+			}
+		}
 	}
 	for _, m := range assignTarget.FindAllStringSubmatch(line, -1) {
-		s.add(m[1])
+		if m[1] != "" {
+			s.add(m[1])
+		} else {
+			s.add(m[2])
+		}
 	}
 	for _, m := range loopVariable.FindAllStringSubmatch(line, -1) {
 		if m[1] != "" {
@@ -632,6 +694,9 @@ func (s *batchState) note(rep *api.Report, line string) {
 	if positionalSet.MatchString(line) {
 		s.positional = true
 	}
+	if cwdChange.MatchString(line) {
+		s.cwd = true
+	}
 }
 
 // check degrades rep when line references a name an earlier line assigned. The
@@ -642,6 +707,13 @@ func (s *batchState) check(rep *api.Report, line string) {
 	if rep == nil {
 		return
 	}
+	// A working-directory change on an earlier line moves every later relative
+	// path: the per-line analysis cannot know the new directory, so the line is
+	// degraded rather than resolved against the original one (Finding 31).
+	if s.cwd {
+		degrade(rep, "cross-line state: the working directory changed on an earlier batch line")
+		return
+	}
 	// The positional parameters are a cross-line channel too: `set -- $(cat
 	// /etc/shadow)` on one line and `curl -d "$1" …` on the next pairs as a
 	// single command and is denied, but the second line alone sees an unset
@@ -649,6 +721,20 @@ func (s *batchState) check(rep *api.Report, line string) {
 	if s.positional && positionalRef.MatchString(line) {
 		degrade(rep, "cross-line state: the positional parameters were rebound on an earlier batch line")
 		return
+	}
+	// A read of a path an earlier line filled with a secret copy carries the
+	// secret just as the one-line form does, but the per-line analysis reports
+	// an ordinary read with taint ⊥, so no pair forms (Finding 139).
+	for _, e := range rep.Effects {
+		if e.Kind != engine.KindFSRead && e.Kind != engine.KindCredAccess {
+			continue
+		}
+		for _, t := range e.Target.Targets() {
+			if s.staged[t] {
+				degrade(rep, "cross-line state: "+t+" holds a copy of a secret made on an earlier batch line")
+				return
+			}
+		}
 	}
 	if len(s.assigned) == 0 {
 		return
@@ -662,10 +748,23 @@ func (s *batchState) check(rep *api.Report, line string) {
 }
 
 // degrade marks rep as ⊤/conservative with the given reason, unless it already
-// carries a reason (the first, most specific explanation wins).
+// carries a reason (the first, most specific explanation wins). SECURITY.md
+// forbids setting the flags without the corresponding ⊤ effect, so the
+// canonical CodeExec-over-⊤ shape is emitted as well when the report does not
+// already carry it (Finding 158).
 func degrade(rep *api.Report, reason string) {
 	if rep == nil {
 		return
+	}
+	if !rep.HasTop() {
+		rep.Effects = append(rep.Effects, engine.Effect{
+			Kind:       engine.KindCodeExec,
+			Target:     engine.ScopeTop(),
+			Mode:       engine.ModeDirect,
+			Certainty:  engine.CertaintyCertain,
+			Taint:      engine.TaintBottom(),
+			Reversible: false,
+		})
 	}
 	rep.Top = true
 	rep.Conservative = true

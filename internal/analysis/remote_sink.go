@@ -23,8 +23,8 @@ import (
 // whose target is a UNC authority contributes a NetEgress to that host, tainted
 // with the credential material the same command read — which is exactly the
 // pairing DetectExfil looks for. It runs in the composition facade (not in a
-// single frontend) so the bash binder and the PowerShell lowerer cannot drift
-// apart on it.
+// single frontend) so the bash binder, the PowerShell lowerer and the
+// JavaScript evaluation cannot drift apart on it (Finding 97).
 //
 // The rule is one-sided by construction: it can add a network effect to a
 // write, never remove one, and it never touches the filesystem. An authority

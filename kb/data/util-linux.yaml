@@ -702,6 +702,13 @@ commands:
       - spec: "-f"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 150: `--file` is util-linux logger's long spelling of -f
+      # ("-f, --file file: Log the contents of the specified file"); without
+      # it `--file=/etc/shadow` bound to the MESSAGE operand as Stdio and the
+      # file's lines left for --server with no read to pair.
+      - spec: "--file"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
       # Finding 68: the operand is the text handed to syslog, not a path — it
       # is written to no file (the -n/--server destination is the egress the row
       # already declares). Declaring it a filesystem write fabricated both a

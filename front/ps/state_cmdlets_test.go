@@ -55,13 +55,14 @@ func TestClearVariableUnsets(t *testing.T) {
 }
 
 func TestAutomaticsAreUnknownNotUnset(t *testing.T) {
-	// $pid is seeded set-but-unknown: a read degrades the target to ⊤ without
-	// any ⊤ CodeExec conclusion.
+	// $pid is seeded set-but-unknown: a read degrades the target to ⊤. Finding
+	// 1: an unresolved read target is accompanied by the canonical ⊤, so the
+	// report is conservative rather than a bounded read of an unknown file.
 	r := lowerOK(t, "Get-Content log-$pid.txt")
 	if !hasTopTarget(t, r, engine.KindFSRead) {
 		t.Fatalf("$pid must degrade the target; effects=%+v", r.Effects)
 	}
-	if r.Conservative {
-		t.Fatalf("an automatic variable read must not flip the program to ⊤; effects=%+v", r.Effects)
+	if !r.Conservative {
+		t.Fatalf("an automatic variable read must be conservative; effects=%+v", r.Effects)
 	}
 }

@@ -36,7 +36,7 @@ func TestReportResolutionAggregated(t *testing.T) {
 			// An alias declared by the program: resolution walks the alias to
 			// the effective command and records the chain.
 			name:    "alias",
-			input:   "alias ll='ls -la'; ll",
+			input:   "shopt -s expand_aliases; alias ll='ls -la'; ll",
 			kind:    bind.ResolveAlias,
 			invoked: "ll",
 			resName: "ls",
@@ -123,7 +123,7 @@ func TestReportResolutionAndDestructiveAreAdditive(t *testing.T) {
 	a := mustAnalyzer(t)
 
 	// destructive is omitted when nothing matched: the alias case is read-only.
-	aliasRep := mustAnalyzeBash(t, a, "alias ll='ls -la'; ll")
+	aliasRep := mustAnalyzeBash(t, a, "shopt -s expand_aliases; alias ll='ls -la'; ll")
 	if aliasRep.Destructive != nil {
 		t.Errorf("read-only alias: destructive = %+v, want nil (omitempty)", aliasRep.Destructive)
 	}

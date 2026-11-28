@@ -18,10 +18,10 @@ import (
 // a local archive, an Exfiltration-denying one (and the default configuration,
 // whose Exfiltration rule is Deny) for an archive on a remote share.
 func TestFinding084TarDashlessCreateDenied(t *testing.T) {
-	writeDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	writeDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindFSWrite: policy.Deny,
 	}}
-	exfilDeny := policy.Config{Exfiltration: policy.Deny}
+	exfilDeny := policy.Config{Default: policy.Allow, Exfiltration: policy.Deny}
 
 	for _, src := range []string{
 		`tar cf /etc/passwd /etc/hostname`,
@@ -59,11 +59,11 @@ func TestFinding084TarDashlessCreateDenied(t *testing.T) {
 // performs is reported, so an FSRead-denying policy refuses it too; the
 // invocation writes no file, so the FSWrite rule alone does not.
 func TestFinding085CompressorStreamDenied(t *testing.T) {
-	exfilDeny := policy.Config{Exfiltration: policy.Deny}
-	readDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	exfilDeny := policy.Config{Default: policy.Allow, Exfiltration: policy.Deny}
+	readDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindFSRead: policy.Deny,
 	}}
-	writeDeny := policy.Config{Effects: map[engine.EffectKind]policy.Action{
+	writeDeny := policy.Config{Default: policy.Allow, Effects: map[engine.EffectKind]policy.Action{
 		engine.KindFSWrite: policy.Deny,
 	}}
 

@@ -130,6 +130,7 @@ const (
 	ValueCwd       ValueSource = "cwd"       // the current working directory
 	ValueSelf      ValueSource = "self"      // the command's own binary/image
 	ValueLiteral   ValueSource = "literal"   // a literal encoded in the flag value
+	ValueMatched   ValueSource = "matched"   // the positional word matched by value (a subcommand alias)
 )
 ```
 
@@ -262,6 +263,7 @@ kb/data/*.yaml  (embedded via //go:embed data — the whole directory)
 - Every destructive entry refers to a parameter that is actually declared on a known command (referential integrity).
 - A parameter's `spec` syntax matches its `kind`: `flag`/`option` specs start with `-`, `assign` specs end with `=`, `positional` specs do not start with `-`, and `self` specs are bare names (no leading `-`, no trailing `=`). A `self` parameter requires `valueFrom: self`, and an `option` never takes its value from the invocation's positional arguments (`valueFrom: args` on an option is a load error — the value is the flag's).
 - An effect's `kind` and `mode` are members of the core's closed sets, and `fileRef` is set only when `valueFrom: flagValue`.
+- `valueFrom: matched` is valid only on a `positional` parameter matched by value: its target is the matched word itself (a subcommand alias such as `npm test`, whose script is the alias and not an operand after it), and a word the analysis cannot see is ⊤.
 - A parameter's `also` entries are valid effects of distinct kinds, and none of them sets `fileRef` (a payload reference belongs to the primary effect).
 - A package-manager/toolchain subcommand that installs, adds, updates or otherwise resolves packages declares both `FSWrite` and `NetEgress` (one as the primary, the other in `also`); the only exceptions are the documented index refreshes (`apt update`, `apk update`), which fetch the package index (`NetEgress` only — no `FSWrite`).
 - Distinct documents' commands are merged by appending; conflicts surface either as a duplicate name/alias (build) or a duplicate destructive key.

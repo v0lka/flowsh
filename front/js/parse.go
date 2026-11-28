@@ -68,6 +68,30 @@ func parse(src string) (*node, string) {
 	return parseWithTimeout(src, parseTimeoutMicros)
 }
 
+// normalizeHashbang ends a leading hashbang line at the first JavaScript line
+// terminator (LF, CR, U+2028, U+2029). Node treats all four as line
+// terminators, so a hashbang followed by CR/U+2028/U+2029 ends there and the
+// rest of the file executes; the grammar's `hash_bang_line` (`#!.*`) stops only
+// at LF (Finding 14). The terminator is replaced by LF so byte offsets of the
+// payload move by at most two bytes and the parse tree stays consistent with
+// the source the node texts are sliced from.
+func normalizeHashbang(src string) string {
+	if !strings.HasPrefix(src, "#!") {
+		return src
+	}
+	for i := 2; i < len(src); {
+		r, size := utf8.DecodeRuneInString(src[i:])
+		switch r {
+		case '\n':
+			return src
+		case '\r', '\u2028', '\u2029':
+			return src[:i] + "\n" + src[i+size:]
+		}
+		i += size
+	}
+	return src
+}
+
 func parseWithTimeout(src string, timeoutMicros uint64) (root *node, reason string) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -78,6 +102,12 @@ func parseWithTimeout(src string, timeoutMicros uint64) (root *node, reason stri
 			}
 		}
 	}()
+	// Node ends a hashbang line at any JavaScript line terminator (LF, CR,
+	// U+2028, U+2029), but the grammar's hash_bang_line (`#!.*`) stops only at
+	// LF, so a hashbang closed by CR/U+2028/U+2029 swallowed the rest of the
+	// file into the comment and the payload executed unreported (Finding 14).
+	// End the line where Node ends it before parsing.
+	src = normalizeHashbang(src)
 	if len(src) > maxSourceBytes {
 		return nil, "JavaScript source size limit exceeded"
 	}

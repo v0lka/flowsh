@@ -19,15 +19,18 @@ const (
 	Deny   Action = "deny"
 )
 
-// Config sets signal, effect-kind, and exact-grade rules.
+// Config sets signal, default-effect, effect-kind, and exact-grade rules.
 type Config struct {
 	Unknown      Action
 	Conservative Action
 	Exfiltration Action
 	Cradle       Action
 	Ingest       Action
-	Effects      map[engine.EffectKind]Action
-	Grades       map[engine.Destructiveness]Action
+	// Default applies to every reported effect kind without an Effects entry.
+	// Its zero value is Deny, so Config{} permits no effect by itself.
+	Default Action
+	Effects map[engine.EffectKind]Action
+	Grades  map[engine.Destructiveness]Action
 }
 
 // Policy holds immutable rules; its nil and zero values deny.
@@ -63,6 +66,7 @@ func New(c Config) (*Policy, error) {
 		{"exfiltration", &c.Exfiltration, Deny, false},
 		{"cradle", &c.Cradle, Review, false},
 		{"ingest", &c.Ingest, Allow, false},
+		{"default", &c.Default, Deny, false},
 	} {
 		if *field.value == "" {
 			*field.value = field.fallback
@@ -118,7 +122,11 @@ func (p *Policy) Evaluate(r *api.Report) Decision {
 	add("ingest", p.config.Ingest, len(r.Score.IngestFlows) > 0)
 	add("grade:"+r.Score.Grade.String(), p.config.Grades[r.Score.Grade], true)
 	for _, effect := range r.Effects {
-		add("effect:"+string(effect.Kind), p.config.Effects[effect.Kind], true)
+		action, ok := p.config.Effects[effect.Kind]
+		if !ok {
+			action = p.config.Default
+		}
+		add("effect:"+string(effect.Kind), action, true)
 	}
 	result := Decision{Action: Allow}
 	for _, code := range slices.Sorted(maps.Keys(matched)) {

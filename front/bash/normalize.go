@@ -300,6 +300,10 @@ type Word struct {
 	// items (Finding 92): the value is data, not text, so it is unknown (⊤) and
 	// a parameter that reads a file reads a path the analysis cannot name.
 	FromXargs bool `json:"-"`
+	// FromProcSubst marks an operand that is a process substitution
+	// (`grep -f <(sed …)`): the operand names a data stream, not a file path,
+	// and the body's own effects already report what it reads.
+	FromProcSubst bool `json:"-"`
 }
 
 // PartKind enumerates the kinds of word part the frontend models.
@@ -858,6 +862,15 @@ var setarchArchitectures = optSet(
 
 // wrapperSpecs is the closed set of recognized wrappers.
 var wrapperSpecs = map[string]*wrapperSpec{
+	// exec replaces the shell process with the command it names, so the payload
+	// is the effective command (Finding 2). Without a command word it only
+	// applies the redirections that follow (`exec > file`), so the peel is
+	// conditional on a payload; `-a NAME` takes a value, `-c` and `-l` are
+	// flags.
+	"exec": {
+		valueOpts:      optSet("-a", "--argv0"),
+		requirePayload: true,
+	},
 	WrapSudo: {
 		valueOpts: optSet("-u", "--user", "-g", "--group", "-h", "--host", "-D", "--chdir",
 			"-R", "--chroot", "-p", "--prompt",
@@ -1208,10 +1221,16 @@ func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, int) {
 	)
 	i := 0
 	for i < len(words) {
-		name, ok := literalOf(words[i])
+		raw, ok := literalOf(words[i])
 		if !ok {
 			break
 		}
+		// A wrapper written with a path prefix or escaping (`/usr/bin/timeout`,
+		// `\env`, `e\nv`, `./timeout`) names the same program as the bare
+		// spelling; the resolver already reduces such a name to its basename,
+		// so the peel must too, or the payload binds to the wrapper's own row
+		// and its effects vanish (Finding 11).
+		name := wrapperName(raw)
 		// `ip netns exec NS cmd …` is a payload wrapper whose object/command
 		// pair, not the command name alone, decides whether a program runs
 		// (`ip netns list` runs none). It is the one multi-word wrapper: without
@@ -1403,10 +1422,13 @@ func ipNetnsExec(words []*syntax.Word, j int) (*syntax.Word, int, bool) {
 			if obj, ok := literalOf(words[j+1]); !ok || obj != "exec" {
 				return nil, 0, false
 			}
-			if _, ok := literalOf(words[j+2]); !ok {
-				return nil, 0, false
-			}
-			if _, ok := literalOf(words[j+3]); !ok {
+			// The namespace and the command word may be dynamic (`ip netns exec
+			// $NS cat …`, `ip netns exec ns1 $CMD …`): the namespace is data
+			// the wrapper passes through, and a dynamic command word degrades
+			// the payload to ⊤ through the ordinary dynamic-name path. Requiring
+			// a literal namespace left the payload bound to the wrapper's own
+			// row (Finding 18).
+			if words[j+2] == nil || words[j+3] == nil {
 				return nil, 0, false
 			}
 			return words[j+2], j + 3, true
@@ -1455,6 +1477,18 @@ func (n *normalizer) envAssignWord(w *syntax.Word, lit, via string) (*Assign, bo
 // literalOf returns the literal text of a word and whether the word is fully
 // literal (no parameter expansion, command substitution, arithmetic, process
 // substitution, extended glob, or unquoted-nonliteral content).
+// wrapperName reduces a command word to the name the wrapper table is keyed by:
+// backslash escaping is removed (`\env`, `e\nv`) and any directory prefix is
+// cut (`/usr/bin/timeout`, `./timeout`), matching the basename reduction the
+// resolver applies to a path-qualified command (Finding 11).
+func wrapperName(s string) string {
+	s = strings.ReplaceAll(s, "\\", "")
+	if i := strings.LastIndexAny(s, `/\`); i >= 0 {
+		s = s[i+1:]
+	}
+	return s
+}
+
 func literalOf(w *syntax.Word) (string, bool) {
 	if w == nil {
 		return "", false
@@ -1683,6 +1717,26 @@ func (n *normalizer) findPayloads(words []*syntax.Word) []*findPayload {
 		roots = append(roots, lit)
 	}
 
+	// A `-name`/`-iname PATTERN` test pins what `{}` stands for: the matched
+	// file is root/PATTERN, so the payload's `cat {}` reads /etc/shadow for
+	// `find /etc -name shadow -exec cat {} \;` rather than the directory
+	// /etc (Finding 84). A pattern that is not one literal word leaves the
+	// substitution to the root alone.
+	var names []string
+	namesOK := true
+	for i := 1; i+1 < len(words); i++ {
+		lit, ok := literalOf(words[i])
+		if !ok || (lit != "-name" && lit != "-iname") {
+			continue
+		}
+		p, ok := literalOf(words[i+1])
+		if !ok {
+			namesOK = false
+			continue
+		}
+		names = append(names, p)
+	}
+
 	var out []*findPayload
 	for i := 1; i < len(words); i++ {
 		lit, ok := literalOf(words[i])
@@ -1702,7 +1756,7 @@ func (n *normalizer) findPayloads(words []*syntax.Word) []*findPayload {
 		}
 		// An unterminated action is a find usage error: find runs no payload.
 		if terminated && len(payload) > 0 {
-			out = append(out, n.findPayload(payload, roots, rootOK))
+			out = append(out, n.findPayload(payload, roots, rootOK, names, namesOK))
 		}
 		i = j
 	}
@@ -1721,10 +1775,16 @@ func isFindActionTerminator(v string) bool {
 }
 
 // findPayload reduces one exec action's argv to the command it runs.
-func (n *normalizer) findPayload(words []*syntax.Word, roots []string, rootOK bool) *findPayload {
+func (n *normalizer) findPayload(words []*syntax.Word, roots []string, rootOK bool, names []string, namesOK bool) *findPayload {
 	certain := rootOK
 	substituted := make([]*syntax.Word, 0, len(words))
 	rootText := strings.Join(roots, " ")
+	// When one root and one literal -name/-iname pattern pin the match, `{}`
+	// is that file (Finding 84).
+	matched := ""
+	if rootOK && len(roots) == 1 && namesOK && len(names) == 1 {
+		matched = strings.TrimRight(roots[0], "/") + "/" + names[0]
+	}
 	for _, w := range words {
 		lit, ok := literalOf(w)
 		if !ok {
@@ -1736,6 +1796,10 @@ func (n *normalizer) findPayload(words []*syntax.Word, roots []string, rootOK bo
 		}
 		if !strings.Contains(lit, "{}") {
 			substituted = append(substituted, w)
+			continue
+		}
+		if matched != "" {
+			substituted = append(substituted, litWord(strings.ReplaceAll(lit, "{}", matched), w.Pos()))
 			continue
 		}
 		if !rootOK || len(roots) == 0 {

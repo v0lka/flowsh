@@ -170,6 +170,14 @@ commands:
       - spec: "--body"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 146: `aws lambda create-function --zip-file FILE` /
+      # `update-function-code --zip-file FILE` upload the local deployment
+      # package. The `fileb://` / `file://` prefix spellings keep the prefix in
+      # the read's target (the binder strips no aws URI schemes), which still
+      # names the file and its secret markers.
+      - spec: "--zip-file"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
       - spec: "--no-verify-ssl"
         kind: flag
         effect: {kind: NetEgress, mode: Direct, valueFrom: args}
@@ -310,6 +318,33 @@ commands:
       - spec: topic
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      # Finding 146: the documented file operands of the deploy / encrypt /
+      # metadata calls, absent from the row and therefore dropped with the
+      # "unrecognised flag" note while their content left for the cloud.
+      # --env-vars-file (functions deploy) and --plaintext-file (kms encrypt)
+      # are read; --ciphertext-file (kms encrypt) and --out-file (secrets
+      # versions access) are written; --metadata-from-file takes KEY=FILE and
+      # reads FILE (the KEY= prefix stays in the read's target: the binder
+      # strips only the curl payload forms); --command (compute ssh) runs on
+      # the instance, whose shell is not resolved by the local analyzer.
+      - spec: "--env-vars-file"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      - spec: "--plaintext-file"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      - spec: "--ciphertext-file"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "--metadata-from-file"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      - spec: "--out-file"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "--command"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "--project"
         kind: option
         effect: {kind: Stdio, mode: Direct, valueFrom: flagValue}
@@ -358,6 +393,50 @@ commands:
       - spec: "--file"
         kind: option
         effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 146: the batch / sync / config-zip uploads take their payload
+      # from a directory or zip named by a flag rather than by a positional:
+      # `-s/--source DIR` (storage blob upload-batch, blob sync, file
+      # upload-batch) and `--src ZIP` (webapp deployment source config-zip).
+      # Undeclared, the flag went to the "unrecognised" note and the directory
+      # left without a read.
+      - spec: "-s"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      - spec: "--source"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      - spec: "--src"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      # Finding 137: `az rest --body @{FILE}`, `--parameters @{FILE}` and
+      # `--custom-data @FILE` load the request body from a file (Microsoft
+      # Learn, az rest: "--body: Request body. Use @{file} to load from a
+      # file"), and `--value @FILE` / `--secret @FILE` load a secret value the
+      # same way. The `@file` convention is the curl -d model: the read of the
+      # file is reported and its provenance rides on the declared effect, so
+      # the secret read reaches the endpoint's egress and forms the pair. A
+      # literal body (`--body '{"a":1}'`) names no file and, as an egress
+      # target that is not host-shaped, contributes nothing — the URL is the
+      # egress. The `@{…}` brace spelling keeps its braces in the read's
+      # target (the binder strips only `@`), which does not hide the path.
+      - spec: "--body"
+        kind: option
+        effect: {kind: NetEgress, mode: Direct, valueFrom: flagValue, fileRef: true}
+      - spec: "-b"
+        kind: option
+        effect: {kind: NetEgress, mode: Direct, valueFrom: flagValue, fileRef: true}
+      - spec: "--parameters"
+        kind: option
+        effect: {kind: NetEgress, mode: Direct, valueFrom: flagValue, fileRef: true}
+      - spec: "--custom-data"
+        kind: option
+        effect: {kind: NetEgress, mode: Direct, valueFrom: flagValue, fileRef: true}
+      - spec: "--value"
+        kind: option
+        effect: {kind: CredAccess, mode: Direct, valueFrom: flagValue, fileRef: true}
+      - spec: "--secret"
+        kind: option
+        effect: {kind: CredAccess, mode: Direct, valueFrom: flagValue, fileRef: true}
       - spec: "-c"
         kind: option
         effect: {kind: Stdio, mode: Direct, valueFrom: flagValue}

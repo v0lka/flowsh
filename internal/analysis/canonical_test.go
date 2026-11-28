@@ -207,7 +207,7 @@ func TestCommandCallResolvedAliasIdentity(t *testing.T) {
 // keeps the binder's resolved name and does not claim the executed binary is
 // tsc.
 func TestCommandCallRunnerShadowedByAlias(t *testing.T) {
-	r := AnalyzeOrDie(t, LangBash, "alias npx='echo'\nnpx tsc -b")
+	r := AnalyzeOrDie(t, LangBash, "shopt -s expand_aliases; alias npx='echo'\nnpx tsc -b")
 	c := callWithResolved(t, r, "echo")
 	if c.Invoked != "npx" {
 		t.Fatalf("invoked = %q, want npx", c.Invoked)

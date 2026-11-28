@@ -436,12 +436,21 @@ commands:
   - name: screen
     dialect: systemd
     params:
+      # Finding 10: `screen -dm [cmd]` starts a detached session running cmd,
+      # and `-dmS NAME cmd` is the common spelling of the same form (the `-d`
+      # option takes the session name, so the cluster reads as `-d mS`). The
+      # shell command the session runs is unknown to the analysis, so the
+      # option degrades to the canonical ⊤ (CodeExec over the any-target scope)
+      # rather than reporting only a bounded ProcSpawn.
+      - spec: "-dm"
+        kind: flag
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "-dmS"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-S"
         kind: option
         effect: {kind: ProcSpawn, mode: Direct, valueFrom: flagValue}
-      - spec: "-dm"
-        kind: flag
-        effect: {kind: ProcSpawn, mode: Direct, valueFrom: args}
       - spec: "-ls"
         kind: flag
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
@@ -456,7 +465,7 @@ commands:
         effect: {kind: ProcSignal, mode: Direct, valueFrom: flagValue}
       - spec: "-X"
         kind: flag
-        effect: {kind: ProcSpawn, mode: Conditional, valueFrom: args}
+        effect: {kind: CodeExec, mode: Conditional, valueFrom: env}
       - spec: "-wipe"
         kind: flag
         effect: {kind: FSMeta, mode: Direct, valueFrom: args}
@@ -470,12 +479,23 @@ commands:
   - name: tmux
     dialect: systemd
     params:
+      # Finding 10: every shell-command position below runs /bin/sh -c on the
+      # argument (man tmux: "shell-command arguments are sh(1) commands"), in a
+      # detached session that outlives the script. The command text is a shell
+      # program the row cannot parse, so the position degrades to the canonical
+      # ⊤ (CodeExec over the any-target scope) instead of a bounded ProcSpawn.
       - spec: "new-session"
         kind: positional
-        effect: {kind: ProcSpawn, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "new"
         kind: positional
-        effect: {kind: ProcSpawn, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "new-window"
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "neww"
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "attach"
         kind: positional
         effect: {kind: IPC, mode: Direct, valueFrom: args}
@@ -502,19 +522,36 @@ commands:
         effect: {kind: ProcSignal, mode: Direct, valueFrom: args}
       - spec: "send-keys"
         kind: positional
-        effect: {kind: ProcSpawn, mode: Conditional, valueFrom: args}
+        effect: {kind: CodeExec, mode: Conditional, valueFrom: env}
       - spec: "split-window"
         kind: positional
-        effect: {kind: ProcSpawn, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "respawn-pane"
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "respawn-window"
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "display-popup"
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "run-shell"
+        kind: positional
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "source-file"
         kind: positional
-        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "set-option"
         kind: positional
         effect: {kind: FSMeta, mode: Direct, valueFrom: args}
+      # Finding 57: the config file's commands (run-shell, if-shell) are
+      # executed by tmux.
       - spec: "-f"
         kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      - spec: "-c"
+        kind: option
+        effect: {kind: CodeExec, mode: Direct, valueFrom: env}
       - spec: "-L"
         kind: option
         effect: {kind: IPC, mode: Direct, valueFrom: flagValue}
