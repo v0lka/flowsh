@@ -3,7 +3,7 @@ package bash
 import "testing"
 
 // TestGlobMatch pins the case-arm pattern matcher against bash's semantics for
-// the constructs the code-review regressions covered: a literal leading ']'
+// the constructs the earlier regressions covered: a literal leading ']'
 // inside a class, backslash escaping, ranges, negation and the POSIX character
 // classes.
 func TestGlobMatch(t *testing.T) {

@@ -57,7 +57,7 @@ jobs:
       - name: vet
         run: go vet ./...
 
-      # Supply-chain integrity (security-review.md F156): every third-party
+      # Supply-chain integrity: every third-party
       # action a workflow uses must be pinned to a full commit SHA, so a moved
       # upstream tag cannot run under a job holding `contents: write`,
       # `id-token: write` or `attestations: write`. This is the workflow-side

@@ -396,7 +396,7 @@ func TestNormalizeRemapsWhy(t *testing.T) {
 }
 
 // TestNormalizeKeepsFlowSplit is the regression test for the merge key carrying
-// the network-flow role (code review #12): a write tagged as carrying downloaded
+// the network-flow role (an earlier hardening round): a write tagged as carrying downloaded
 // content (FlowIngest) and an unrelated untagged write of the same kind and mode
 // must stay separate effects, so the tagged role cannot bleed onto the unrelated
 // write's targets and claim them as download sinks. Effects that agree on the

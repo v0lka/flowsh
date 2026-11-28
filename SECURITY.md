@@ -934,12 +934,12 @@ repository:
 | 2026-09-15 | @v0lka  | Recorded the `golangci-lint` and dead-code gates in the CI gate list (`faf103a`) |
 | 2026-09-16 | @v0lka  | Documented the tag-triggered release pipeline: `release.yml`, the GoReleaser OS/arch matrix, `checksums.txt` and SLSA build-provenance attestation (`3ea6f25`) |
 | 2026-09-19 | @v0lka  | Recorded the host-shaped egress grammar and canonical effect form as an accepted recall trade-off (`2bfeff5`) |
-| 2026-09-20 | @v0lka  | Report-contract tags moved to `flowsh/v3` / `effect-ir/v2` with the network data-flow fields; code-review findings addressed (`e2e8faa`, `577ca4f`) |
-| 2026-09-21 | @v0lka  | Code-review findings in `kb`, `bind` and the frontends; unified resolved-binary identity recorded as a trade-off (`0eb8ed6`, `9d90271`) |
+| 2026-09-20 | @v0lka  | Report-contract tags moved to `flowsh/v3` / `effect-ir/v2` with the network data-flow fields; hardening findings addressed (`e2e8faa`, `577ca4f`) |
+| 2026-09-21 | @v0lka  | Hardening findings in `kb`, `bind` and the frontends; unified resolved-binary identity recorded as a trade-off (`0eb8ed6`, `9d90271`) |
 | 2026-10-12 | @lexdotdev | Added the optional `policy` package (report evaluation for embedding applications) to the attack surface and the authorization requirements (`07f7a02`) |
 | 2026-10-14 | @v0lka  | Recorded the sudo wrapper-elevation doctrine and its accepted residuals (`186f5e7`) |
 | 2026-10-15 | @v0lka  | Hardened sudo wrapper elevation against sudo's target grammar; added the corresponding accepted over-report/recall residuals (`ac9e77e`) |
-| 2026-10-22 | @v0lka, @lexdotdev | Security-review remediation across the binder, engine and frontends (merged as PR #41, `ba83b6b`): trade-off table and coding constraints updated (`27b8b95`, `9ff4d78`, `b206263`, `8b600cb`) |
+| 2026-10-22 | @v0lka, @lexdotdev | Hardening remediation across the binder, engine and frontends (merged as PR #41, `ba83b6b`): trade-off table and coding constraints updated (`27b8b95`, `9ff4d78`, `b206263`, `8b600cb`) |
 | 2026-11-01 | @v0lka  | CI macOS runner pin corrected from `macos-latest` to `macos-15` in both the CI prose and the configuration table (`eab2604`) |
 | 2026-11-02 | @lexdotdev | PR #42 (`fs-effects`) merge: refined filesystem-effect targets; the JavaScript-frontend paragraph and the knowledge-base row updated to 25 documents / `effect-kb/v4` (`411e4bb`, merged `2b2f716`) |
 | 2026-11-07 | @v0lka  | Repository-wide accuracy audit of this policy: supported-version table moved to `v0.7.0`; added the JavaScript parser to the attack surface and the analysis-zone diagram; documented `api.NewAnalyzer`/`api.ParseLang` and the `policy.New`/`Evaluate` entry points; corrected the CLI surface to include the `auto` dialect plus the `--windows` and `--batch` flags; documented the build-tagged PowerShell parse budget (`front/ps/budget_norace.go`, `front/ps/budget_race.go`) and the concrete named limits; enumerated all seven corpus groups; added the `.golangci.yml` row and the GoReleaser reproducibility detail; corrected the single-line-summary rule to cite `oneLine`/`sanitize` in `cmd/flowsh/main.go` |

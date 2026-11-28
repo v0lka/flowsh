@@ -497,7 +497,7 @@ func stripEgressPrefix(s string) (string, bool) {
 }
 
 // fileExtLabels are final DNS labels that, in a command line, name a file, not
-// a host: "code-review.md", "backend.diff", "appicon.png" are pathspecs and
+// a host: "readme.md", "backend.diff", "appicon.png" are pathspecs and
 // artifacts, not destinations. The strict grammar rejects them; the lenient
 // (declared destination) grammar keeps them, because a network client's
 // operand ending in one of these is still far more plausibly a host of the

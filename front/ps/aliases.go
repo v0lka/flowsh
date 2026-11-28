@@ -634,7 +634,7 @@ var Cmdlets = map[string][]Spec{
 	// walked and its effects reported), but its PropertyAndMethodSet
 	// (`-MemberName Delete`, the positional `% Delete`, `-ArgumentList …`) calls
 	// an arbitrary method on every pipeline object: lowerer.memberMethodInvocation
-	// resolves that to ⊤ CodeExec (F43).
+	// resolves that to ⊤ CodeExec.
 	"ForEach-Object":   {},
 	"Sort-Object":      {},
 	"Measure-Object":   {},

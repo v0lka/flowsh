@@ -94,7 +94,7 @@ Most changes must respect both, and tests enforce them:
    fails if `engine` gains any import beyond the standard library and the
    module's own core packages. This is what lets a new frontend be added without
    touching the core. The one deliberate exception is the *external* test package
-   (`package engine_test`, in `engine/bench_test.go`), which imports
+   (`package engine_test`, in `tests/engine/bench_test.go`), which imports
    `internal/analysis` and the test-only `internal/corpus` to benchmark the whole
    pipeline end to end; it adds no edge to the core package itself and introduces
    no cycle.
@@ -153,7 +153,7 @@ go test ./engine/ -run '^$' -bench . -benchtime=50x
 go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 ```
 
-The latency and recall gates live in `engine/bench_test.go`
+The latency and recall gates live in `tests/engine/bench_test.go`
 (`TestPerCommandLatencyBudget`, `TestRecallNoRegression`) and compare against
 the committed per-host reference `engine/testdata/latency_baseline.json`, which
 also pins the corpus size; the knowledge-base load budget lives in

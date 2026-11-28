@@ -2,9 +2,9 @@ package bash
 
 import "testing"
 
-// TestFinding046BraceCountCountsEveryRangeField is the mechanism-level pin for
+// TestBraceCountCountsEveryRangeField is the mechanism-level pin for
 // Finding 46. The analysis-level test
-// (TestFinding046BraceEstimator) only proves the *verdict* is bounded — and a
+// (TestBraceCountCountsEveryRangeField) only proves the *verdict* is bounded — and a
 // pre-fix tree produced that same ⊤ verdict, just after materialising the
 // expansion and allocating gigabytes. This pin asserts the estimator's own
 // arithmetic, so it fails unless every character and stepped range is counted
@@ -18,7 +18,7 @@ import "testing"
 // On the pre-fix estimator each of these returned 1, so braceExpansionOverflow
 // reported false and the expansion was built in memory; every assertion below
 // then fails.
-func TestFinding046BraceCountCountsEveryRangeField(t *testing.T) {
+func TestBraceCountCountsEveryRangeField(t *testing.T) {
 	cases := []struct {
 		in   string
 		want int // minimum field count; overflow cases are capped at max+1

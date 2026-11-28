@@ -153,7 +153,7 @@ frontends. The frozen contract tags stay at `effect-ir/v2` and `flowsh/v3`.
 
 ### Fixed
 
-- **Security-review findings closed across the binder, the engine and both
+- **Hardening findings closed across the binder, the engine and both
   frontends.** The binder gains mode-dependent operation handling for
   single-file compressors and for tar's old-style option bundle, and
   chmod/install SUID escalation detection, plus corrections for the `sed`
@@ -480,7 +480,7 @@ below.
   than every command substitution.
 - **PowerShell frontend.** Lowers control-flow headers, fixes condition
   truthiness and splat/member/index targets, expands literal `foreach` ranges,
-  and closes the rest of the round-two code-review findings.
+  and closes the rest of the round-two hardening findings.
 
 ### Changed
 

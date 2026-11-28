@@ -497,7 +497,7 @@ type Destructive struct {
 	// values, and the table can only name a parameter: a row keyed on chmod's
 	// MODE would classify every `chmod`, so the mode was left unclassed and
 	// `chmod 4755 /tmp/evil` graded Medium while the same operation spelled
-	// `install -m 4755` graded Critical (F100). The KB cannot evaluate a
+	// `install -m 4755` graded Critical (a destructive-row pin). The KB cannot evaluate a
 	// predicate (it never sees an operand), so the binder evaluates it and
 	// passes the satisfied set to the lookup; the empty value means "the
 	// parameter alone is enough".

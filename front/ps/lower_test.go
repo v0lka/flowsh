@@ -437,7 +437,7 @@ func TestRegistryIsHostAgnosticPersistence(t *testing.T) {
 	const src = `Set-ItemProperty -Path HKCU:\x -Name y -Value z`
 	p := parseOK(t, src)
 
-	// F22: persistence is a property of the command, not of the analysing host.
+	// Persistence is a property of the command, not of the analysing host.
 	// A Linux/macOS control plane dispatching to Windows endpoints must still be
 	// told the write persists — never an empty, "clean" report.
 	nonWin := LowerWith(p, Options{Windows: false})

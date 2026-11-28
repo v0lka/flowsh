@@ -147,7 +147,7 @@ binding").
 
 - `engine` imports only the Go standard library; it imports no package of this
   module. The single, deliberate exception is the external test package
-  (`package engine_test`, spanning `engine/bench_test.go`,
+  (`package engine_test`, spanning `tests/engine/bench_test.go`,
   `norace_test.go` and `race_test.go`; only `bench_test.go` adds the extra
   imports), which imports
   `internal/analysis` and the test-only harness `internal/corpus`
@@ -158,21 +158,23 @@ binding").
 - Every intra-module import edge points from a higher layer in the table above
   to a lower one; the import graph is acyclic. This boundary rule covers
   production imports; the deliberate external test-package exceptions
-  (`engine/bench_test.go`, `front/bash/exec_test.go`, `kb/coverage_test.go`,
-  `kb/egress_model_test.go`) are listed in their own invariants below.
+  (`tests/engine/bench_test.go`, `front/bash/exec_test.go`, `tests/kb/coverage_test.go`,
+  `tests/kb/egress_model_test.go`) and the `tests/` regression tree are listed
+  in their own invariants below.
 - `front/bash` and `front/ps` import `engine` and (their external parser
   libraries) only; they import neither each other, nor `kb`, nor `bind`. The
   single, deliberate exception is the external test package
-  (`package bash_test`, spanning `front/bash/exec_test.go`,
-  `expand_resolve_test.go` and `flow_test.go`; only `exec_test.go` adds the
+  (`package bash_test`, spanning `front/bash/exec_test.go` in the package
+  directory and `tests/bash/expand_resolve_test.go` plus `flow_test.go` in the
+  module-level `tests/` tree; only `exec_test.go` adds the
   import), which imports `bind` to wire
   a concrete resolver into the `Resolver` seam; it adds no edge to the
   `front/bash` package itself.
 - `kb` imports `engine` and no other package of this module. The deliberate
-  exception is the external test package `kb_test` (`kb/coverage_test.go`,
-  `kb/egress_model_test.go`), which imports `bind` (and, in
-  `kb/coverage_test.go`, `front/bash`) to exercise real bindings end to end —
-  the same pattern as `engine/bench_test.go` and `front/bash/exec_test.go`; it
+  exception is the external test package `kb_test` (`tests/kb/coverage_test.go`,
+  `tests/kb/egress_model_test.go`), which imports `bind` (and, in
+  `tests/kb/coverage_test.go`, `front/bash`) to exercise real bindings end to end —
+  the same pattern as `tests/engine/bench_test.go` and `front/bash/exec_test.go`; it
   adds no edge to the `kb` package itself.
 - Production import edges are one-way and downward: `internal/analysis` →
   `engine`, `kb`, `bind`, `front/bash`, `front/ps`, `front/js`; `bind` →

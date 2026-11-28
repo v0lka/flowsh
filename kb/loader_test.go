@@ -478,7 +478,7 @@ func TestSpotCheckEntries(t *testing.T) {
 	check("rm", "-i", engine.KindFSWrite, engine.ModeConditional, ValueArgs)
 	check("dd", "of=", engine.KindFSWrite, engine.ModeDirect, ValueFlagValue)
 	check("dd", "if=", engine.KindFSRead, engine.ModeDirect, ValueFlagValue)
-	// F100: the mode is a metadata declaration; whether it sets the identity bit
+	// : the mode is a metadata declaration; whether it sets the identity bit
 	// is decided from the literal value by the binder, which asserts PrivEsc over
 	// the files install writes.
 	check("install", "-m", engine.KindFSMeta, engine.ModeDirect, ValueFlagValue)

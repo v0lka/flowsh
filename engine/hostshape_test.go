@@ -66,7 +66,7 @@ func TestHostShaped(t *testing.T) {
 		{"/tmp/changed.txt", false},
 		{"main:backend/config/defaults.go", false}, // git object spec: "main" is not a host
 		{"pr-36:build/appicon.png", false},
-		{"code-review.md", false},
+		{"readme.md", false},
 		{"evil.sh", false}, // the .sh label names a shell script here; a real URL to such a host keeps scheme:// or the lenient grammar
 		{"{print $1}", false},
 		{"^??", false},

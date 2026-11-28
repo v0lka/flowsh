@@ -465,3 +465,13 @@ func TestJavaScriptSymbolicDefaultHome(t *testing.T) {
 		t.Fatalf("supplied home lost precision: %+v", r)
 	}
 }
+
+// mustAnalyzer builds the facade Analyzer through the exported constructor.
+func mustAnalyzer(t *testing.T) *Analyzer {
+	t.Helper()
+	a, err := NewAnalyzer()
+	if err != nil {
+		t.Fatalf("NewAnalyzer: %v", err)
+	}
+	return a
+}

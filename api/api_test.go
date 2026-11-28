@@ -242,7 +242,7 @@ func TestExportedAnalyzeWithOptions(t *testing.T) {
 	}
 
 	// The Windows option selects the Registry provider's host reading; the
-	// *effect* of a registry write is host-agnostic (security-review F22: a
+	// *effect* of a registry write is host-agnostic (the registry-write pin: a
 	// control plane dispatching to Windows endpoints must not be told "no
 	// effect"), so both settings report the persistence.
 	const reg = `Set-ItemProperty -Path HKCU:\Software\x -Name y -Value z`

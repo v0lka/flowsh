@@ -21,7 +21,7 @@ type Options struct {
 	// Windows records that the analysis targets a Windows host, enabling the
 	// Registry provider's Windows-specific reading of a path. It does not gate
 	// the *effect* of a registry write: persistence is a property of the command,
-	// not of the host the analysis runs on (F22), so a registry target always
+	// not of the host the analysis runs on, so a registry target always
 	// lowers to Persist — only the note differs.
 	Windows bool
 }

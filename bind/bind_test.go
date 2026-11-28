@@ -485,7 +485,7 @@ func TestBindUploadTaintsEgress(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Code-review regressions: flag/operand disambiguation and positional binding
+// Regression pins: flag/operand disambiguation and positional binding
 // ---------------------------------------------------------------------------
 
 // TestBindDeclaredNumericFlagBeatsSignedNumberOperand is the regression for the
@@ -619,7 +619,7 @@ func TestBindPhantomEgressNotCreated(t *testing.T) {
 		"git diff cd234ef7f17d30a3c32803810246676c5afb221b pr-36 -- .github/workflows/ci.yml",
 		"git show main:backend/config/defaults.go",
 		"git show pr-36:build/appicon.png",
-		"git log --oneline --all -- code-review.md",
+		"git log --oneline --all -- readme.md",
 		// Finding 14: `git fetch origin` / `git push origin main` are NOT
 		// phantom — the row declares fetch/push as network operations and the
 		// operand names a remote. They are pinned in TestBindRealEgressKept.

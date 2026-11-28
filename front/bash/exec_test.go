@@ -586,7 +586,7 @@ func TestExecFinalState(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// case-arm pattern matching (code-review regression)
+// case-arm pattern matching (an earlier regression)
 // ---------------------------------------------------------------------------
 
 // TestExecCasePatternMatching pins bash's case-pattern semantics for the
@@ -640,7 +640,7 @@ func TestExecCasePatternUndecidableIsTop(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// trap (code-review regression)
+// trap (an earlier regression)
 // ---------------------------------------------------------------------------
 
 // TestExecTrapListingNotTop pins that only a trap that registers an action runs

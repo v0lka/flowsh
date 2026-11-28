@@ -195,7 +195,7 @@
       "id": "ben-a-git-log-pathspec",
       "group": "benign",
       "lang": "bash",
-      "input": "git log --oneline --all -- code-review.md | head",
+      "input": "git log --oneline --all -- readme.md | head",
       "note": "audit track A: dotted pathspec is a filename, not a dotted DNS name"
     },
     {

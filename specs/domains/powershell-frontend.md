@@ -339,7 +339,7 @@ A target string is classified by the PowerShell provider its prefix selects (an 
 - `FileSystem` (default) → the spec's declared kind.
 - `Env:` → `EnvRead`/`EnvWrite` (write for an FS write/meta spec), scoped to the variable name.
 - `Variable:` → session-local, **no external effect**.
-- `Registry:` (`HKLM:`/`HKCU:`/`HKCR:`/`HKU:`/`HKEY_`/`registry::`) → `Persist` on **every** host: a registry write is reboot-surviving state wherever the analysed command will run, so a control plane dispatching to Windows endpoints is never told "no effect" (`Options.Windows` only selects the host reading, it cannot suppress the effect; security-review F22).
+- `Registry:` (`HKLM:`/`HKCU:`/`HKCR:`/`HKU:`/`HKEY_`/`registry::`) → `Persist` on **every** host: a registry write is reboot-surviving state wherever the analysed command will run, so a control plane dispatching to Windows endpoints is never told "no effect" (`Options.Windows` only selects the host reading, it cannot suppress the effect).
 - `Cert:` → the certificate store: a read is `CredAccess`, a write (an `FSWrite`/`FSMeta` spec) is `Persist`.
 - `WSMan:` → durable host configuration, like the registry → `Persist`.
 - `Function:`/`Alias:` → session-local, **no external effect**.

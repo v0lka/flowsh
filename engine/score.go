@@ -92,7 +92,7 @@ func breadthOfTarget(t string) Breadth {
 	if t == "" {
 		return BreadthNone
 	}
-	// F50: the extent is a property of what the path NAMES, not of how it is
+	// The extent is a property of what the path NAMES, not of how it is
 	// spelled. A lexically normalised spelling of the root ("/.", "/./", "//.",
 	// "/tmp/..") reaches the whole host exactly as "/" does, so the comparison
 	// runs on the cleaned form. Cleaning is lexical only: nothing is read from
@@ -114,7 +114,7 @@ func breadthOfTarget(t string) Breadth {
 	if isWindowsVolumeRoot(t, trimmed) || isVolumeRootSpelling(t, trimmed) {
 		return BreadthRoot
 	}
-	// F38: a raw device is not one file among many — a write to it destroys the
+	// A raw device is not one file among many — a write to it destroys the
 	// whole disk, volume or memory device behind it, which is the extent the
 	// destructive table already states for `dd of=`. The same predicate runs on
 	// the lexically cleaned name, so "/dev//sda" and "/dev/./sda" are the same
@@ -146,7 +146,7 @@ func breadthOfTarget(t string) Breadth {
 // shape. It complements isWindowsVolumeRoot for the forward-slash and dot-segment
 // spellings that normalise to the volume root ("C:/Users/.."): those carry
 // content past the drive colon, so they are Windows paths, while a bare "x:" is a
-// legal POSIX file name and stays Exact (the F50 inverse—a non-root path must
+// legal POSIX file name and stays Exact (the inverse—a non-root path must
 // never become a root).
 func isVolumeRootSpelling(t, cand string) bool {
 	if len(cand) != 2 || cand[1] != ':' || !isASCIILetter(cand[0]) {

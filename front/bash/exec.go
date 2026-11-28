@@ -639,7 +639,7 @@ var execEnvVars = map[string]bool{
 	"NODE_OPTIONS":      true,
 	"LESSOPEN":          true,
 	"PROMPT_COMMAND":    true,
-	// The remaining documented helper-program channels (F45 extension, pass
+	// The remaining documented helper-program channels (the environment-channel extension, wave
 	// 58): each names a program the tool runs at a point the command line does
 	// not show. `GIT_SEQUENCE_EDITOR='sh -c id' git rebase -i`,
 	// `GIT_ASKPASS=/tmp/e git fetch`, `SUDO_ASKPASS=/tmp/e sudo -A id`,
@@ -708,13 +708,13 @@ var execEnvOpaqueVars = map[string]bool{
 }
 
 // gitConfigEnvPrefix is the family GIT_CONFIG_COUNT/GIT_CONFIG_KEY_<n>/
-// GIT_CONFIG_VALUE_<n>: git's environment configuration channel (F45 extension).
+// GIT_CONFIG_VALUE_<n>: git's environment configuration channel (the environment-channel extension).
 const gitConfigEnvPrefix = "GIT_CONFIG_"
 
 // optionChannelEnvVars are environment variables whose value is not a program
 // but a list of *options* the tool applies to its own invocation. A value the
 // analysis cannot resolve may name an exec-bearing option, and a resolvable one
-// is inspected for exactly those options (F45 extension).
+// is inspected for exactly those options (the environment-channel extension).
 var optionChannelEnvVars = map[string]bool{
 	"TAR_OPTIONS": true,
 }

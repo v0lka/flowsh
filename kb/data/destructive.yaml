@@ -34,7 +34,7 @@ destructive:
     spec: "of="
     class: E
     reason: raw write to the destination; a device target destroys the filesystem or disk
-  # F100: gated on the resolved mode value (value: suid), exactly like the chmod
+  # Gated on the resolved mode value (value: suid), exactly like the chmod
   # row below — `install -m 755` is an ordinary metadata change, while 4755/2755
   # (and a mode the analysis cannot read) installs a set-user-ID program. Both
   # documented spellings are declared.
@@ -48,7 +48,7 @@ destructive:
     class: E
     value: suid
     reason: mode 4755 or 2755 sets the SUID/SGID bits, enabling privilege escalation
-  # F100: the same operation spelled as a permission change. The row is gated on
+  # The same operation spelled as a permission change. The row is gated on
   # the resolved mode value (value: suid) because a row keyed on MODE alone
   # would classify every chmod; the binder evaluates the predicate from the
   # literal mode operand (octal 4755/2755/6755, symbolic u+s/g+s/a+s/+s/=s,

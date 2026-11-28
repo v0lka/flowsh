@@ -12,6 +12,7 @@
 - `bind/` — command resolution and flag/operand binding
 - `internal/analysis/` — the composition facade (frontends + binder + core → `Report`)
 - `internal/corpus/` — the test-only regression-corpus harness (loader + group selectors)
+- `tests/` — module-level regression suites that have no same-named module in their source package, organized as per-area external test packages (`tests/analysis`, `tests/cli`, `tests/engine`, `tests/bash`, `tests/ps`, `tests/kb`, `tests/bind`, `tests/policy`)
 - `cmd/flowsh/` — the CLI
 - `api/` — the public embeddable Go library: type aliases over `internal/analysis`, so an external module can embed the analyser without importing anything under `internal/`
 - `policy/` — optional report evaluation for an embedding application: turns an `api.Report` into an `Allow`, `Review` or `Deny` decision under trusted, caller-owned rules
