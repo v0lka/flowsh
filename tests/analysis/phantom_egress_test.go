@@ -1,8 +1,9 @@
 package analysis_test
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"testing"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 
 	"github.com/v0lka/flowsh/engine"
 )

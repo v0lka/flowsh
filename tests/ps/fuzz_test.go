@@ -1,10 +1,11 @@
 package ps_test
 
 import (
-	"github.com/v0lka/flowsh/front/ps"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/v0lka/flowsh/front/ps"
 
 	"github.com/v0lka/flowsh/engine"
 )

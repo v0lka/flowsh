@@ -1,8 +1,10 @@
 package engine_test
 
-import "github.com/v0lka/flowsh/engine"
+import (
+	"testing"
 
-import "testing"
+	"github.com/v0lka/flowsh/engine"
+)
 
 // TestUNCHost pins the named UNC authority grammar (Findings 81, 87). An
 // authority is named when the text proves it: the backslash spelling is a UNC

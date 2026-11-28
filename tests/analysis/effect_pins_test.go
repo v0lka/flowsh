@@ -5,8 +5,9 @@ package analysis_test
 // change that reopens it fails here.
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"testing"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 
 	"github.com/v0lka/flowsh/engine"
 )

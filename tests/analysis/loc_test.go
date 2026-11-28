@@ -1,10 +1,11 @@
 package analysis_test
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 )
 
 func TestJavaScriptWhyUsesOpaqueMarker(t *testing.T) {

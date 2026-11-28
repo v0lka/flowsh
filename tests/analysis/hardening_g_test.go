@@ -3,8 +3,9 @@ package analysis_test
 // Hardening wave G.
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"testing"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 
 	"github.com/v0lka/flowsh/engine"
 )

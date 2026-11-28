@@ -11,8 +11,9 @@ package analysis_test
 // names the pin, so a future regression is traceable from the failure.
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"testing"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 
 	"github.com/v0lka/flowsh/engine"
 )

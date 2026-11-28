@@ -13,8 +13,9 @@ package analysis_test
 //	                     class (E) and reason.
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"testing"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 
 	"github.com/v0lka/flowsh/bind"
 )

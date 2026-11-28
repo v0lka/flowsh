@@ -9,8 +9,9 @@ package analysis_test
 // are shared with effect_pins_test.go / egress_pins_test.go.
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"testing"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 
 	"github.com/v0lka/flowsh/engine"
 )

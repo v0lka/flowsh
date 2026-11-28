@@ -16,11 +16,12 @@ package analysis_test
 // sibling test files and are reused, not redeclared.
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 
 	"github.com/v0lka/flowsh/engine"
 )

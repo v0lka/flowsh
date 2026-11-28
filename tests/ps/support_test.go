@@ -92,27 +92,6 @@ func notesContain(r *ps.Result, sub string) bool {
 	return false
 }
 
-// onlyKinds asserts the result has exactly the given effect kinds (order-free).
-func onlyKinds(t *testing.T, r *ps.Result, kinds ...engine.EffectKind) {
-	t.Helper()
-	want := map[engine.EffectKind]int{}
-	for _, k := range kinds {
-		want[k]++
-	}
-	got := map[engine.EffectKind]int{}
-	for _, e := range r.Effects {
-		got[e.Kind]++
-	}
-	if len(got) != len(want) {
-		t.Fatalf("effect kinds: got %v want %v (effects: %+v, notes: %v)", got, want, r.Effects, r.Notes)
-	}
-	for k, n := range want {
-		if got[k] != n {
-			t.Fatalf("effect kind %s: got %d want %d (effects: %+v, notes: %v)", k, got[k], n, r.Effects, r.Notes)
-		}
-	}
-}
-
 func firstAssign(t *testing.T, src string) *ps.Assign {
 	t.Helper()
 	p := parseOK(t, src)

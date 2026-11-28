@@ -10,9 +10,10 @@ package analysis_test
 // hasKind) live in the sibling test files and are reused, not redeclared.
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"testing"
 	"time"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 
 	"github.com/v0lka/flowsh/engine"
 )

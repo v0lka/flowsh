@@ -35,20 +35,6 @@ func mustDecide(t *testing.T, cfg policy.Config, rep *api.Report, want policy.Ac
 	}
 }
 
-// report builds a minimal api.Report carrying one direct effect per kind.
-func report(kinds ...engine.EffectKind) *api.Report {
-	r := &api.Report{
-		Tool: api.ToolName, ToolVersion: api.ToolVersion,
-		SchemaVersion: api.SchemaVersion, Lang: string(api.LangBash),
-	}
-	for _, kind := range kinds {
-		r.Effects = append(r.Effects, engine.Effect{
-			Kind: kind, Mode: engine.ModeDirect, Target: engine.ScopeOf("/work/file"),
-		})
-	}
-	return r
-}
-
 // matchCodes collects the match codes a decision carries.
 func matchCodes(t *testing.T, cfg policy.Config, rep *api.Report) []string {
 	t.Helper()

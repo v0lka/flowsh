@@ -8,8 +8,9 @@ package analysis_test
 // raise-only invariant.
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"testing"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 
 	"github.com/v0lka/flowsh/engine"
 	"github.com/v0lka/flowsh/kb"

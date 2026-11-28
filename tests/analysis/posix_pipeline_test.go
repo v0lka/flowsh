@@ -1,8 +1,9 @@
 package analysis_test
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"testing"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 )
 
 // TestParseLangPOSIX pins the facade language mapping for the POSIX/sh variant:

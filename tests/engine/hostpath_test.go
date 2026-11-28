@@ -1,8 +1,10 @@
 package engine_test
 
-import "github.com/v0lka/flowsh/engine"
+import (
+	"testing"
 
-import "testing"
+	"github.com/v0lka/flowsh/engine"
+)
 
 // TestHostPath pins the remote-path grammar (Finding 99): the `[user@]host:/path`
 // spelling an NFS mount source and an scp/rsync destination share names a host,

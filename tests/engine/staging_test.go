@@ -1,10 +1,12 @@
 package engine_test
 
-import "github.com/v0lka/flowsh/engine"
+import (
+	"testing"
+
+	"github.com/v0lka/flowsh/engine"
+)
 
 // Unit tests for the cross-command staging rule (Finding 94).
-
-import "testing"
 
 // TestPathKey pins the comparison key the staging rule uses: lexical
 // normalisation, plus case folding only for a Windows-shaped spelling.

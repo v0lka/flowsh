@@ -2,9 +2,10 @@ package engine_test
 
 import (
 	"encoding/json"
-	"github.com/v0lka/flowsh/engine"
 	"strings"
 	"testing"
+
+	"github.com/v0lka/flowsh/engine"
 )
 
 // TestEffectNetFlowSerialisation pins the additive shape: a tagged effect

@@ -17,10 +17,11 @@ package analysis_test
 //     and enforces the deadline from outside the parser.
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 
 	"github.com/v0lka/flowsh/engine"
 )

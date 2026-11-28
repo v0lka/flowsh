@@ -15,8 +15,9 @@ package analysis_test
 // verdict, using the shared helpers of effect_pins_test.go.
 
 import (
-	"github.com/v0lka/flowsh/internal/analysis"
 	"testing"
+
+	"github.com/v0lka/flowsh/internal/analysis"
 
 	"github.com/v0lka/flowsh/engine"
 )
