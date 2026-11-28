@@ -357,7 +357,7 @@ implementation detail:
   `go test ./...` run already exercises the bounds; a `-fuzz` campaign is
   expected before any change to a parser, the normalizer, or the binder
   ([bind/fuzz_test.go](bind/fuzz_test.go), [front/bash/normalize_test.go](front/bash/normalize_test.go),
-  [front/ps/fuzz_test.go](front/ps/fuzz_test.go), [front/js/analyze_test.go](front/js/analyze_test.go)).
+  [tests/ps/fuzz_test.go](tests/ps/fuzz_test.go), [front/js/analyze_test.go](front/js/analyze_test.go)).
 - No unbounded construct (unbounded loop, unbounded recursion, unbounded
   expansion) may be introduced into the analysis path.
 - The **no-silent-miss invariant** MUST hold for unanalysable source: it MUST
@@ -918,7 +918,7 @@ repository:
 | [kb/js.go](kb/js.go) / [kb/js_decode.go](kb/js_decode.go) | The offline JavaScript builtin namespaces, and the strict decoder that validates the JavaScript model documents at **load** time (`validJSName` ≤128 bytes with no whitespace/NUL, `maxJSConstant` ±2^53, no unknown keys, duplicate names/aliases, invalid selectors/styles/operations/returns, or broken module references). |
 | [bind/js.go](bind/js.go), [bind/js_options.go](bind/js_options.go), [bind/js_path.go](bind/js_path.go) | The JavaScript model binder: evaluated-identity lookup, typed option selectors, and offline POSIX path computation — no host filesystem, environment, cwd, or module code is consulted. |
 | [internal/analysis/javascript.go](internal/analysis/javascript.go) | JavaScript report assembly, the `maxJSMetadata` 1,024-item cap per metadata collection, and the `Charge` hook that spends budget on caller-supplied context before a model materialises. |
-| Fuzz targets — [bind/fuzz_test.go](bind/fuzz_test.go), [front/bash/normalize_test.go](front/bash/normalize_test.go), [front/ps/fuzz_test.go](front/ps/fuzz_test.go), [front/js/analyze_test.go](front/js/analyze_test.go) | Panic-freedom and the ⊤/no-silent-miss contract over arbitrary input, with adversarial seed corpora (malformed trivia, NUL/control bytes, deep nesting, huge pipelines) that run under a plain `go test ./...`. |
+| Fuzz targets — [bind/fuzz_test.go](bind/fuzz_test.go), [front/bash/normalize_test.go](front/bash/normalize_test.go), [tests/ps/fuzz_test.go](tests/ps/fuzz_test.go), [front/js/analyze_test.go](front/js/analyze_test.go) | Panic-freedom and the ⊤/no-silent-miss contract over arbitrary input, with adversarial seed corpora (malformed trivia, NUL/control bytes, deep nesting, huge pipelines) that run under a plain `go test ./...`. |
 | [engine/testdata/latency_baseline.json](engine/testdata/latency_baseline.json) | The pinned per-host latency budget, recall-miss baseline and corpus size; the gate fails on a size mismatch, so the corpus can neither shrink nor grow silently. |
 | [testdata/corpus/](testdata/corpus) | Conformance corpus (GuardFall A–E, destructive, benign, PS, resolution, external malicious/benign — see [testdata/corpus/README.md](testdata/corpus/README.md)) — the no-silent-miss gate. |
 | [AGENTS.md](AGENTS.md) | Instructions for AI coding agents; points to this policy. |
