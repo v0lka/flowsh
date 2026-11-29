@@ -7,42 +7,58 @@
       "source": "https://deno.land/install.ps1",
       "sha256": "c564142dfb209500330c09c39176141f1d13e7e897ee2d8e8715a3dcdf8b324c",
       "downloads": true,
-      "primitives": ["curl.exe"]
+      "primitives": [
+        "curl.exe"
+      ]
     },
     {
       "file": "oh-my-posh-install.ps1",
       "source": "https://ohmyposh.dev/install.ps1",
       "sha256": "391cc262cd38452c8ff933802d7a70472b4baae96ea0d6c80fc15ece7c2dd467",
       "downloads": true,
-      "primitives": ["Invoke-WebRequest"]
+      "primitives": [
+        "Invoke-WebRequest"
+      ]
     },
     {
       "file": "pyenv-win-install.ps1",
       "source": "https://raw.githubusercontent.com/pyenv-win/pyenv-win/master/pyenv-win/install-pyenv-win.ps1",
       "sha256": "54f9ad87646ee9c69c8842266e90868c28a67a9241eb82d89da066c943b8fd0b",
       "downloads": true,
-      "primitives": ["New-Object System.Net.WebClient", "DownloadFile"]
+      "primitives": [
+        "New-Object System.Net.WebClient",
+        "DownloadFile"
+      ]
     },
     {
       "file": "install-powershell.ps1",
       "source": "https://raw.githubusercontent.com/PowerShell/PowerShell/master/tools/install-powershell.ps1",
       "sha256": "8b1e0197c7154ed3456a8ee4257500da47ca91a86397350c79f10ef23e07c4b7",
       "downloads": true,
-      "primitives": ["Invoke-RestMethod", "Invoke-WebRequest"]
+      "primitives": [
+        "Invoke-RestMethod",
+        "Invoke-WebRequest"
+      ]
     },
     {
       "file": "chocolatey-install.ps1",
       "source": "https://chocolatey.org/install.ps1",
-      "sha256": "44e045ed5350758616d664c5af631e7f2cd10165f5bf2bd82cbf3a0bb8f63462",
+      "sha256": "f9e8314131b7e595d13b67b65811e96190711a950186a940f799fc045be0836a",
       "downloads": true,
-      "primitives": ["New-Object System.Net.WebClient", "DownloadFile"]
+      "primitives": [
+        "New-Object System.Net.WebClient",
+        "DownloadFile"
+      ]
     },
     {
       "file": "scoop-install.ps1",
       "source": "https://get.scoop.sh",
       "sha256": "94f983b190438311e006b957db7c8422709e0ba62a6c2ac04e278164108f2512",
       "downloads": true,
-      "primitives": ["New-Object System.Net.WebClient", "git clone"]
+      "primitives": [
+        "New-Object System.Net.WebClient",
+        "git clone"
+      ]
     }
   ]
 }
