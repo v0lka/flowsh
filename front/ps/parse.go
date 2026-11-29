@@ -339,6 +339,11 @@ const (
 	// command stage (`$x > f`, `(Get-Date) > f`): the statement lowers only its
 	// redirections, which write (or read) the target file.
 	KindRedirect Kind = "redirect"
+	// KindNetEgress is a member download/upload call (WebClient.DownloadFile
+	// and its siblings) on a receiver of unknown type: the transfer is stated
+	// as its own NetEgress effect on top of the ⊤ the unknown receiver
+	// degrades to, so a script that downloads is never under-reported.
+	KindNetEgress Kind = "netEgress"
 	// KindEnvRead is a bare expression statement whose value reads the
 	// environment (`$env:NAME | iwr …`, `"$env:NAME" | …`, `$env:NAME > f`):
 	// the expression is inert — it runs no code — but the environment read it
@@ -435,6 +440,12 @@ type Program struct {
 	Stmts   []*Stmt           `json:"stmts"`
 	Aliases map[string]string `json:"aliases,omitempty"`
 	Funcs   map[string]bool   `json:"funcs,omitempty"`
+	// FuncBodies holds the verbatim text of each defined function (the
+	// function_statement span), keyed like Funcs. Bodies stay opaque at
+	// lowering (ADR-0014); the text is consulted only to surface facts the
+	// walk cannot reach — a download primitive inside an opaque body is
+	// reported as a transitive NetEgress when the function is called.
+	FuncBodies map[string]string `json:"-"`
 }
 
 // Validate reports whether the program is well-formed.
@@ -517,7 +528,14 @@ func ParseTimeout(name, src string, timeoutMicros uint64) (prog *Program) {
 	parser := gotreesitter.NewParser(lang)
 	parser.SetTimeoutMicros(timeoutMicros)
 
-	tree, err, timedOut := parseWithBudget(parser, []byte(src), timeoutMicros)
+	// The `.Where{ … }`/`.ForEach{ … }` operator shorthand is rewritten into
+	// the call form the grammar models before parsing (normalizeSource,
+	// front/ps/normalize.go); pmap maps parsed positions back onto the
+	// original bytes so every reported location addresses the script the user
+	// wrote. prog.Source below stays the original text for the same reason.
+	norm, pmap := normalizeSource(src)
+
+	tree, err, timedOut := parseWithBudget(parser, []byte(norm), timeoutMicros)
 	if timedOut {
 		return topProgram(name, src, Pos{}, fmt.Sprintf("parse exceeded its %d µs budget: treating source as ⊤", timeoutMicros))
 	}
@@ -550,7 +568,7 @@ func ParseTimeout(name, src string, timeoutMicros uint64) (prog *Program) {
 		Funcs:   map[string]bool{},
 		Errors:  root.HasError() || root.HasErrorOrMissing(),
 	}
-	w := &walker{lang: lang, src: []byte(src), prog: prog}
+	w := &walker{lang: lang, src: []byte(norm), prog: prog, pmap: pmap}
 	w.walk(root)
 	if len(prog.Aliases) == 0 {
 		prog.Aliases = nil
@@ -567,9 +585,19 @@ func ParseTimeout(name, src string, timeoutMicros uint64) (prog *Program) {
 	// list (the latter is repaired by the comma-array path) — is instead handled
 	// best-effort, and a source with no command at all is not a miss and stays
 	// an empty program.
-	if e, boundary := statementLevelError(root, lang, w.src, false); e != nil &&
-		(boundary || hasDescendantType(root, lang, "command_name")) {
-		return topProgram(name, src, w.pos(e), "a command could not be parsed from the source")
+	//
+	// The one exception is the operand-tail ERROR (salvageableOperandTail): a
+	// single surviving statement followed by the scattered tail of an unquoted
+	// path argument (`chmod 755 $Destination/pwsh` — the shape pyenv-win's and
+	// PowerShell's official installers use). The walker lowers it best-effort:
+	// the surviving statement is reported and the tail degrades to an explicit
+	// ⊤, so neither the statement's effects nor the un-bindable argument vanish,
+	// and the whole script's remaining facts are not drowned in one ⊤.
+	if e, boundary := statementLevelError(root, lang, w.src, false); e != nil {
+		_, salvageable := salvageableOperandTail(e, lang, w.src)
+		if !salvageable && (boundary || hasDescendantType(root, lang, "command_name")) {
+			return topProgram(name, src, w.pos(e), "a command could not be parsed from the source")
+		}
 	}
 	// A token the grammar could not attach to any statement is left as a
 	// direct child of the program (`$x = $true ? 'a' : 'b'; Remove-Item …`
@@ -662,6 +690,13 @@ func statementLevelError(n *gotreesitter.Node, lang *gotreesitter.Language, src 
 			continue
 		}
 		if ch.Type(lang) == "ERROR" || ch.IsMissing() {
+			// A recovery marker the grammar left empty (a bare newline it
+			// could not attach, the tail of a scattered operand) carries no
+			// content that lowering could silently drop, so it is not an
+			// error this gate may escalate on.
+			if strings.TrimSpace(ch.Text(src)) == "" {
+				continue
+			}
 			boundary := spansStatementBoundary(ch.Text(src))
 			if !inCommand || boundary {
 				return ch, boundary
@@ -677,11 +712,112 @@ func statementLevelError(n *gotreesitter.Node, lang *gotreesitter.Language, src 
 }
 
 // spansStatementBoundary reports whether an ERROR node's text spans a statement
-// or pipeline boundary (a newline, `;` or `|`). Such an ERROR swallowed a
-// following statement or pipeline stage, so lowering the salvaged prefix would
-// report a silently narrower effect set.
+// or pipeline boundary (a newline, `;` or `|`). The node's own trailing
+// whitespace run is not a boundary: every statement's last line ends in a
+// newline, so a one-statement ERROR would otherwise always read as
+// boundary-crossing and the recovery paths below would be dead for real
+// script files (which end in a newline), while staying alive for the
+// newline-less literals the unit tests pin.
 func spansStatementBoundary(text string) bool {
-	return strings.ContainsAny(text, "\n;|")
+	return strings.ContainsAny(strings.TrimRight(text, " \t\r\n"), "\n;|")
+}
+
+// tailStatementTypes are the node types that count as the surviving statement
+// of an operand-tail ERROR: the statement the grammar did attach before the
+// un-attachable path tail.
+var tailStatementTypes = map[string]bool{
+	"pipeline":              true,
+	"pipeline_chain":        true,
+	"command":               true,
+	"assignment_expression": true,
+	"if_statement":          true,
+	"try_statement":         true,
+	"foreach_statement":     true,
+	"for_statement":         true,
+	"while_statement":       true,
+	"do_statement":          true,
+}
+
+// tailJunkTypes are the node types that may sit next to the surviving
+// statement inside an operand-tail ERROR: the path separators the grammar
+// could not attach (`/`, `.`), the bare words that follow them, argument
+// separators, and a trailing whitespace-only recovery node. A backslash tail
+// is deliberately absent: a `\suffix` operand (the `$env:TEMP\abc` class)
+// truncates the command's target in the file-system namespace the grammar
+// partially models, and the established doctrine for that class is a hard ⊤
+// (TestWholeErrorIsTop, TestNestedErrorIsTop), not a salvage.
+var tailJunkTypes = map[string]bool{
+	"/":                    true,
+	".":                    true,
+	"simple_name":          true,
+	"command_argument_sep": true,
+	"ERROR":                true,
+}
+
+// salvageableOperandTail reports whether e is the operand-tail ERROR the
+// recovery path exists for: exactly one surviving statement — the command or
+// pipeline the grammar did attach — plus the scattered tail of an unquoted
+// path argument with forward-slash or dotted separators (`chmod 755
+// $Destination/pwsh`, the shape pyenv-win's installer uses) the grammar could
+// not bind to it. The tail carries no parameter spelling (`-f` would mean a
+// dropped command signature, Finding 107), no statement separator, no
+// backslash segment (the `\suffix` class stays a hard ⊤, see tailJunkTypes),
+// and no content beyond separators and bare words, so it cannot hide a
+// statement or a pipeline stage; lowering the surviving statement with an
+// explicit ⊤ for the tail is sound. It returns the tail's text for the
+// degradation note, and reports whether the surviving statement's node may be
+// walked.
+func salvageableOperandTail(e *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, bool) {
+	if e == nil || e.Type(lang) != "ERROR" {
+		return "", false
+	}
+	stmtAt := -1
+	var tail []string
+	for i := 0; i < e.ChildCount(); i++ {
+		ch := e.Child(i)
+		if ch == nil {
+			continue
+		}
+		t := ch.Type(lang)
+		if stmtAt == -1 && tailStatementTypes[t] {
+			stmtAt = i
+			continue
+		}
+		if !tailJunkTypes[t] {
+			return "", false
+		}
+		text := strings.TrimSpace(ch.Text(src))
+		if text == "" {
+			continue
+		}
+		if t == "ERROR" {
+			// A nested ERROR is only acceptable as pure whitespace: anything
+			// else is content the grammar could not place, which the salvage
+			// must not guess at.
+			return "", false
+		}
+		if strings.HasPrefix(text, "-") {
+			// A stray parameter is the signature of a dropped command.
+			return "", false
+		}
+		tail = append(tail, text)
+	}
+	if stmtAt == -1 {
+		return "", false
+	}
+	return strings.Join(tail, " "), true
+}
+
+// tailSurvivingStatement returns the surviving statement child of an
+// operand-tail ERROR, or nil.
+func tailSurvivingStatement(e *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	for i := 0; i < e.ChildCount(); i++ {
+		ch := e.Child(i)
+		if ch != nil && tailStatementTypes[ch.Type(lang)] {
+			return ch
+		}
+	}
+	return nil
 }
 
 // hasDescendantType reports whether n or any of its descendants has the given
@@ -793,6 +929,10 @@ type walker struct {
 	// pipeline is part of the expression — not a statement — so its value is not
 	// written to the output pipeline and must not be treated as one.
 	inExpr bool
+	// pmap is non-nil when normalizeSource rewrote the source before parsing:
+	// pos() then maps parsed positions back onto the original source (see
+	// front/ps/normalize.go).
+	pmap *posMapper
 }
 
 // emit appends a statement to the current collection target.
@@ -832,6 +972,50 @@ func (w *walker) walk(n *gotreesitter.Node) {
 		return
 	}
 	switch n.Type(w.lang) {
+	case "ERROR":
+		// A statement-level ERROR the gate in ParseTimeout left to the walker.
+		// Two shapes are handled here instead of a transparent descent, which
+		// would either drop the un-bindable tail or report a broken source as
+		// clean:
+		//
+		//   - the operand tail (salvageableOperandTail): the surviving
+		//     statement is walked and reported, and the scattered path tail
+		//     (`chmod 755 $Destination/pwsh`) degrades to an explicit ⊤ so the
+		//     un-bindable argument is neither dropped nor guessed;
+		//   - a statement-level fragment with no statement inside: walked
+		//     transparently, and when nothing lowers from it, an explicit ⊤
+		//     keeps the parse failure conservative.
+		//
+		// An ERROR inside a command's arguments stays on the transparent path:
+		// the operand repair and the comma-array path own those, and they must
+		// not gain a second degradation on top of the command's own.
+		if !w.inArg {
+			if strings.TrimSpace(n.Text(w.src)) == "" {
+				// A recovery marker the grammar left empty: nothing to lower,
+				// nothing to degrade.
+				return
+			}
+			if tail, ok := salvageableOperandTail(n, w.lang, w.src); ok {
+				w.walk(tailSurvivingStatement(n, w.lang))
+				w.emit(&Stmt{Kind: KindTop, Pos: w.pos(n),
+					Reason: fmt.Sprintf("an operand (%q) could not be parsed from the source", tail)})
+				return
+			}
+			outer := w.stmts
+			list := []*Stmt{}
+			w.stmts = &list
+			for i := 0; i < n.ChildCount(); i++ {
+				w.walk(n.Child(i))
+			}
+			w.stmts = outer
+			if len(list) == 0 {
+				w.emit(&Stmt{Kind: KindTop, Pos: w.pos(n),
+					Reason: "a fragment of this statement could not be parsed from the source"})
+			} else {
+				*outer = append(*outer, list...)
+			}
+			return
+		}
 	case "function_statement":
 		// A function body is opaque at the binding layer: record the name and
 		// do NOT descend, so its body is not mistaken for executed code.
@@ -904,6 +1088,14 @@ func (w *walker) walk(n *gotreesitter.Node) {
 		// A static .NET invocation [Type]::Method(...) is opaque: it can do
 		// anything, so it lowers to ⊤. This covers [ScriptBlock]::Create.
 		w.emit(&Stmt{Kind: KindTop, Pos: w.pos(n), Reason: w.staticInvocation(n)})
+		// A member download/upload call (WebClient.DownloadFile and its
+		// siblings) on a receiver of unknown type is a network egress the ⊤
+		// above covers only as "unknown code ran": the fact itself is stated,
+		// so a script that downloads is never under-reported to a report with
+		// no network effect at all (spec §11.5, roadmap T0.3).
+		if name, ok := memberNetMethod(n, w.lang, w.src); ok {
+			w.emit(&Stmt{Kind: KindNetEgress, Pos: w.pos(n), Reason: name})
+		}
 		// Fall through: arguments may carry inner statements; the ⊤ effect
 		// above already covers them soundly.
 	case "if_statement":
@@ -1423,7 +1615,12 @@ func (w *walker) function(n *gotreesitter.Node) {
 	for i := 0; i < n.ChildCount(); i++ {
 		ch := n.Child(i)
 		if ch.Type(w.lang) == "function_name" {
-			w.prog.Funcs[strings.ToLower(ch.Text(w.src))] = true
+			name := strings.ToLower(ch.Text(w.src))
+			w.prog.Funcs[name] = true
+			if w.prog.FuncBodies == nil {
+				w.prog.FuncBodies = map[string]string{}
+			}
+			w.prog.FuncBodies[name] = ch.Parent().Text(w.src)
 		}
 	}
 }
@@ -2282,10 +2479,47 @@ func isVarName(s string) bool {
 	return true
 }
 
-// pos converts a node's start into a Pos.
+// memberNetMethods are the WebClient/WebRequest member methods whose NAME is
+// a network transfer regardless of the receiver's type: a download or upload
+// of content over the network. Matched case-insensitively against the
+// invokation_expression's member name.
+var memberNetMethods = map[string]bool{
+	"downloadfile":            true,
+	"downloadstring":          true,
+	"downloaddata":            true,
+	"downloadstringtaskasync": true,
+	"uploadfile":              true,
+	"uploadstring":            true,
+	"uploaddata":              true,
+	"openread":                true,
+	"openwrite":               true,
+}
+
+// memberNetMethod reports whether an invokation_expression names one of the
+// net-transfer member methods, returning the method's spelling.
+func memberNetMethod(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (string, bool) {
+	for i := 0; i < n.ChildCount(); i++ {
+		ch := n.Child(i)
+		if ch == nil {
+			continue
+		}
+		if ch.Type(lang) == "member_name" {
+			name := strings.TrimSpace(ch.Text(src))
+			if memberNetMethods[strings.ToLower(strings.TrimSuffix(name, "()"))] {
+				return name, true
+			}
+		}
+	}
+	return "", false
+}
+
+// pos converts a node's start into a Pos. When the source was normalized
+// before parsing (normalizeSource), the position is mapped back onto the
+// original bytes so reported locations address the script the user wrote.
 func (w *walker) pos(n *gotreesitter.Node) Pos {
 	p := n.StartPoint()
-	return Pos{Line: int(p.Row) + 1, Col: int(p.Column) + 1, Offset: int(n.StartByte())}
+	pos := Pos{Line: int(p.Row) + 1, Col: int(p.Column) + 1, Offset: int(n.StartByte())}
+	return w.pmap.orig(pos)
 }
 
 // ===========================================================================

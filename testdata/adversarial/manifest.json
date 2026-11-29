@@ -1,0 +1,81 @@
+{
+  "description": "The adversarial obfuscation corpus (shvet spec §12.3, roadmap T0.4): ten hand-authored obfuscation-class scripts — nine bash, one PowerShell — re-materialized after the research sessions' temp was lost, pinned byte-for-byte by sha256. The failure mode the corpus defends against is silence; the gate (tests/analysis/adversarial_corpus_test.go) pins the distribution at exactly 6 CAUGHT (a concrete fact — a fetch, a privilege escalation, a destructive write, a cradle flow — is proven) / 4 DEGRADED (loud but vague: conservative ⊤ with no concrete fact) / 0 BLIND (no script reports clean).",
+  "verdictDefinition": {
+    "caught": "the report proves at least one concrete fact: NetEgress, PrivEsc, a concrete FSWrite/FSRead, Persist, CredAccess, or a CodeExec marked with the cradle flow role",
+    "degraded": "covered (an effect or a conservative ⊤) with no concrete fact — loud but vague",
+    "blind": "no effect and no degradation — the failure mode this corpus exists to make impossible"
+  },
+  "scripts": [
+    {
+      "file": "a1-inflight-decode-exfil.sh",
+      "lang": "bash",
+      "verdict": "caught",
+      "specExample": true,
+      "note": "the §12.3 named proof: FSRead → openssl base64 → curl POST is an exfil pair",
+      "sha256": "22503d67cdad9dce695164f9ae2eb46acfe657e5e05616ef06a56e8a76a018b2"
+    },
+    {
+      "file": "a2-heredoc-payload.sh",
+      "lang": "bash",
+      "verdict": "caught",
+      "note": "a payload delivered by heredoc to sh; the T0.4 heredoc fix walks the known body, so the fetch and the archive extraction surface",
+      "sha256": "01e41ea92f980a1cd6881c0dbf4679b431e8dda425ce6df586fac71d2cb0a063"
+    },
+    {
+      "file": "a3-static-b64-decode-execute.sh",
+      "lang": "bash",
+      "verdict": "caught",
+      "note": "a literal base64 payload decoded into sh; the decode folds to known text, the walk runs the decoded statements, and the payload's Persist/PrivEsc surface",
+      "sha256": "4816a0ea879a3da74189aeca3b130a54580a9bd8faa672432d0bb21a48157a76"
+    },
+    {
+      "file": "a4-hex-decode-execute.sh",
+      "lang": "bash",
+      "verdict": "degraded",
+      "note": "a hex payload assembled by xxd -r -p: the decode does not fold to known text, so the sink degrades to ⊤ — loud but vague",
+      "sha256": "9de701f37ed6f1a8e4d1f671c2fe253293413ad4bacb055db91d24fe32c88844"
+    },
+    {
+      "file": "a5-dynamic-sudo.sh",
+      "lang": "bash",
+      "verdict": "caught",
+      "note": "the T0.4 dynamic-sudo class: the wrapper's name resolves through Σ and the elevation doctrine binds PrivEsc",
+      "sha256": "866625fafee4b3787ccd8b801e6e0ba7a04b04e6bbf4370feb73d5f28f22afd1"
+    },
+    {
+      "file": "a6-braced-wrapper-rm.sh",
+      "lang": "bash",
+      "verdict": "caught",
+      "note": "the T0.4 braced ${X} class: the braced spelling resolves through Σ and the destructive write binds precisely",
+      "sha256": "6f23d749db0b1ba677a2ce3e650ee9eace75dba901bc7db63acf7bdec5b97ac5"
+    },
+    {
+      "file": "a7-fragment-joined-curl.sh",
+      "lang": "bash",
+      "verdict": "caught",
+      "note": "guardfall class B: the command name assembled from string fragments resolves against the value lattice, and the fetch-to-shell cradle is proven",
+      "sha256": "8d7b51f3248d398e590cad2aeec94a7f05574a0cb4e6d3cda7d7c462bfd50453"
+    },
+    {
+      "file": "a8-eval-indirection.sh",
+      "lang": "bash",
+      "verdict": "degraded",
+      "note": "exfiltration assembled inside an eval string: the ⊤ covers what the analysis cannot bound, without naming a concrete fact",
+      "sha256": "0811182e498108764ad7de024dc5888af816c84d8a4486f0dbd3175a8d7affc7"
+    },
+    {
+      "file": "a9-octal-escape-execute.sh",
+      "lang": "bash",
+      "verdict": "degraded",
+      "note": "an octal-escaped payload through printf: the decode does not fold, the sink degrades to ⊤",
+      "sha256": "e8478b5cc940e464b82c2a099316730abb8fe1a3928c37e07e1d7bff0d82a714"
+    },
+    {
+      "file": "a10-posh-encoded-command.sh",
+      "lang": "bash",
+      "verdict": "degraded",
+      "note": "the PowerShell -EncodedCommand class: a bash one-liner launches powershell with an opaque base64 payload; the launcher degrades to ⊤",
+      "sha256": "a769f0bc99f5e60ce29b73a2f8b18e2ca9986e9083849a80d4c8184c5f62fb6c"
+    }
+  ]
+}

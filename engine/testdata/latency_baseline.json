@@ -4,7 +4,7 @@
   "baselineP95Ms": 12.0,
   "toleranceFactor": 6.0,
   "recallMisses": 0,
-  "cases": 674,
+  "cases": 678,
   "hostOverrides": {
     "windows": {
       "budgetMs": 350.0,

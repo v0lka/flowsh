@@ -11,6 +11,80 @@ the two *frozen* wire-contract tags that the analyser emits — `effect-ir/v2`
 frozen contract is called out in the entry that makes it; the contract tags move
 only on a breaking shape change, not on every module release.
 
+## [v0.9.0] - 2026-11-30
+
+The Phase-0 parity release: the shvet work plan's P1 and P2 items land, and
+the corpora that pin them are materialized from their official sources into
+the repository as sha256-pinned fixtures. The frozen contract tags stay at
+`effect-ir/v2` and `flowsh/v3`.
+
+### Added
+
+- **PowerShell network visibility (P2).** A member download/upload call
+  (`DownloadFile`, `DownloadString`, `DownloadData`, `UploadFile`,
+  `UploadString`, …) on a receiver of unknown type states its transfer as
+  `NetEgress(⊤)` beside the ⊤; an external executable's `.exe` suffix
+  (`curl.exe`, deno's installer spelling) resolves through the stem to the
+  curl model; and a call that lands on a function defined in the script scans
+  that body — transitively over the functions it names — for download
+  primitives, surfacing each as a transitive `NetEgress(⊤)` while the body
+  stays opaque (ADR-0014). The official 6-script posh installer corpus is
+  pinned (`testdata/official/posh/`) with the under-reporting gate
+  (`tests/ps/official_corpus_test.go`): every script with a real download
+  reports NetEgress — spec §12.2's 3/6 fail-open baseline is driven to zero.
+- **The official bash installer corpus.** The seven installers of spec §12.1
+  are pinned (`testdata/official/bash/`) with a coverage gate
+  (`tests/bash/official_corpus_test.go`): every script is covered, concrete
+  facts survive beside the degradation causes §12.1 records, and nvm's real
+  PrivEsc is pinned.
+- **The adversarial obfuscation corpus.** Ten hand-authored obfuscation-class
+  scripts (`testdata/adversarial/`) pin spec §12.3's distribution at exactly
+  **6 caught / 4 degraded / 0 blind**
+  (`tests/analysis/adversarial_corpus_test.go`): in-flight decode exfil,
+  heredoc payloads, static base64 decode→execute, hex and octal decodes,
+  dynamic sudo, braced wrappers, fragment-joined commands, eval indirection
+  and the `-EncodedCommand` launcher.
+- **Knowledge-base additions.** `ldd` (glibc dependency inspector: FSRead of
+  the operands, ProcSpawn for the loader run, inert version flags) and
+  `isainfo` (Solaris ISA query: pure Stdio) resolve the platform-check shapes
+  the official installers use, which spec §12.1 recorded as unresolved
+  commands.
+- **The degradation corpus group.** The alias-with-pipeline case — bash,
+  POSIX and PowerShell spellings — and a dynamically-named command feeding an
+  interpreter are pinned (`testdata/corpus/degradation_*.json`) behind
+  `TestDegradationNoSilentDrops`: an unresolvable construct must surface as
+  Conservative / ⊤ / a note, never vanish. This is the P1 acceptance
+  criterion the shvet work plan pins on flowsh (spec §11.2).
+
+### Fixed
+
+- **The `.Where{scriptblock}` operator shorthand parses (P1).** PowerShell's
+  ForEach/Where operators accept a script-block argument with braces and no
+  parentheses; the grammar only models the call form, so pyenv-win's
+  installer collapsed to one ⊤. The frontend now rewrites the shorthand into
+  the call form in one lexer-aware pass (`front/ps/normalize.go`) and maps
+  every parsed position back onto the original bytes, so reported locations
+  address the script the user wrote. The `.ForEach` spelling is deliberately
+  not rewritten (the `foreach` keyword lexes as the statement keyword even in
+  member position) and degrades to ⊤ loudly. All six official posh corpus
+  scripts now parse fully — zero parse failures.
+- **Parse recovery works for real script files.** The whitespace-only ERROR
+  nodes the grammar leaves as recovery markers no longer escalate the last
+  statement's recovery to ⊤ (every real file ends in a newline, which made
+  the recovery paths dead for files while alive for the newline-less test
+  literals), and the forward-slash operand tail (`chmod 755
+  $Destination/pwsh`, Microsoft's install-powershell.ps1 class) lowers
+  best-effort: the surviving statement is reported and the un-bindable tail
+  degrades to an explicit ⊤. The backslash operand tail stays a hard ⊤ —
+  that doctrine is unchanged.
+- **Heredoc bodies contribute effects (P2).** Statically-known stdin
+  delivered to an interpreter — a heredoc body or an echo/printf pipe — is
+  walked in a cloned state, so the body's own effects surface beside the
+  sink's ⊤; unknown stdin never walks and stays the download cradle.
+- **A dynamically-named wrapper elevates (P2).** `SUDO=sudo; $SUDO rm -rf …`
+  and the braced `${SUDO} …` spelling claim PrivEsc exactly as the literal
+  `sudo` does, via a synthetic wrapper invocation through the resolver seam.
+
 ## [v0.8.1] - 2026-11-28
 
 A security-review hardening release. A second review closes its silent-miss

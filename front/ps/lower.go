@@ -162,6 +162,14 @@ func (l *lowerer) stmt(s *Stmt) {
 		l.assignment(s.Assign, l.effects[rhsMark:])
 	case KindTop:
 		l.top(s.Reason)
+	case KindNetEgress:
+		// A member download/upload call on a receiver of unknown type: the
+		// transfer is the fact, the receiver is the uncertainty, so the
+		// effect is NetEgress(⊤) and the result stays conservative.
+		e := effectOf(engine.KindNetEgress, engine.ScopeTop(), engine.ModeDirect, true)
+		l.emitEff(e, atom(engine.AtomCommand, s.Reason, s.Pos))
+		l.conservative = true
+		l.note("⊤ %s on a receiver of unknown type → NetEgress(⊤)", s.Reason)
 	case KindIf:
 		l.ifStmt(s.If)
 	case KindLoop:
@@ -788,6 +796,13 @@ func canonicalCmdlet(name string) (string, bool) {
 // Only aliases declared *before* the current statement are consulted, so
 // resolution follows source order.
 func (l *lowerer) resolve(name string) (canonical string, viaAlias bool) {
+	// PowerShell invokes external executables with an explicit `.exe` suffix
+	// (`curl.exe`, the spelling deno's official installer uses); the stem is
+	// the command the alias and cmdlet tables model, so the suffix is
+	// stripped before every lookup. No table entry spells a `.exe` name.
+	if len(name) > 4 && strings.EqualFold(name[len(name)-4:], ".exe") {
+		return l.resolve(name[:len(name)-4])
+	}
 	if l.aliases != nil {
 		if b, ok := l.aliases[strings.ToLower(name)]; ok && !b.unknown {
 			if c, ok := canonicalCmdlet(b.target); ok {
@@ -865,6 +880,16 @@ func (l *lowerer) command(s *Stmt) {
 		l.emitEff(topEffect(engine.ModeTransitive), atom(engine.AtomCommand, canonical, c.Pos))
 		l.conservative = true
 		l.note("⊤ shell function %s → CodeExec(⊤, transitively): body is opaque", canonical)
+		// The body is opaque, but its TEXT is source the script author wrote:
+		// a download primitive inside it is a network fact the walk cannot
+		// reach, and dropping it would under-report the script (spec §11.5,
+		// roadmap T0.3). It surfaces as a transitive NetEgress.
+		if prims := downloadPrimitivesInFuncs(strings.ToLower(canonical), l.prog.FuncBodies); len(prims) > 0 {
+			e := effectOf(engine.KindNetEgress, engine.ScopeTop(), engine.ModeTransitive, true)
+			l.emitEff(e, atom(engine.AtomCommand, canonical, c.Pos))
+			l.note("⊤ shell function %s: body contains download primitives (%s) → NetEgress(⊤, transitively)",
+				canonical, strings.Join(prims, ", "))
+		}
 		l.redirs(c)
 		return
 	}
@@ -3238,4 +3263,89 @@ func dedupSorted(xs []string) []string {
 		}
 	}
 	return out
+}
+
+// downloadPrimitives are the source-text markers of a network transfer this
+// frontend can miss when a function body is opaque (ADR-0014): the cmdlet
+// spellings, the .NET WebClient shape, and the external fetchers. Matched
+// case-insensitively as substrings of the body text — the scan runs only on
+// the body of a function the script actually calls, so an unrelated script's
+// vocabulary cannot widen the report.
+var downloadPrimitives = []string{
+	"invoke-webrequest",
+	"invoke-restmethod",
+	"webclient",
+	"downloadfile",
+	"downloadstring",
+	"downloaddata",
+	"start-bitstransfer",
+	"bitsadmin",
+	"curl",
+	"wget",
+}
+
+// downloadPrimitivesInFuncs surfaces the download primitives reachable from a
+// called function: its own body text plus — transitively — the bodies of
+// known functions its text names, because a body that only calls another
+// defined function still runs that function's downloads. The closure is
+// bounded by the visited set and by the known-function map, so it is
+// deterministic and finite. Returns the primitives in list order.
+func downloadPrimitivesInFuncs(start string, bodies map[string]string) []string {
+	if len(bodies) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(bodies))
+	inFound := make(map[string]bool, len(downloadPrimitives))
+	var found []string
+	var walk func(name string)
+	walk = func(name string) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		body, ok := bodies[name]
+		if !ok {
+			return
+		}
+		lower := strings.ToLower(body)
+		for _, p := range downloadPrimitives {
+			if !inFound[p] && strings.Contains(lower, p) {
+				inFound[p] = true
+				found = append(found, p)
+			}
+		}
+		for other := range bodies {
+			if !seen[other] && containsWord(lower, other) {
+				walk(other)
+			}
+		}
+	}
+	walk(start)
+	return found
+}
+
+// containsWord reports whether s contains w delimited by non-word bytes.
+// Word bytes are letters, digits, dash and underscore, so a dash-carrying
+// function name (`get-dl`) matches whole.
+func containsWord(s, w string) bool {
+	for i := 0; i+len(w) <= len(s); i++ {
+		if s[i:i+len(w)] != w {
+			continue
+		}
+		var before, after byte = ' ', ' '
+		if i > 0 {
+			before = s[i-1]
+		}
+		if i+len(w) < len(s) {
+			after = s[i+len(w)]
+		}
+		if !isWordByte(before) && !isWordByte(after) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWordByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_'
 }

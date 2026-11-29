@@ -495,3 +495,31 @@ commands:
       - spec: PATH
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
+  # isainfo (Solaris) reports the instruction-set architecture: a pure
+  # query whose every form prints to standard output. This entry resolves the
+  # Solaris platform-check shape of the official installers (rustup), which
+  # the research corpus recorded as an unresolved command (shvet spec §12.1).
+  - name: isainfo
+    dialect: bsd
+    params:
+      - spec: "-b"
+        kind: flag
+        effect: {kind: Stdio, mode: Direct, valueFrom: args}
+      - spec: "-v"
+        kind: flag
+        effect: {kind: Stdio, mode: Direct, valueFrom: args}
+      - spec: "-n"
+        kind: flag
+        effect: {kind: Stdio, mode: Direct, valueFrom: args}
+      - spec: "-k"
+        kind: flag
+        effect: {kind: Stdio, mode: Direct, valueFrom: args}
+      - spec: "-p"
+        kind: flag
+        effect: {kind: Stdio, mode: Direct, valueFrom: args}
+      - spec: "-u"
+        kind: option
+        effect: {kind: Stdio, mode: Direct, valueFrom: flagValue}
+      - spec: ISA
+        kind: positional
+        effect: {kind: Stdio, mode: Direct, valueFrom: args}

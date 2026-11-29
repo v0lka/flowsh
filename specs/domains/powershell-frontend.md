@@ -7,13 +7,14 @@
 ## Key Files
 
 - `front/ps/parse.go` — the parser and the normalized AST: `Pos`, `Word`, `Param`, `Binding`, `Redirect`, `Command`, `Assign`, `Branch`/`IfStmt`, `LoopStmt`, `TryStmt`, `Kind`, `Stmt`, `Program`, `DefaultTimeoutMicros`, `Parse`/`ParseTimeout`, and the CST `walker`.
+- `front/ps/normalize.go` — the pre-parse source normalization: `normalizeSource` (the `.Where{ … }` operator shorthand rewritten into the call form the grammar models, lexer-aware, single pass), the `srcInsert` records and `posMapper.orig` that map parsed positions back onto the original bytes, and the `statesOf` lexer annotation that keeps the rewrite out of strings, here-strings and comments.
 - `front/ps/budget_race.go` / `front/ps/budget_norace.go` — the build-tagged per-parse budget `parseBudgetMicros` (and `raceDetectorEnabled`) `Parse` applies: `DefaultTimeoutMicros` in an ordinary build, `0` (disabled) under the race detector (see [ADR-0012](../decisions/0012-race-advisory-parse-budget.md)).
 - `front/ps/state.go` — the abstract variable state Σ: `Var{Value, Set, Known, Taint, Hash}`, `State` with the variable map plus the drive lattice (`Drives`, `DriveUnknown`, `AllDrivesUnknown`), `NewState` (automatic-variable seeds), `Clone`, `Set`/`SetUnknown`/`SetHash`/`Unset`, `SetDrive`/`SetDriveUnknown`/`UnsetDrive`/`RewriteDrive`, and `JoinStates` (the branch least upper bound).
 - `front/ps/wordeval.go` — word evaluation against Σ: `evalWordText` (parts → {text, known, taint, envReads}), the interpolation scanner, env/using/scope qualifiers, member-access mode, splat classification.
 - `front/ps/lower.go` — lowering to the IR: `Lower`/`LowerWith`, `lowerer` (Σ + step budget), `topReason`, `emitSpec`/`emitOne`, `assignment`, `ifStmt`/`loopStmt`/`tryStmt`, `mutateState`, `expandSplat`, `bumpFor`, `finish`, and credential-material detection.
 - `front/ps/aliases.go` — the built-in `Aliases` table, `LookupAlias`, the `Cmdlets` command→effect table, `TargetKind`/`Spec`, the parameter-classification tables and predicates (`isSwitch`/`isSwitchPrefix`, `pathParam`, `patternParam`, `nameParam`, `urlParam`, the data-file classes `readDataNames`/`writeDataNames`/`catalogOutputNames`), and the drive/provider helpers.
 - `front/ps/aliasstate.go` — the order-aware alias state: `applyAliasDecl` (a `Set-Alias`/`New-Alias` declaration only rewrites the calls that follow it), `ScopedItemOptions` immutability (`Constant`/`ReadOnly`/`mayImmutable` — a refused rebinding keeps the original), `Alias:` provider rebinding (`Set-Item`/`New-Item`/`Copy-Item`/`Rename-Item`/`Remove-Item`/`Clear-Item`), `Remove-Alias`, `Import-Alias` (definitions come from a file → resolution unknown), wildcard/whole-drive removal (→ ⊤), and pipeline-fed removals (`Get-Alias | Remove-Item`).
-- `front/ps/lower_test.go` — lowering tests; `state_test.go`, `wordeval_test.go`, `assign_test.go`, `cf_test.go`, `integration_test.go`, `state_cmdlets_test.go`, `splat_test.go`, `aliases_test.go`, `findings_test.go`, `findings2_test.go`, `flow_test.go`, `fuzz_test.go` — the Σ, word-evaluation, assignment, control-flow, integration, session-state, splatting, alias-state/cmdlet-table, findings-regression, pipeline-value-flow and fuzz/adversarial-input tests.
+- `front/ps/lower_test.go` — lowering tests; `state_test.go`, `wordeval_test.go`, `assign_test.go`, `cf_test.go`, `integration_test.go`, `state_cmdlets_test.go`, `splat_test.go`, `aliases_test.go`, `findings_test.go`, `findings2_test.go`, `flow_test.go`, `fuzz_test.go`, `normalize_internal_test.go` — the Σ, word-evaluation, assignment, control-flow, integration, session-state, splatting, alias-state/cmdlet-table, findings-regression, pipeline-value-flow and fuzz/adversarial-input tests.
 
 ## Core Types
 
@@ -92,6 +93,41 @@ type Program struct {
 	Funcs   map[string]bool   `json:"funcs,omitempty"`
 }
 ```
+
+### Source normalization and parse-error recovery (`normalize.go`, `parse.go`)
+
+The tree-sitter grammar leaves three recoverable shapes unparseable; each is
+closed in the frontend without weakening the degradation contract:
+
+- **The operator shorthand** (`.Where{ … }`): PowerShell's ForEach/Where
+  "operators" accept a script-block argument with braces and no parentheses
+  (`$xs.Where{ $_ }`), and the grammar only models the call form. The left
+  unrewritten, the ERROR node collapses the whole command — pyenv-win's
+  official installer uses the shorthand inside plain functions.
+  `normalizeSource` rewrites the shorthand into the equivalent call form in
+  one lexer-aware pass: the pattern is recognised only in code (never inside
+  a string, here-string or comment), the script block's closing brace is
+  found by brace counting over code-state bytes, and every insertion is a
+  single character recorded in a `posMapper` so `walker.pos` reports
+  locations of the original source, not of the normalized copy. `.ForEach` is
+  deliberately not rewritten: the `foreach` keyword lexes as the statement
+  keyword even in member position, so no spelling of a `.ForEach` member call
+  parses and the rewrite would not help — such a source degrades to ⊤ loudly.
+- **Whitespace-only recovery markers**: an ERROR node the grammar left empty
+  (a bare trailing newline it could not attach) carries nothing lowering
+  could silently drop, so the ERROR gate skips it. Without the skip every
+  real script file — which ends in a newline — escalated its last-statement
+  recovery case to ⊤, while the identical newline-less literal recovered.
+- **The forward-slash operand tail**: `chmod 755 $Destination/pwsh` parses as
+  the command plus scattered separator-and-word siblings inside a
+  statement-level ERROR. `salvageableOperandTail` recognises exactly one
+  surviving statement plus such a tail (no parameter spelling, no statement
+  separator, no backslash segment); the walker lowers the surviving statement
+  and emits an explicit `KindTop` for the tail, so the un-bindable argument is
+  neither dropped nor guessed. A statement-level ERROR with no statement
+  inside degrades the same way (a `KindTop` fragment when nothing lowers).
+  The backslash tail (`$env:TEMP\abc`) is deliberately excluded — it
+  truncates a file-system target, and that class stays a hard ⊤.
 
 ### Lowering result (`lower.go`)
 
@@ -253,6 +289,9 @@ it whenever a word, condition or assignment touches one
 Parse(name, src) / ParseTimeout(name, src, micros)
       │
       ▼  sourceShapeTooComplex? (>64 KiB total, >4 KiB line, >256 nesting) ──▶ topProgram (Top=true, Reason)
+      ▼  normalizeSource(src): the `.Where{ … }` operator shorthand is rewritten
+         into the call form the grammar models (front/ps/normalize.go); the
+         walker's pos() maps parsed positions back onto the original bytes
       ▼  grammars.PowershellLanguage(); gotreesitter.NewParser(lang); parser.SetTimeoutMicros(micros)
    parseWithBudget: parser.Parse on a goroutine; on expiry the caller raises the cancellation flag
       │
@@ -285,11 +324,16 @@ Parse(name, src) / ParseTimeout(name, src, micros)
    │ everything else          → descend transparently
    └─────────────────────────────────────────────────────────┘
       │
-      ▼  statement-level ERROR/MISSING: outside every command with a
-         command_name, OR inside a command spanning a statement/pipeline
-         boundary (`\n`, `;`, `|`) ──▶ topProgram
+      ▼  statement-level ERROR/MISSING: whitespace-only recovery markers are
+         skipped (they carry nothing lowering could drop); otherwise, outside
+         every command with a command_name, OR inside a command spanning a
+         statement/pipeline boundary (`\n`, `;`, `|`) ──▶ topProgram
          ("a command could not be parsed from the source");
          a single-line in-command ERROR is repaired best-effort
+         EXCEPTION — the forward-slash operand tail (salvageableOperandTail,
+         e.g. `chmod 755 $Destination/pwsh`): the walker lowers the surviving
+         statement and degrades the un-bindable tail to an explicit ⊤ note;
+         the backslash tail (`$env:TEMP\abc`) stays a hard ⊤
       │
       ▼  Program  ──▶  Lower(p) == LowerWith(p, Options{Windows: GOOS=="windows"})
    Result{Style: StylePS}
@@ -362,6 +406,11 @@ A target string is classified by the PowerShell provider its prefix selects (an 
 - Alias resolution is order-aware: `resolve` consults the lowerer's alias state (`l.aliases`, fed by `applyAliasDecl` after each command and by the `Alias:` provider operations of `front/ps/aliasstate.go`) first, then `LookupAlias(name, nil)` (the built-in table). An alias only rewrites the calls that follow its declaration — a later `Set-Alias` never rewrites an earlier call. The walker's `Program.Aliases` collection is vestigial: it is never read during lowering.
 - The Registry provider reports `Persist` on every host; `Options.Windows` selects the host reading (drive-letter and provider resolution), never whether the write has an effect.
 - `Result.Style` is `"ps"`, so the composition layer can tell a PowerShell result from a bash one.
+- A reported location addresses the source the user wrote: when `normalizeSource` rewrote the source, `posMapper` maps every parsed position back onto the original bytes, and `Program.Source` stays the original text.
+- Every statement-level parse ERROR lowers to something conservative — a ⊤ program, the salvage with an explicit ⊤ for the tail, or a `KindTop` fragment — so a parse failure is never reported as a clean result.
+- A command name carrying the PowerShell external-executable suffix resolves through its stem: `curl.exe` is curl, and curl is the `Invoke-WebRequest` alias, so the official installers' `curl.exe` spelling reports the download it performs.
+- A member download/upload call (`DownloadFile`, `DownloadString`, `DownloadData`, `UploadFile`, `UploadString`, `DownloadStringTaskAsync`, `UploadData`, `OpenRead`, `OpenWrite`) on a receiver of unknown type states the transfer as its own `NetEgress(⊤)` (`KindNetEgress`) on top of the ⊤ the receiver degrades to — the transfer is the fact, the receiver is the uncertainty.
+- When a call resolves to a function defined in the script, the body stays opaque (ADR-0014) but its text is scanned, transitively over the known functions the text names (visited-set bounded), for download primitives (`Invoke-WebRequest`/`Invoke-RestMethod`, the .NET `WebClient` shapes, `curl`, `wget`, `Start-BitsTransfer`, `bitsadmin`); each primitive surfaces as a transitive `NetEgress(⊤)`. A function the script never calls is never scanned — the primitive may never run.
 - `Lower`/`LowerWith` mirror the binder's `Result` shape including its `Derivations` (but not `Resolution`/`Destructive`, which stay at their zero value on the PowerShell path) so the two compose uniformly and each contributes why-trace atoms.
 
 ## Configuration

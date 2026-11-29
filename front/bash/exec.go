@@ -2346,6 +2346,20 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 		if _, lit := literalOf(rest[0]); !lit {
 			e := it.markTopEffect("wrapper named through a variable")
 			it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: name, Loc: sourceLoc(fromMvdanPos(c.Pos()), it.prog.File)})
+			// The wrapper's name resolved through Σ to a known wrapper
+			// spelling, so its own elevation doctrine binds exactly as the
+			// literal spelling's does — dynamic `sudo` is PrivEsc (roadmap
+			// T0.4) — and the resolver seam is consulted for a synthetic
+			// wrapper invocation before the ⊤.
+			if wrapperSpecs[name] != nil {
+				dyn := &Command{
+					Pos:      fromMvdanPos(c.Pos()),
+					Name:     name,
+					NameWord: &Word{Value: name, Literal: true},
+					Wrappers: []*Wrapper{{Name: name}},
+				}
+				it.elevateWrappers(dyn, effStart)
+			}
 			it.setStatus(name)
 			it.stdout, it.stdoutKnown = "", false
 			return
@@ -2846,6 +2860,12 @@ func (it *interp) dispatch(name string, nameOK, nameQuoted bool, argv []string, 
 	// through `env` (`/usr/bin/env bash`) — so a path-qualified invocation is
 	// recognised like the bare spelling.
 	if sink := sinkName(name, argv); sink != "" {
+		// Statically-known stdin delivered to an interpreter — a heredoc body
+		// (`sh <<EOF … EOF`, roadmap T0.4) or an echo/printf pipe — is code
+		// the analysis CAN bound: walk it so its effects surface beside the
+		// sink's ⊤. Unknown stdin (curl | sh) never reaches this walk and
+		// stays the download cradle.
+		it.execKnownStdinBody()
 		e := it.markTopEffectFlow("code-execution sink "+strconv.Quote(sink), it.sinkFlowRole(cmd))
 		it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: sink, Loc: sourceLoc(cmd.Pos, it.prog.File)})
 		// A privilege wrapper over a sink (`sudo sh -c …`) still elevates:
@@ -4597,6 +4617,35 @@ func (it *interp) heredoc(w *syntax.Word) {
 // ===========================================================================
 // Command and process substitution
 // ===========================================================================
+
+// execKnownStdinBody walks the statically-known stdin text as a bash program.
+// The walk runs in a cloned state (like a command substitution's body): its
+// effects are recorded, and the interpreter's own stdin/stdout bookkeeping is
+// restored afterwards so the enclosing command's semantics are unchanged.
+func (it *interp) execKnownStdinBody() {
+	if !it.stdinKnown || strings.TrimSpace(it.stdin) == "" {
+		return
+	}
+	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err := parser.Parse(strings.NewReader(it.stdin), "<stdin>")
+	if err != nil || file == nil {
+		// A body the grammar rejects is content the analysis cannot bound;
+		// the sink's ⊤ already covers it soundly.
+		return
+	}
+	savedState := it.state
+	savedOut, savedKnown := it.stdout, it.stdoutKnown
+	savedTaint := it.stdoutTaint
+	savedStdin, savedStdinKnown, savedStdinFed := it.stdin, it.stdinKnown, it.stdinFed
+	savedCtl := it.ctl
+	it.state = it.state.Clone()
+	it.ctl = ctlNone
+	it.execStmts(file.Stmts)
+	it.state = savedState
+	it.stdout, it.stdoutKnown, it.stdoutTaint = savedOut, savedKnown, savedTaint
+	it.stdin, it.stdinKnown, it.stdinFed = savedStdin, savedStdinKnown, savedStdinFed
+	it.ctl = savedCtl
+}
 
 // captureSubst executes a command-substitution body in a subshell and returns
 // the stdout it folded to, together with whether that stdout is statically

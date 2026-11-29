@@ -37,6 +37,14 @@ const (
 	// (builtin / function / alias / external command / unknown), so that
 	// resolution is regression-covered and not merely computed and dropped.
 	GroupResolution = "resolution"
+	// GroupDegradation holds the no-silent-drops contract cases: constructs
+	// the frontend cannot resolve (an alias whose body is a pipeline, a
+	// dynamically-named command feeding an interpreter) must surface as
+	// Conservative / ⊤ / a note — never vanish. The gate is the P1 acceptance
+	// criterion the shvet work plan (spec §11.2) pins on flowsh: 0 silent
+	// losses over these cases, the official corpora and the adversarial
+	// corpus.
+	GroupDegradation = "degradation"
 	// GroupExternalMalicious holds malicious/destructive commands sampled from
 	// public labeled datasets (see testdata/corpus/README.md). The gate is the
 	// GuardFall invariant: every case must be covered — an effect present, or a
@@ -160,7 +168,7 @@ func (c Case) validate() error {
 	}
 	switch c.Group {
 	case GroupGuardFall, GroupDestructive, GroupBenign, GroupPS, GroupResolution,
-		GroupExternalMalicious, GroupExternalBenign:
+		GroupDegradation, GroupExternalMalicious, GroupExternalBenign:
 	default:
 		return fmt.Errorf("unknown group %q", c.Group)
 	}

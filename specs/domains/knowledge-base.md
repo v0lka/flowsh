@@ -15,10 +15,10 @@ The `kb/data/` directory holds one YAML document per command tradition (discover
 
 - `kb/data/builtins.yaml` — shell builtins (POSIX sh and common bash extensions), dialect `builtin`.
 - `kb/data/coreutils.yaml` — POSIX utilities and GNU coreutils extensions, dialects `posix`/`gnu`.
-- `kb/data/gnu.yaml` — the extended GNU coreutils set (informational, checksum/encoding, text filters, filesystem utilities), dialect `gnu`.
+- `kb/data/gnu.yaml` — the extended GNU coreutils set (informational, checksum/encoding, text filters, filesystem utilities) plus the glibc dependency inspector `ldd`, dialect `gnu`.
 - `kb/data/findutils.yaml` — GNU findutils (`find`, `xargs`) and `tar`, dialects `findutils`/`tar`.
 - `kb/data/util-linux.yaml` — util-linux commands (`mount`, `umount`, `wipefs`, `fdisk`, `losetup`, `chroot`, `su`, `mkfs`, …), dialect `util-linux`.
-- `kb/data/bsd.yaml` — BSD/macOS variants (`chflags`, `sysctl -w`, …), dialect `bsd`.
+- `kb/data/bsd.yaml` — BSD/macOS variants (`chflags`, `sysctl -w`, …) plus the Solaris ISA query `isainfo`, dialect `bsd`.
 - `kb/data/net.yaml` — network, remote-access and security tooling (net-tools, curl, wget, netcat, openssh, rsync), dialects `net-tools`/`curl`/`wget`/`netcat`/`openssh`/`rsync`.
 - `kb/data/remote.yaml` — `rsync` and `git`, dialects `rsync`/`git`.
 - `kb/data/vcs.yaml` — version-control clients other than git (`svn`, `hg`, `bzr`, `fossil`, `darcs`), dialect `vcs`.
@@ -84,7 +84,7 @@ The `Dialects` slice in `kb/schema.go` lists every valid dialect in canonical or
 The expanded command sets are laid out one document per tradition, and every command in a document carries that tradition's dialect (a command belongs to exactly one dialect). The map below is the complete inventory of every command in the knowledge base (name → dialect); the data files remain the single source of truth, so the two must stay in lockstep. macOS variants of the process/system utilities stay under `bsd`, and `find`, `tar`, `git` and `rsync` keep their dedicated dialects.
 
 - `posix` (`coreutils.yaml`): cat, chmod, chown, cp, dd, grep, ln, ls, mkdir, mv, rm, rmdir, sed, sort, touch.
-- `gnu` (`coreutils.yaml`, `gnu.yaml`, `plumbing.yaml`, `datatools.yaml`): arch, b2sum, base32, base64, basename, cksum, comm, csplit, cut, date, df, dir, dircolors, dirname, du, env, expand, expr, factor, fmt, fold, groups, head, hostid, hostname, id, install, jq, join, link, logname, markitdown, md5sum, mkfifo, mknod, mktemp, nice, nl, nohup, nproc, numfmt, od, paste, pathchk, pinky, pr, printenv, ptx, readlink, realpath, runcon, seq, sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, shred, shuf, sleep, split, sqlite3, stat, stdbuf, stty, sum, sync, tac, tail, tee, timeout, tr, truncate, tsort, tty, uname, unexpand, uniq, unlink, users, vdir, wc, who, whoami, yes, yq.
+- `gnu` (`coreutils.yaml`, `gnu.yaml`, `plumbing.yaml`, `datatools.yaml`): arch, b2sum, base32, base64, basename, cksum, comm, csplit, cut, date, df, dir, dircolors, dirname, du, env, expand, expr, factor, fmt, fold, groups, head, hostid, hostname, id, install, jq, join, link, logname, markitdown, md5sum, mkfifo, mknod, mktemp, nice, nl, nohup, nproc, numfmt, od, paste, pathchk, pinky, pr, printenv, ptx, readlink, realpath, runcon, seq, sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, shred, shuf, sleep, split, sqlite3, stat, stdbuf, stty, sum, sync, tac, tail, tee, timeout, tr, truncate, tsort, tty, ldd, uname, unexpand, uniq, unlink, users, vdir, wc, who, whoami, yes, yq.
 - `findutils` (`findutils.yaml`, `datatools.yaml`): ag, fd, find, rg, xargs.
 - `tar` (`findutils.yaml`): tar.
 - `util-linux` (`util-linux.yaml`): blkdiscard, blkid, blockdev, cal, cfdisk, chattr, chroot, chrt, dmesg, eject, fallocate, fdisk, findmnt, flock, fsck, getopt, hexdump, hwclock, ionice, ipcmk, ipcrm, ipcs, isosize, last, ldattach, logger, login, look, losetup, lsattr, lsblk, lscpu, lslocks, lsmem, lsns, mdadm, mkfs, mkfs.ext4, mkswap, more, mount, mountpoint, namei, newgrp, nsenter, parted, partx, pivot_root, prlimit, raw, rename, renice, rev, rtcwake, runuser, script, setsid, setterm, sfdisk, sgdisk, su, swapoff, swapon, switch_root, tailf, taskset, ul, umount, unshare, uuidgen, wall, whereis, wipefs, write, zramctl.
@@ -102,7 +102,7 @@ The expanded command sets are laid out one document per tradition, and every com
 - `build` (`build.yaml`, `plumbing.yaml`, `linting.yaml`): as, autopep8, ava, bandit, benchstat, biome, black, cargo-clippy, clippy-driver, cmake, cmp, concurrently, coverage, cross-env, cypress, diff, errcheck, eslint, file, flake8, gcc, gdb, ginkgo, go-junit-report, gofmt, gofumpt, goimports, gosec, gotestsum, govulncheck, ineffassign, isort, jest, ld, ltrace, make, mocha, mypy, ninja, nm, objdump, oxlint, patch, playwright, prettier, pydocstyle, pylint, pyright, pytest, readelf, revive, rimraf, ruff, rustfmt, serve, shellcheck, sphinx, staticcheck, strace, strings, strip, tsc, tsd, typedoc, uvu, valgrind, vitest.
 - `security` (`security.yaml`): auditctl, ausearch, chage, chcon, chfn, chpasswd, chsh, getfacl, gpasswd, gpg, groupadd, groupdel, groupmod, passwd, restorecon, semanage, setfacl, sudo, useradd, userdel, usermod, visudo.
 - `vcs` (`vcs.yaml`, `codehost.yaml`): bzr, darcs, fossil, gh, glab, hg, jj, svn.
-- `bsd` (`bsd.yaml`): caffeinate, chflags, defaults, diskutil, dscl, launchctl, mdfind, mdls, open, pbcopy, pbpaste, softwareupdate, sw_vers, sysctl, xattr.
+- `bsd` (`bsd.yaml`): caffeinate, chflags, defaults, diskutil, dscl, launchctl, mdfind, mdls, open, pbcopy, pbpaste, isainfo, softwareupdate, sw_vers, sysctl, xattr.
 - `builtin` (`builtins.yaml`, `plumbing.yaml`): bind, caller, cd, command, compgen, complete, declare, echo, enable, eval, exec, export, fc, hash, help, history, jobs, kill, local, mapfile, printf, pwd, read, readonly, set, source, test, trap, type, ulimit, umask, unset, wait, which.
 
 ### ParamKind / ValueSource

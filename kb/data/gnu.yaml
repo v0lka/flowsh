@@ -1317,3 +1317,38 @@ commands:
       - spec: STRING
         kind: positional
         effect: {kind: Stdio, mode: Direct, valueFrom: args}
+  # ldd (glibc) inspects an executable's shared-library dependencies: it
+  # opens the named binaries and the loader opens each listed library, so the
+  # operands read. Listing mode also runs the dynamic loader itself (the man
+  # page's warning about untrusted binaries), which the ProcSpawn row records.
+  # The version flags are inert. This entry resolves the dependency-check
+  # shape of the official installers (docker's get.docker.com), which the
+  # research corpus recorded as an unresolved command (shvet spec §12.1).
+  - name: ldd
+    dialect: gnu
+    params:
+      - spec: "--version"
+        kind: flag
+        effect: {kind: Stdio, mode: Direct, valueFrom: args}
+      - spec: "-V"
+        kind: flag
+        effect: {kind: Stdio, mode: Direct, valueFrom: args}
+      - spec: "-v"
+        kind: flag
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      - spec: "-u"
+        kind: flag
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      - spec: "-d"
+        kind: flag
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      - spec: "-r"
+        kind: flag
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      - spec: BINARY
+        kind: positional
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+        also:
+          - kind: ProcSpawn
+            mode: Direct
+            valueFrom: args

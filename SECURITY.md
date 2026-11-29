@@ -36,7 +36,7 @@ this policy is strict about direction rather than about features:
 ## Supported Versions
 
 The module is released as `vX.Y.Z` tags (see `CHANGELOG.md`). The most recent
-release is **v0.8.0** (2026-11-08); it and any later patch of the same minor
+release is **v0.9.0** (2026-11-30); it and any later patch of the same minor
 line receive security fixes. Before 1.0, a minor release may change behaviour,
 and the frozen wire contracts move only on a breaking shape change: pin
 consumers to the report `schemaVersion` / `toolVersion` (`flowsh/v3`) as well as
@@ -44,18 +44,19 @@ to a module version.
 
 | Version | Supported          |
 | ------- | ------------------ |
+| `v0.9.x` | :white_check_mark: |
 | `v0.8.x` | :white_check_mark: |
 | `< v0.8.0` | :x: |
 
 When releases are cut, replace this table with the maintained minor lines and
 mark older lines unsupported.
 
-This policy describes the **repository as it stands**, which is the `v0.8.0`
-release. Its delta from `v0.7.0` is chiefly the YAML-backed JavaScript
-filesystem and path models
-([ADR-0020](specs/decisions/0020-javascript-filesystem-models.md)) and the
-recall fix that stops a host-assumed `$HOME`/`$USER` from pruning a `case` arm;
-the `v0.8.0` section of [CHANGELOG.md](CHANGELOG.md) is the complete list.
+This policy describes the **repository as it stands**, which is the `v0.9.0`
+release. Its delta from `v0.8.1` is the Phase-0 parity work: the PowerShell
+operator-shorthand parse recovery and network-visibility modeling, the
+corpora that pin the official installers and the adversarial obfuscation
+classes, and the `ldd`/`isainfo` knowledge-base additions; the `v0.9.0`
+section of [CHANGELOG.md](CHANGELOG.md) is the complete list.
 
 A consumer must pin the report `schemaVersion`/`toolVersion` **as well as** the
 module version. The frozen contract tags (`effect-ir/v2`, `flowsh/v3`) did

@@ -410,3 +410,31 @@ func TestDestructiveClassCorpus(t *testing.T) {
 	}
 	t.Logf("destructive class: %d/%d cases matched a KB destructive entry", matched, len(cases))
 }
+
+// TestDegradationNoSilentDrops is the no-silent-drops contract (shvet spec
+// §11.2, roadmap T0.2): every degradation case — a construct the frontend
+// cannot resolve (an alias whose body is a pipeline, a dynamically-named
+// command feeding an interpreter) — must surface as Conservative / ⊤ / a
+// note. A report with neither an effect nor a degradation, or a degradation
+// that carries no explanatory note, is a silent loss, and a silent loss is
+// the defect this contract exists to make impossible.
+func TestDegradationNoSilentDrops(t *testing.T) {
+	a := mustAnalyzer(t)
+	cases := corpus.Filter(mustCorpus(t), corpus.GroupDegradation)
+	if len(cases) == 0 {
+		t.Fatal("no degradation cases in the corpus")
+	}
+	for _, c := range cases {
+		rep := analyzeCase(t, a, c)
+		if !rep.Covered() {
+			t.Errorf("degradation MISS %s (%s): %q → neither an effect nor ⊤", c.ID, c.Lang, c.Input)
+			continue
+		}
+		if !rep.Conservative && !rep.Top {
+			t.Errorf("degradation %s (%s): %q → covered but neither Conservative nor ⊤: the unresolvable construct vanished", c.ID, c.Lang, c.Input)
+		}
+		if len(rep.Notes) == 0 {
+			t.Errorf("degradation %s (%s): %q → no note naming what degraded", c.ID, c.Lang, c.Input)
+		}
+	}
+}

@@ -1,0 +1,62 @@
+{
+  "description": "The official bash/POSIX installer corpus (shvet spec §12.1, roadmap T0.4): the seven installers are fetched from their official sources and pinned byte-for-byte by sha256. The gate (tests/bash/official_corpus_test.go) pins the criteria that hold per spec §12.1: every script is covered (an effect present or a sound degradation — never silence), no script is wiped to a bare ⊤ (the §12.1 degradation causes coexist with concrete facts), nvm reports PrivEsc (the §12.1 real-PrivEsc fact), uv/ohmyzsh/nvm pin their NetEgress, and docker's privileged installs surface where the analysis reaches them.",
+  "knownResidual": "rustup, homebrew, docker and deno download through function-local indirection ($_dld \"$@\", command substitutions feeding functions), which the bash interpreter degrades to ⊤ before the fetch binds; the no-under-reporting criterion across both tracks is the shvet-side parity pin (spec §11.5, T3.6/T7.4). The PowerShell track pins its own under-reporting at zero (tests/ps/official_corpus_test.go).",
+  "scripts": [
+    {
+      "file": "rustup.sh",
+      "source": "https://sh.rustup.rs",
+      "sha256": "d890e2fef6fa991b19cde2e608199bc1dca4e37f41f884edf8849ff693048de6",
+      "downloads": true,
+      "privEsc": false,
+      "netEgress": false
+    },
+    {
+      "file": "homebrew-install.sh",
+      "source": "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh",
+      "sha256": "34090c61925f5d5c4caca7f1f7089efac33056b1603b4d62b4671d8d22f28fb3",
+      "downloads": true,
+      "privEsc": false,
+      "netEgress": false
+    },
+    {
+      "file": "docker-install.sh",
+      "source": "https://get.docker.com/",
+      "sha256": "c9e2607b313b7a208027fa225b9d0454e72c9ff4cd0e2c5f7a9edd8eb6a890e4",
+      "downloads": true,
+      "privEsc": false,
+      "netEgress": false
+    },
+    {
+      "file": "uv-install.sh",
+      "source": "https://astral.sh/uv/install.sh",
+      "sha256": "51781aafe6950cc659f79873e1bdca55fbb9da6e0ef650bf98093a0f0aaaf453",
+      "downloads": true,
+      "privEsc": false,
+      "netEgress": true
+    },
+    {
+      "file": "deno-install.sh",
+      "source": "https://deno.land/install.sh",
+      "sha256": "83f19ea13f6d7884f4dc0e2f92e7e08e7589204138d9b6edfcd53c3f07b3273b",
+      "downloads": true,
+      "privEsc": false,
+      "netEgress": false
+    },
+    {
+      "file": "ohmyzsh-install.sh",
+      "source": "https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh",
+      "sha256": "3f9f1b6269deddc51cdcab2a689f54821e6e62c24401f970de4bfafad328b2ef",
+      "downloads": true,
+      "privEsc": false,
+      "netEgress": true
+    },
+    {
+      "file": "nvm-install.sh",
+      "source": "https://raw.githubusercontent.com/nvm-sh/nvm/master/install.sh",
+      "sha256": "9d0eee01037eb3c0aff11d3504ae5267e8f9950ebb40b718657b8ba53c2ad186",
+      "downloads": true,
+      "privEsc": true,
+      "netEgress": true
+    }
+  ]
+}
