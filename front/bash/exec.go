@@ -4782,7 +4782,7 @@ func heredocOpener(line string) (delim string, stripTab bool) {
 			return line[j+1 : j+1+end], stripTab
 		}
 		end := j
-		for end < len(line) && strings.IndexRune(" \t;&|<>()", rune(line[end])) < 0 {
+		for end < len(line) && !strings.ContainsRune(" \t;&|<>()", rune(line[end])) {
 			end++
 		}
 		if end == j {
