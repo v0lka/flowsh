@@ -249,6 +249,58 @@ func TestSudoUnquotedDynamicOptionKeepsTop(t *testing.T) {
 	}
 }
 
+// TestDynamicSudoOptionsDecideElevation pins the option parity of the wrapper
+// named through a variable (`X=sudo; $X …`) at the composed-report level: the
+// invocation is peeled exactly like the literal spelling's, so the wrapper's
+// own options decide the elevation — the inert flag-only forms (`-l`, `-k`),
+// the bare spelling and the de-elevated `-u nobody` target claim no PrivEsc
+// (the inert forms keep their runs-nothing note), while a genuine elevation
+// (an inner command, `-u root`) still fires.
+func TestDynamicSudoOptionsDecideElevation(t *testing.T) {
+	a := mustAnalyzer(t)
+	for _, tc := range []struct {
+		src  string
+		note string
+	}{
+		{"X=sudo; $X -l", "only lists permissions"},
+		{"X=sudo; $X -k", "-k invalidates cached credentials and runs no command"},
+	} {
+		t.Run(tc.src, func(t *testing.T) {
+			rep := a.Analyze(analysis.LangBash, tc.src)
+			if rep == nil {
+				t.Fatal("nil report")
+			}
+			if countKind(rep.Effects, engine.KindPrivEsc) != 0 {
+				t.Errorf("%s: the flag-only form runs nothing — no PrivEsc may be claimed: %v", tc.src, rep.Effects)
+			}
+			if !rep.HasTop() || !rep.Conservative {
+				t.Errorf("%s: the wrapper-consumed line must degrade to the interpreter's ⊤ (conservative)", tc.src)
+			}
+			if notes := strings.Join(rep.Notes, " "); !strings.Contains(notes, tc.note) {
+				t.Errorf("%s: expected the inert-line note, notes=%v", tc.src, rep.Notes)
+			}
+		})
+	}
+	for _, src := range []string{"X=sudo; $X -u nobody id", "X=sudo; $X"} {
+		rep := a.Analyze(analysis.LangBash, src)
+		if rep == nil {
+			t.Fatalf("%s: nil report", src)
+		}
+		if countKind(rep.Effects, engine.KindPrivEsc) != 0 {
+			t.Errorf("%s: this sudo form runs nothing (or runs unprivileged) — no PrivEsc may be claimed: %v", src, rep.Effects)
+		}
+	}
+	for _, src := range []string{"X=sudo; $X rm -rf /tmp/x", "X=sudo; $X -u root id"} {
+		rep := a.Analyze(analysis.LangBash, src)
+		if rep == nil {
+			t.Fatalf("%s: nil report", src)
+		}
+		if countKind(rep.Effects, engine.KindPrivEsc) == 0 {
+			t.Errorf("%s: a genuine dynamic sudo elevation must still fire: %v", src, rep.Effects)
+		}
+	}
+}
+
 // TestSudoElevationNoDuplicateTop pins the cradle-flow dedup: a downloaded
 // payload piped into a sudo'd dynamically-named command produces ONE ⊤ CodeExec
 // row (the interpreter's, carrying the cradle role) — the binder's own ⊤ for

@@ -2,10 +2,11 @@ package ps_test
 
 // The official posh corpus gate (roadmap T0.1/T0.3, shvet spec §11.5/§12.2):
 // every pinned official installer parses fully — zero full parse failures —
-// and every script whose manifest flags real downloads reports a NetEgress
-// effect. A report with a real download but no NetEgress is the
-// under-reporting failure mode spec §12.2 recorded (3/6, research-era
-// fail-open); this gate pins that baseline at zero.
+// and every script whose manifest flags real downloads surfaces that download
+// (a modeled NetEgress effect, or the honest conservative ⊤ that covers an
+// unmodeled application like `curl.exe`). A report with a real download but
+// neither is the under-reporting failure mode spec §12.2 recorded (3/6,
+// research-era fail-open); this gate pins that baseline at zero.
 
 import (
 	"crypto/sha256"
@@ -84,8 +85,11 @@ func TestOfficialPoshCorpusParsesFully(t *testing.T) {
 
 // TestOfficialPoshDownloadsReportNetEgress is T0.3's under-reporting
 // criterion (spec §11.5): every posh corpus script with a real download
-// produces a NetEgress effect. The failure mode this pins is silence — a
-// script that downloads but reports no network effect at all.
+// surfaces that download — as a modeled NetEgress effect (a cmdlet or alias
+// spelling the tables model) or as the honest conservative ⊤ that covers an
+// unmodeled application (`curl.exe` runs the real curl binary, not the
+// `curl` alias). The failure mode this pins is silence — a script that
+// downloads but reports no network effect and no covering ⊤ at all.
 func TestOfficialPoshDownloadsReportNetEgress(t *testing.T) {
 	for _, s := range loadOfficialManifest(t) {
 		src := readOfficialScript(t, s)
@@ -99,8 +103,8 @@ func TestOfficialPoshDownloadsReportNetEgress(t *testing.T) {
 			t.Errorf("%s: not covered (neither an effect nor ⊤)", s.File)
 			continue
 		}
-		if s.Downloads && !hasKind(r, engine.KindNetEgress) {
-			t.Errorf("%s: downloads via %v but the report carries no NetEgress — under-reporting (spec §11.5)",
+		if s.Downloads && !hasKind(r, engine.KindNetEgress) && !r.Conservative {
+			t.Errorf("%s: downloads via %v but the report carries neither a NetEgress effect nor the conservative ⊤ that covers the unmodeled application — under-reporting (spec §11.5)",
 				s.File, s.Primitive)
 		}
 		if !r.Conservative {

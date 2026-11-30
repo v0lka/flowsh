@@ -123,6 +123,28 @@ func lowerWithBudget(p *Program, opts Options, budget int) (res *Result) {
 		l.step()
 		l.stmt(s)
 	}
+	// A tree that recovered from ERROR/MISSING nodes was lowered
+	// best-effort: however complete the surviving statements look, the
+	// source is syntactically incomplete and real PowerShell would refuse
+	// to run it. The report must never read as a clean result — the
+	// conservative flag stays set beside a ⊤ that covers what the
+	// incomplete script implies, with a note naming the recovered parse (a
+	// parse failure is never reported as a clean result).
+	if p.Errors {
+		hasTop := false
+		for _, e := range l.effects {
+			if e.Kind == engine.KindCodeExec && e.Target.IsTop() {
+				hasTop = true
+				break
+			}
+		}
+		if hasTop {
+			l.conservative = true
+			l.note("parse recovered from incomplete syntax; what the incomplete script implies is covered by the conservative report")
+		} else {
+			l.top("parse recovered from incomplete syntax")
+		}
+	}
 	l.finish(r)
 	return r
 }
@@ -705,6 +727,16 @@ type lowerer struct {
 	// a file of definitions): every later call then degrades to ⊤ rather than
 	// describing a built-in alias it may no longer be.
 	aliasStateUnknown bool
+	// primsCache memoizes, per function key, the download primitives of the
+	// function's reachable closure (downloadPrimitivesFor); bodyPrimsCache
+	// memoizes the primitives of one body's own text; refsCache memoizes,
+	// per function key, the defined functions its body names. Together they
+	// keep the body-text scan of an opaque-function call linear in the
+	// program regardless of how often the function is called, and all are
+	// per-lowering state: nothing survives the call.
+	primsCache     map[string][]string
+	bodyPrimsCache map[string][]string
+	refsCache      map[string][]string
 	// state is the abstract variable environment Σ: values the script
 	// assigns, consulted when a word references a variable so statically-known
 	// values can lower to concrete targets.
@@ -787,40 +819,99 @@ func canonicalCmdlet(name string) (string, bool) {
 	return c, ok
 }
 
-// resolve maps a command name to its canonical cmdlet spelling, following the
-// script's own aliases and then the built-in alias table. viaAlias reports
-// whether an alias was expanded.
-//
-// Resolution follows PowerShell's precedence alias > function > cmdlet: a
-// script-declared alias shadows a built-in alias and a cmdlet of the same name.
-// Only aliases declared *before* the current statement are consulted, so
-// resolution follows source order.
-func (l *lowerer) resolve(name string) (canonical string, viaAlias bool) {
-	// PowerShell invokes external executables with an explicit `.exe` suffix
-	// (`curl.exe`, the spelling deno's official installer uses); the stem is
-	// the command the alias and cmdlet tables model, so the suffix is
-	// stripped before every lookup. No table entry spells a `.exe` name.
-	if len(name) > 4 && strings.EqualFold(name[len(name)-4:], ".exe") {
-		return l.resolve(name[:len(name)-4])
+// opaqueShellFunc lowers a call that lands on a function defined in the
+// script: the body is opaque at the binding layer (ADR-0014), so the call is
+// a transitive ⊤. The body's TEXT is source the script author wrote: a
+// download primitive inside it is a network fact the walk cannot reach, and
+// dropping it would under-report the script (spec §11.5, roadmap T0.3), so it
+// surfaces as a transitive NetEgress. `display` is the spelling the report
+// names; `key` is the lowered spelling the Funcs/FuncBodies tables are keyed
+// by (they record the full spelling, `.exe` suffix included).
+func (l *lowerer) opaqueShellFunc(c *Command, display, key string) {
+	l.emitEff(topEffect(engine.ModeTransitive), atom(engine.AtomCommand, display, c.Pos))
+	l.conservative = true
+	l.note("⊤ shell function %s → CodeExec(⊤, transitively): body is opaque", display)
+	if prims := l.downloadPrimitivesFor(key); len(prims) > 0 {
+		e := effectOf(engine.KindNetEgress, engine.ScopeTop(), engine.ModeTransitive, true)
+		l.emitEff(e, atom(engine.AtomCommand, display, c.Pos))
+		l.note("⊤ shell function %s: body contains download primitives (%s) → NetEgress(⊤, transitively)",
+			display, strings.Join(prims, ", "))
 	}
+}
+
+// resolve maps a command name to its canonical cmdlet spelling. One spelling
+// resolves through PowerShell's namespaces in precedence order — the script's
+// own aliases, then the built-in alias table, then the cmdlet table — all by
+// exact name, exactly as about_Command_Precedence has it. There is no
+// `.exe` stem strip: real PowerShell resolves aliases, functions and cmdlets
+// by exact name only, so a suffix spelling is never a namespace entry —
+// `curl.exe` is not the `curl` alias (`Invoke-WebRequest`, itself removed in
+// PowerShell 6.2+) and `get-content.exe` is not the `Get-Content` cmdlet;
+// on Windows such a name PATH-resolves to an application (or, for a cmdlet
+// stem that names no application, fails with CommandNotFoundException and
+// runs nothing). Either way the namespaces cannot model it: the spelling
+// takes the unknown-external path — the honest `CodeExec(⊤)` with
+// `conservative` set, exactly the report the spelling had before the strip
+// existed — never a modeled program that would not run. Script state is not
+// consulted across spellings either way: a script alias declared FOR the
+// suffix spelling (`Set-Alias curl.exe Invoke-Expression`) resolves first —
+// it is an exact-name entry real PowerShell honors — and a script alias or
+// function declared for the stem (`Set-Alias curl Get-Content`,
+// `function curl`) does not run when the script invokes `curl.exe` —
+// PowerShell would look up the application. viaAlias reports whether an
+// alias was expanded. Only aliases declared *before* the current statement
+// are consulted, so resolution follows source order.
+func (l *lowerer) resolve(name string) (canonical string, viaAlias bool) {
+	if c, via, ok := l.resolveScriptSpelling(name); ok {
+		return c, via
+	}
+	return name, false
+}
+
+// resolveScriptSpelling resolves one spelling through every namespace: the
+// script's own aliases first (an alias shadows built-ins and cmdlets of the
+// same name), then the built-ins.
+func (l *lowerer) resolveScriptSpelling(name string) (canonical string, viaAlias bool, resolved bool) {
 	if l.aliases != nil {
 		if b, ok := l.aliases[strings.ToLower(name)]; ok && !b.unknown {
 			if c, ok := canonicalCmdlet(b.target); ok {
-				return c, true
+				return c, true, true
 			}
-			return b.target, true
+			return b.target, true, true
 		}
 	}
+	return l.resolveBuiltinSpelling(name)
+}
+
+// resolveBuiltinSpelling resolves through the built-in namespaces only: the
+// built-in alias table, then the cmdlet table — both by exact name, the way
+// real PowerShell resolves them. It serves the full-spelling fallback (a
+// spelling that no script alias claimed).
+func (l *lowerer) resolveBuiltinSpelling(name string) (canonical string, viaAlias bool, resolved bool) {
 	if target, ok := LookupAlias(name, nil); ok {
 		if c, ok := canonicalCmdlet(target); ok {
-			return c, true
+			return c, true, true
 		}
-		return target, true
+		return target, true, true
 	}
 	if c, ok := canonicalCmdlet(name); ok {
-		return c, false
+		return c, false, true
 	}
-	return name, false
+	return name, false, false
+}
+
+// nameIsAliased reports whether either alias namespace holds an entry for the
+// exact spelling — including an entry with unknown state, which the caller's
+// own ⊤ path will handle. PowerShell resolves aliases before functions, so a
+// function whose name an alias claims never runs under that spelling.
+func (l *lowerer) nameIsAliased(name string) bool {
+	if l.aliases != nil {
+		if _, ok := l.aliases[strings.ToLower(name)]; ok {
+			return true
+		}
+	}
+	_, ok := LookupAlias(name, nil)
+	return ok
 }
 
 func (l *lowerer) command(s *Stmt) {
@@ -876,20 +967,24 @@ func (l *lowerer) command(s *Stmt) {
 		l.redirs(c)
 		return
 	}
-	if l.prog != nil && l.prog.Funcs[strings.ToLower(canonical)] {
-		l.emitEff(topEffect(engine.ModeTransitive), atom(engine.AtomCommand, canonical, c.Pos))
-		l.conservative = true
-		l.note("⊤ shell function %s → CodeExec(⊤, transitively): body is opaque", canonical)
-		// The body is opaque, but its TEXT is source the script author wrote:
-		// a download primitive inside it is a network fact the walk cannot
-		// reach, and dropping it would under-report the script (spec §11.5,
-		// roadmap T0.3). It surfaces as a transitive NetEgress.
-		if prims := downloadPrimitivesInFuncs(strings.ToLower(canonical), l.prog.FuncBodies); len(prims) > 0 {
-			e := effectOf(engine.KindNetEgress, engine.ScopeTop(), engine.ModeTransitive, true)
-			l.emitEff(e, atom(engine.AtomCommand, canonical, c.Pos))
-			l.note("⊤ shell function %s: body contains download primitives (%s) → NetEgress(⊤, transitively)",
-				canonical, strings.Join(prims, ", "))
-		}
+	// The script's own function namespace is keyed by the exact spelling the
+	// walker recorded (`function curl.exe {…}` lands under `curl.exe`).
+	// PowerShell resolves one name through alias → function → cmdlet, and an
+	// alias expansion re-enters that order — `function get-content` runs for
+	// `gc` too, because the alias's target name resolves through functions
+	// before cmdlets (about_Command_Precedence). So the namespace is
+	// consulted under the invoked spelling, and under the alias- or
+	// cmdlet-expanded canonical — under the exact name only. An
+	// application-named suffix spelling (`curl.exe`) resolves to itself and
+	// binds no function (`curl.exe` runs the PATH application, not a
+	// function `curl` or `invoke-webrequest`).
+	if funcName := strings.ToLower(c.Name); l.prog != nil && l.prog.Funcs[funcName] && !l.nameIsAliased(c.Name) {
+		l.opaqueShellFunc(c, c.Name, funcName)
+		l.redirs(c)
+		return
+	}
+	if funcName := strings.ToLower(canonical); funcName != strings.ToLower(c.Name) && l.prog != nil && l.prog.Funcs[funcName] {
+		l.opaqueShellFunc(c, canonical, funcName)
 		l.redirs(c)
 		return
 	}
@@ -3284,44 +3379,160 @@ var downloadPrimitives = []string{
 	"wget",
 }
 
-// downloadPrimitivesInFuncs surfaces the download primitives reachable from a
-// called function: its own body text plus — transitively — the bodies of
-// known functions its text names, because a body that only calls another
-// defined function still runs that function's downloads. The closure is
-// bounded by the visited set and by the known-function map, so it is
-// deterministic and finite. Returns the primitives in list order.
-func downloadPrimitivesInFuncs(start string, bodies map[string]string) []string {
-	if len(bodies) == 0 {
+// downloadPrimitivesFor surfaces the download primitives reachable from a
+// called function: the union of the body primitives over every function
+// REACHABLE from it through the functions its text names (its own body
+// included) — a body that only calls another defined function still runs
+// that function's downloads. Returns the primitives in the fixed
+// downloadPrimitives order, deduplicated.
+//
+// The closure is defined extensionally rather than by value recursion: one
+// reachability walk collects the reachable set, and the memoized result is
+// complete by construction for every call order — a call cycle (A calls B,
+// B calls A) contributes both bodies to both closures instead of pruning a
+// member off a back edge. The work is memoized per function on the lowerer,
+// so a function called N times costs one walk and the total work across any
+// program is linear in the function-table text — the scan runs inside
+// lowering, outside both the parse clock and the step budget, and an
+// adversarial function table must not turn a call statement into a
+// quadratic (or per-call) scan. The walk order is deterministic (each body's
+// reference list is deterministic), so the report notes never flap. The cost
+// is one reachability walk per distinct called function over its closure —
+// quadratic in the function count only for a fully-connected call graph,
+// which the PS frontend's 64 KiB source bound caps in practice (a maximal
+// adversarial chain measured well under a second of lowering).
+func (l *lowerer) downloadPrimitivesFor(key string) []string {
+	if l.prog == nil || len(l.prog.FuncBodies) == 0 {
 		return nil
 	}
-	seen := make(map[string]bool, len(bodies))
-	inFound := make(map[string]bool, len(downloadPrimitives))
-	var found []string
-	var walk func(name string)
-	walk = func(name string) {
-		if seen[name] {
-			return
+	if l.primsCache == nil {
+		l.primsCache = map[string][]string{}
+	}
+	if prims, ok := l.primsCache[key]; ok {
+		return prims
+	}
+	set := make(map[string]bool, len(downloadPrimitives))
+	seen := map[string]bool{key: true}
+	work := []string{key}
+	for len(work) > 0 {
+		name := work[len(work)-1]
+		work = work[:len(work)-1]
+		for _, p := range l.bodyPrims(name) {
+			set[p] = true
 		}
-		seen[name] = true
-		body, ok := bodies[name]
-		if !ok {
-			return
-		}
-		lower := strings.ToLower(body)
-		for _, p := range downloadPrimitives {
-			if !inFound[p] && strings.Contains(lower, p) {
-				inFound[p] = true
-				found = append(found, p)
-			}
-		}
-		for other := range bodies {
-			if !seen[other] && containsWord(lower, other) {
-				walk(other)
+		for _, ref := range l.referencedFuncs(name) {
+			if !seen[ref] {
+				seen[ref] = true
+				work = append(work, ref)
 			}
 		}
 	}
-	walk(start)
-	return found
+	out := make([]string, 0, len(set))
+	for _, p := range downloadPrimitives {
+		if set[p] {
+			out = append(out, p)
+		}
+	}
+	l.primsCache[key] = out
+	return out
+}
+
+// bodyPrims returns the download primitives one function's own body text
+// names, in downloadPrimitives order — scanned once per body (memoized),
+// whatever the call pattern.
+func (l *lowerer) bodyPrims(key string) []string {
+	if l.bodyPrimsCache == nil {
+		l.bodyPrimsCache = map[string][]string{}
+	}
+	if prims, ok := l.bodyPrimsCache[key]; ok {
+		return prims
+	}
+	var prims []string
+	if body, ok := l.prog.FuncBodies[key]; ok {
+		lower := strings.ToLower(body)
+		for _, p := range downloadPrimitives {
+			// Anchored on word boundaries: the primitives are command
+			// spellings, so prose that merely contains them as a fragment
+			// (`$curl_handle`, a comment's "curly") must not state a
+			// download the body does not spell.
+			if containsWord(lower, p) {
+				prims = append(prims, p)
+			}
+		}
+	}
+	l.bodyPrimsCache[key] = prims
+	return prims
+}
+
+// referencedFuncs returns the defined functions one body names, cached per
+// body so each body is scanned once no matter how often its function is
+// called. Deterministic order — the tokenizable names in first-occurrence
+// order, then the names with characters outside the word set (the dot of
+// `curl.exe`) in sorted order, matched with the anchored scan — so the
+// closure walk never depends on Go's map iteration order and the report's
+// notes never flap between runs.
+func (l *lowerer) referencedFuncs(key string) []string {
+	if l.refsCache == nil {
+		l.refsCache = map[string][]string{}
+	}
+	if refs, ok := l.refsCache[key]; ok {
+		return refs
+	}
+	body, ok := l.prog.FuncBodies[key]
+	if !ok {
+		return nil
+	}
+	lower := strings.ToLower(body)
+	var refs []string
+	seen := map[string]bool{}
+	// One tokenizing pass: a name made of word bytes (letters, digits, dash,
+	// underscore) surfaces as a whole token exactly when the anchored scan
+	// would match it.
+	start := -1
+	for i := 0; i <= len(lower); i++ {
+		if i < len(lower) && isWordByte(lower[i]) {
+			if start == -1 {
+				start = i
+			}
+			continue
+		}
+		if start != -1 {
+			w := lower[start:i]
+			if _, isFunc := l.prog.FuncBodies[w]; isFunc && !seen[w] {
+				seen[w] = true
+				refs = append(refs, w)
+			}
+			start = -1
+		}
+	}
+	// Names with non-word bytes never surface as tokens; they are rare (a
+	// dotted spelling), so the anchored scan over the sorted name list stays
+	// negligible while keeping their closure edges exact.
+	var dotted []string
+	for name := range l.prog.FuncBodies {
+		if !isTokenizable(name) {
+			dotted = append(dotted, name)
+		}
+	}
+	sort.Strings(dotted)
+	for _, name := range dotted {
+		if !seen[name] && containsWord(lower, name) {
+			refs = append(refs, name)
+		}
+	}
+	l.refsCache[key] = refs
+	return refs
+}
+
+// isTokenizable reports whether a name can surface as a whole token of the
+// word-byte alphabet the body scan splits on.
+func isTokenizable(name string) bool {
+	for i := 0; i < len(name); i++ {
+		if !isWordByte(name[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // containsWord reports whether s contains w delimited by non-word bytes.

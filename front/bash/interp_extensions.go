@@ -300,6 +300,55 @@ func (it *interp) payloadCommand(text string, literal bool, pos Pos, strip strin
 	it.execPayloadProgram(text, pos)
 }
 
+// payloadProcessScope snapshots the process-lifetime descriptor and process
+// bookkeeping — the tables a bare `exec` binds (`fdFile`, `fdDest`,
+// `socketFD`) and a coproc records (`coprocs`) — and installs shallow copies
+// for a walked payload body, returning the restore. The body runs in its own
+// interpreter process in real bash: it inherits the enclosing bindings, but
+// its own die with it. Without the copies, a descriptor the body binds
+// (`exec 3</tmp/tls.key`) leaked into the enclosing interpreter's tables and
+// the enclosing `/dev/fd/3` spelling resolved to the file the body opened —
+// a concrete fact (and, paired with an egress, a Critical exfiltration
+// finding) the real invocation cannot produce.
+func (it *interp) payloadProcessScope() func() {
+	savedFDFile, savedFDDest := it.fdFile, it.fdDest
+	savedSocketFD, savedCoprocs := it.socketFD, it.coprocs
+	if savedFDFile != nil {
+		c := make(map[string]string, len(savedFDFile))
+		for k, v := range savedFDFile {
+			c[k] = v
+		}
+		it.fdFile = c
+	}
+	if savedFDDest != nil {
+		c := make(map[string]fdDestination, len(savedFDDest))
+		for k, v := range savedFDDest {
+			c[k] = v
+		}
+		it.fdDest = c
+	}
+	if savedSocketFD != nil {
+		c := make(map[string]string, len(savedSocketFD))
+		for k, v := range savedSocketFD {
+			c[k] = v
+		}
+		it.socketFD = c
+	}
+	if savedCoprocs != nil {
+		c := make(map[string][]int, len(savedCoprocs))
+		for k, v := range savedCoprocs {
+			cp := make([]int, len(v))
+			copy(cp, v)
+			c[k] = cp
+		}
+		it.coprocs = c
+	}
+	return func() {
+		it.fdFile, it.fdDest = savedFDFile, savedFDDest
+		it.socketFD, it.coprocs = savedSocketFD, savedCoprocs
+	}
+}
+
 // execPayloadProgram parses text as a bash program and executes its
 // statements in a copy of Σ, so the effects of a command the program runs
 // from an operand (mapfile -C, sed's `e`, tcpdump -z, …) are reported as the
@@ -311,6 +360,15 @@ func (it *interp) execPayloadProgram(text string, pos Pos) {
 	}
 	if it.payloadDepth >= maxPayloadDepth {
 		e := it.markTopEffect("command operand nesting too deep")
+		it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: text, Loc: sourceLoc(pos, it.prog.File)})
+		return
+	}
+	if nestingTooDeep(text) {
+		// The operand's text came from expansions, so it can nest far deeper
+		// than the literal source the main parse's depth guard measured;
+		// beyond the cap the parser's recursion is not survivable. Degrades
+		// to ⊤ like any other unanalyzable operand text.
+		e := it.markTopEffect("command operand nests deeper than the analysis bound")
 		it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: text, Loc: sourceLoc(pos, it.prog.File)})
 		return
 	}
@@ -326,6 +384,10 @@ func (it *interp) execPayloadProgram(text string, pos Pos) {
 	savedOut, savedKnown, savedTaint := it.stdout, it.stdoutKnown, it.stdoutTaint
 	it.state = it.state.Clone()
 	it.ctl = ctlNone
+	// The payload runs in its own process: descriptor bindings it makes die
+	// with it (payloadProcessScope).
+	restoreProc := it.payloadProcessScope()
+	defer restoreProc()
 	it.payloadDepth++
 	for _, s := range file.Stmts {
 		if it.ctl != ctlNone {

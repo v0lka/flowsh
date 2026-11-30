@@ -37,7 +37,11 @@ import (
 //     fails to parse for a different, grammar-level reason (the `foreach`
 //     keyword lexes as the statement keyword even in member position) and is
 //     intentionally left alone — a source using it degrades to ⊤ loudly, per
-//     the degradation-not-drop contract.
+//     the degradation-not-drop contract. The same contract covers the pass's
+//     one known residual: a `.Where{` nested INSIDE a matched block is copied
+//     verbatim with the block and never revisited, so such a source degrades
+//     to a loud ⊤ rather than being fully recovered (nested operator
+//     shorthand is vanishingly rare in real scripts).
 //
 // Every insertion is a single character, so the pass records enough to map a
 // parsed position back onto the original source bytes (posMapper.orig): the
@@ -49,6 +53,13 @@ import (
 type srcInsert struct {
 	at int
 }
+
+// Lexing approximation, accepted deliberately: `#` opens a line comment in
+// every code-state position, while PowerShell's argument mode treats a
+// mid-token `#` (`echo a#b`, a URL fragment) as text. The approximation can
+// therefore mark payload bytes as comment, and both divergence directions
+// are sound — a missed rewrite parses as before and degrades loudly to ⊤,
+// and a rewrite of true payload text inserts only inert parentheses.
 
 // posMapper maps positions in the rewritten (normalized) source back onto the
 // original source. nil means the source was not rewritten and parsed
@@ -125,16 +136,37 @@ func statesOf(src string) []uint8 {
 				i++
 			case c == '#':
 				cur = stLineComment
-			case c == '@' && i+1 < len(src) && (src[i+1] == '\'' || src[i+1] == '"') &&
-				i+2 < len(src) && src[i+2] == '\n':
+			case c == '@' && i+1 < len(src) && (src[i+1] == '\'' || src[i+1] == '"'):
+				// The opener's quote must be followed by a newline: LF or
+				// CRLF — the terminators a script checked out on Windows
+				// carries, which is the platform whose installers this pass
+				// exists for. A CRLF opener the pass failed to recognize
+				// would leave the payload lexed as ordinary quote text and
+				// both hide a later real shorthand and corrupt the brace
+				// count across it.
+				end := i + 2
+				if end < len(src) && src[end] == '\r' {
+					end++
+				}
+				if end >= len(src) || src[end] != '\n' {
+					// `@` followed by a quote with no newline: not a
+					// here-string opener; the quote lexes as before.
+					if src[i+1] == '\'' {
+						cur = stSingle
+					} else {
+						cur = stDouble
+					}
+					break
+				}
 				if src[i+1] == '\'' {
 					cur = stHereSingle
 				} else {
 					cur = stHereDouble
 				}
-				st[i+1] = cur
-				st[i+2] = cur
-				i += 2
+				for k := i + 1; k <= end; k++ {
+					st[k] = cur
+				}
+				i = end
 			}
 		case stSingle:
 			// PowerShell doubles an embedded quote to escape it.
@@ -201,21 +233,27 @@ func memberPrev(prev byte) bool {
 	return false
 }
 
-// operatorShorthandAt reports whether src[i:] begins the `.Where{`/`.ForEach{`
+// operatorShorthandAt reports whether src[i:] begins the `.Where{`
 // shorthand at a code-state dot: `.` + the member name (case-insensitive) +
 // optional blanks + `{`, all in code state. It returns the length of the
 // member name and the offset of the opening brace.
 func operatorShorthandAt(src string, st []uint8, i int) (nameLen, braceAt int, ok bool) {
-	if st[i] != stCode || i == 0 || !memberPrev(src[i-1]) {
+	// The dot itself is part of the pattern: without this check a source that
+	// contains `.where` anywhere would also rewrite look-alike contexts such
+	// as `x9where{ … }`, where `where` is the tail of an identifier, not a
+	// member hanging off an expression.
+	if i == 0 || src[i] != '.' || st[i] != stCode || !memberPrev(src[i-1]) {
 		return 0, 0, false
 	}
-	rest := strings.ToLower(src[i+1:])
-	if !strings.HasPrefix(rest, "where") {
-		return 0, 0, false
-	}
-	name := "where"
+	const name = "where"
+	// The member name is compared in place: lowering the rest of the source
+	// for every candidate dot is quadratic on candidate-dense input, and the
+	// scan runs before the parse clock is armed.
 	nameEnd := i + 1 + len(name)
-	if nameEnd-1 >= len(st) || st[nameEnd-1] != stCode {
+	if nameEnd > len(src) || !strings.EqualFold(src[i+1:nameEnd], name) {
+		return 0, 0, false
+	}
+	if st[nameEnd-1] != stCode {
 		return 0, 0, false
 	}
 	k := nameEnd
@@ -231,6 +269,22 @@ func operatorShorthandAt(src string, st []uint8, i int) (nameLen, braceAt int, o
 	return len(name), k, true
 }
 
+// containsDotWhereFold reports whether src contains `.where`, comparing
+// ASCII case-insensitively, without folding a copy of the whole source: the
+// gate runs once per parse, ahead of the parse clock, and an allocation per
+// parse would tax every source for a pattern most do not carry.
+func containsDotWhereFold(src string) bool {
+	for i := 0; i+6 <= len(src); i++ {
+		if src[i] != '.' {
+			continue
+		}
+		if strings.EqualFold(src[i:i+6], ".where") {
+			return true
+		}
+	}
+	return false
+}
+
 // normalizeSource rewrites the `.Where{ … }` operator shorthand into the
 // equivalent call form (see the section comment above). The `.ForEach{ … }`
 // shorthand is deliberately NOT rewritten: the `foreach` keyword lexes as the
@@ -242,8 +296,7 @@ func operatorShorthandAt(src string, st []uint8, i int) (nameLen, braceAt int, o
 // mapper that maps parsed positions back onto the original bytes; an
 // unaffected source comes back byte-for-byte unchanged with a nil mapper.
 func normalizeSource(src string) (string, *posMapper) {
-	lower := strings.ToLower(src)
-	if !strings.Contains(lower, ".where") {
+	if !containsDotWhereFold(src) {
 		return src, nil
 	}
 	st := statesOf(src)
@@ -261,6 +314,17 @@ func normalizeSource(src string) (string, *posMapper) {
 		}
 	}
 	rewritten := false
+	// work bounds the cumulative brace-scan length across matches: a shape
+	// that oscillates around the nesting bound can leave every match's scan
+	// to run to the end of the source without progress, making the pass
+	// super-linear even though each individual scan is bounded. Beyond the
+	// cap the pass abandons the rewrite entirely — the grammar sees the
+	// original source and any real shorthand in it degrades loudly to ⊤, the
+	// sound direction — instead of amplifying the scan. The cap is generous:
+	// an honest source's blocks are disjoint, so its cumulative work is at
+	// most the source length.
+	work := 0
+	maxWork := 2 * len(src)
 	for i := 0; i < len(src); i++ {
 		nameLen, braceAt, ok := operatorShorthandAt(src, st, i)
 		if !ok {
@@ -292,6 +356,9 @@ func normalizeSource(src string) (string, *posMapper) {
 			// report the truncation as before.
 			b.WriteByte(src[i])
 			continue
+		}
+		if work += closeAt - i; work > maxWork {
+			return src, nil
 		}
 		// `.` + member name, then the synthesized `(` before the `{`.
 		b.WriteString(src[i : i+1+nameLen])

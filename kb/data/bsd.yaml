@@ -495,17 +495,18 @@ commands:
       - spec: PATH
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
-  # isainfo (Solaris) reports the instruction-set architecture: a pure
-  # query whose every form prints to standard output. This entry resolves the
-  # Solaris platform-check shape of the official installers (rustup), which
-  # the research corpus recorded as an unresolved command (shvet spec §12.1).
+  # isainfo (Solaris) describes the instruction set architectures the
+  # running system supports: a pure query whose every form prints to
+  # standard output. The flag set is the Oracle man page's synopsis
+  # (`isainfo [ [-v] [-b | -n | -k] | [-x]]` — only -b, -k, -n, -v, -x)
+  # — no other spellings exist, so an unknown flag degrades loudly rather
+  # than binding a fabricated fact. This entry resolves the Solaris
+  # platform-check shape of the official installers (rustup), which the
+  # research corpus recorded as an unresolved command (shvet spec §12.1).
   - name: isainfo
     dialect: bsd
     params:
       - spec: "-b"
-        kind: flag
-        effect: {kind: Stdio, mode: Direct, valueFrom: args}
-      - spec: "-v"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}
       - spec: "-n"
@@ -514,12 +515,9 @@ commands:
       - spec: "-k"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}
-      - spec: "-p"
+      - spec: "-v"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}
-      - spec: "-u"
-        kind: option
-        effect: {kind: Stdio, mode: Direct, valueFrom: flagValue}
-      - spec: ISA
-        kind: positional
+      - spec: "-x"
+        kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}

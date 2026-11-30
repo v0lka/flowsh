@@ -244,3 +244,28 @@ func TestCodeHostCommentMatchesData(t *testing.T) {
 		}
 	}
 }
+
+// TestIsainfoSynopsisFlags pins the isainfo correction: the row declares
+// exactly the Oracle Solaris 10 man page's synopsis flags (-b, -k, -n, -v,
+// -x), so a spelling whose flags all sit outside it binds no fabricated
+// Stdio fact — the unknown-flag note names the flags loudly instead — while
+// every documented spelling keeps its pure-query Stdio fact.
+func TestIsainfoSynopsisFlags(t *testing.T) {
+	b := newBinder(t)
+	for _, src := range []string{"isainfo -B -N", "isainfo -e", "isainfo -N"} {
+		res := bindSrc(t, b, src)
+		if hasKindT(res, engine.KindStdio) {
+			t.Errorf("%q: no such isainfo spelling — no Stdio fact may be bound: %v", src, res.Effects)
+		}
+	}
+	res := bindSrc(t, b, "isainfo -B -N")
+	if !strings.Contains(strings.Join(res.Notes, " "), "unrecognized flag") {
+		t.Errorf("the flags outside the synopsis must degrade loudly: notes=%v", res.Notes)
+	}
+	for _, src := range []string{"isainfo -b", "isainfo -k", "isainfo -n", "isainfo -v", "isainfo -x"} {
+		res := bindSrc(t, b, src)
+		if !hasKindT(res, engine.KindStdio) {
+			t.Errorf("%q: the synopsis spelling must keep its Stdio fact: %v", src, res.Effects)
+		}
+	}
+}

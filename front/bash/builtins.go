@@ -92,6 +92,92 @@ func envSink(argv []string) string {
 	return ""
 }
 
+// interpreterArgs returns the interpreter's own arguments within a
+// path-qualified `env` invocation's argv: everything after the operand that
+// names the sink (env's options and NAME=value assignments precede it — the
+// same scan envSink runs, and envSink has already decided that operand is
+// the sink). Callers use it so a predicate over the interpreter's arguments
+// does not read the interpreter operand itself as a script operand.
+func interpreterArgs(argv []string) []string {
+	for i, a := range argv {
+		if a == "--" || strings.HasPrefix(a, "-") || strings.ContainsRune(a, '=') {
+			continue
+		}
+		return argv[i+1:]
+	}
+	return nil
+}
+
+// stdinIsProgram reports whether an invocation of the sink `base` with these
+// arguments reads its PROGRAM from standard input — the contract the
+// statically-known-stdin walk implements. An interpreter invoked with its
+// program elsewhere (`sh -c CMD`, `python script.py`, `awk 'prog'`) reads
+// stdin as DATA for that program, and walking those bytes as code would
+// fabricate the phantom program's effects on a report whose concrete facts
+// must be real. The predicate errs toward false: skipping the walk loses only
+// the walk's precision addition — the sink's ⊤ covers the stdin bytes either
+// way — while a wrong true would report facts the invocation cannot have.
+func stdinIsProgram(base string, argv []string) bool {
+	switch base {
+	case "docker", "podman":
+		// stdin goes to the containerized process, whose program the argv
+		// does not spell; the walk cannot bound it.
+		return false
+	case "awk", "gawk", "mawk", "nawk":
+		// The awk program is its first operand by definition; stdin is data.
+		return false
+	case "sh", "bash", "dash", "ash", "zsh", "ksh", "ksh93":
+		// The shell reads its script from stdin only when the invocation
+		// supplies no program another way: no `-c` spelling (standalone or
+		// combined, `-ec`), no script operand, and no spelling that parses
+		// but never executes — `-n` (noexec, the POSIX/b bash/dash/zsh/ksh
+		// parse-only run), `-D` (bash's dump-strings) and `--help` (usage
+		// on stdout, then exit) read stdin without executing a word of it;
+		// the long `--version` spelling is the same print-and-exit class,
+		// while the short `-v` is verbose and executes, so it must keep
+		// walking. A flag is scanned for the letters; over-skipping a flag
+		// that merely contains one is the safe direction (`--noprofile`
+		// skips a walk that would have run — the sink's ⊤ covers the stdin
+		// bytes either way). The csh/tcsh and fish shells are deliberately
+		// absent from this list: their stdin program is not sh source —
+		// csh and fish syntax differ enough that walking the bytes as bash
+		// fabricates facts the real program cannot produce (fish's `set`
+		// builtin spawns nothing) — so they take the same conservative
+		// skip as the non-shell interpreters below.
+		trailing := false
+		for _, a := range argv {
+			if trailing {
+				return false // everything after `--` is a script operand
+			}
+			if a == "--" {
+				trailing = true
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				if a == "--version" || strings.ContainsRune(a, 'c') || strings.ContainsRune(a, 'n') || strings.ContainsRune(a, 'D') || strings.ContainsRune(a, 'h') {
+					return false
+				}
+				continue
+			}
+			return false // a script operand
+		}
+		return true
+	default:
+		// python, node, deno, bun, perl, ruby, php, lua, tclsh, osascript:
+		// the interpreter reads stdin as its program only in the bare
+		// spelling or with an explicit `-` operand; any code flag (`-c`,
+		// `-e`), module flag or script operand makes stdin data. But the
+		// program it reads is not shell source, and the walk below is a
+		// bash walk: parsing those bytes as shell would fabricate effects
+		// the real invocation cannot have (`python3 - <<EOF … EOF` dies on
+		// the first shell line instead of writing anything). The sink's own
+		// ⊤ already covers the program bytes the frontend cannot bound, so
+		// the walk stays a shell-sink precision addition and never a
+		// cross-language guess.
+		return false
+	}
+}
+
 // codeExecBuiltins execute shell source supplied as an argument or read from a
 // file, so — like a sink — their effects cannot be bounded statically. `trap`
 // runs its ACTION (arbitrary code) when the signal fires, so it is included

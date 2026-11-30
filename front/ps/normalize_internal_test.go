@@ -70,6 +70,7 @@ func TestNormalizeSkipsStringsAndComments(t *testing.T) {
 		{"line comment", "# the .Where{ form is shorthand\nGet-Content f\n"},
 		{"block comment", "<# .ForEach{ x } #>\nGet-Content f\n"},
 		{"here-string", "$h = @'\n.Where{ inside }\n'@\n"},
+		{"CRLF here-string", "$h = @'\r\n.Where{ inside }\r\n'@\r\n"},
 	} {
 		got, m := normalizeSource(tc.src)
 		if got != tc.src {
@@ -78,6 +79,50 @@ func TestNormalizeSkipsStringsAndComments(t *testing.T) {
 		if m != nil {
 			t.Errorf("%s: expected no mapper for an unrewritten source", tc.name)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// the member pattern is anchored on the dot: an identifier whose name merely
+// ends in "where" is not a member access, even when a real `.Where{` appears
+// elsewhere in the same source
+// ---------------------------------------------------------------------------
+
+func TestNormalizeNeverRewritesNonDotLookalikes(t *testing.T) {
+	for _, tc := range []struct{ name, src, want string }{
+		{"identifier tail, no real shorthand", "x9where{ 1 }\n", "x9where{ 1 }\n"},
+		{"underscore tail, no real shorthand", "foo_where{ Get-Content f }\n", "foo_where{ Get-Content f }\n"},
+		// the corruption case: the scan only runs when a real `.where` exists,
+		// and it must rewrite that one and still not touch the look-alike
+		{"identifier tail beside a real shorthand",
+			"$xs.Where{ $_ }\nx9where{ 1 }\n",
+			"$xs.Where({ $_ })\nx9where{ 1 }\n"},
+		{"underscore tail beside a real shorthand",
+			"$xs.Where{ $_ }\nfoo_where{ x }\n",
+			"$xs.Where({ $_ })\nfoo_where{ x }\n"},
+	} {
+		got, _ := normalizeSource(tc.src)
+		if got != tc.want {
+			t.Errorf("%s: normalizeSource\n = %q\nwant %q: a non-member `where` tail is not a shorthand", tc.name, got, tc.want)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// a CRLF script recovers the shorthand exactly like an LF one: the here-string
+// opener is recognized across the CRLF terminator, so payload is never lexed
+// as code and a real shorthand after the block is still rewritten
+// ---------------------------------------------------------------------------
+
+func TestNormalizeCRLFScript(t *testing.T) {
+	src := "$h = @'\r\nit's payload\r\n'@\r\n$n = $xs.Where{ $_ }\r\n"
+	got, m := normalizeSource(src)
+	want := "$h = @'\r\nit's payload\r\n'@\r\n$n = $xs.Where({ $_ })\r\n"
+	if got != want {
+		t.Errorf("normalizeSource (CRLF script)\n = %q\nwant %q", got, want)
+	}
+	if m == nil || len(m.inserts) == 0 {
+		t.Errorf("CRLF script: expected insertion records for the rewritten source")
 	}
 }
 

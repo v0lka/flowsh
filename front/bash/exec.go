@@ -2342,7 +2342,7 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 	// bind the payload as if the wrapper's row were the whole command — which
 	// let `command` swallow it as a pure builtin and `env` bind it as a bare
 	// ProcSpawn — degrade the invocation to ⊤ (Finding 17).
-	if nameOK && len(wrappers) == 0 && (wrapperSpecs[name] != nil || commandStringWrappers[name]) {
+	if nameOK && len(wrappers) == 0 && (wrapperSpecs[wrapperName(name)] != nil || commandStringWrappers[wrapperName(name)]) {
 		if _, lit := literalOf(rest[0]); !lit {
 			e := it.markTopEffect("wrapper named through a variable")
 			it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: name, Loc: sourceLoc(fromMvdanPos(c.Pos()), it.prog.File)})
@@ -2350,13 +2350,39 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 			// spelling, so its own elevation doctrine binds exactly as the
 			// literal spelling's does — dynamic `sudo` is PrivEsc (roadmap
 			// T0.4) — and the resolver seam is consulted for a synthetic
-			// wrapper invocation before the ⊤.
-			if wrapperSpecs[name] != nil {
-				dyn := &Command{
-					Pos:      fromMvdanPos(c.Pos()),
-					Name:     name,
-					NameWord: &Word{Value: name, Literal: true},
-					Wrappers: []*Wrapper{{Name: name}},
+			// wrapper invocation before the ⊤. The peel the variable hid
+			// runs here: the invocation is reconstructed with the resolved
+			// name as a literal head word and unwrapped, so the wrapper's
+			// own option words reach the elevation doctrine exactly as the
+			// literal spelling's do — `X=sudo; $X -l` is the same inert
+			// list form as `sudo -l` and `X=sudo; $X -u nobody cat`
+			// de-elevates the same way — instead of every dynamic spelling
+			// reading as a bare privileged invocation. The guard compares
+			// the table key the peel itself reduces to: a path-qualified or
+			// escaped resolved name (`X=/usr/bin/sudo`) names the same
+			// wrapper as the bare spelling (Finding 11). One shape stays
+			// coarse by construction: options packed inside the variable's
+			// value (`X='sudo -u nobody'; $X …`) are argv words of the
+			// expansion, not words of the invocation, so the consult sees a
+			// bare `sudo` and may over-report the elevation — the safe
+			// direction (the statement's ⊤ stands either way).
+			if wrapperSpecs[wrapperName(name)] != nil {
+				dynWords := make([]*syntax.Word, 0, len(rest))
+				dynWords = append(dynWords, litWord(name, rest[0].Pos()))
+				dynWords = append(dynWords, rest[1:]...)
+				dw, _, dstart := it.norm.unwrap(dynWords)
+				dyn := &Command{Pos: fromMvdanPos(c.Pos()), Wrappers: dw}
+				if dstart < len(dynWords) {
+					// A command word survives the peel: the line does name
+					// something to execute, so the elevation consult must
+					// see it present (`X=sudo; $X cat` elevates exactly
+					// like `sudo cat`). Without a surviving command word
+					// (`$X` bare, `$X -l`) NamePresent stays false and the
+					// binder's inert-line doctrine decides — a line that
+					// names nothing to execute claims no elevation, like
+					// the literal spelling's.
+					dyn.Name = name
+					dyn.NameWord = &Word{Value: name, Literal: true}
 				}
 				it.elevateWrappers(dyn, effStart)
 			}
@@ -2860,12 +2886,35 @@ func (it *interp) dispatch(name string, nameOK, nameQuoted bool, argv []string, 
 	// through `env` (`/usr/bin/env bash`) — so a path-qualified invocation is
 	// recognised like the bare spelling.
 	if sink := sinkName(name, argv); sink != "" {
-		// Statically-known stdin delivered to an interpreter — a heredoc body
+		// Statically-known stdin delivered to a shell sink — a heredoc body
 		// (`sh <<EOF … EOF`, roadmap T0.4) or an echo/printf pipe — is code
 		// the analysis CAN bound: walk it so its effects surface beside the
-		// sink's ⊤. Unknown stdin (curl | sh) never reaches this walk and
-		// stays the download cradle.
-		it.execKnownStdinBody()
+		// sink's ⊤. Only when the invocation actually reads its program from
+		// stdin, though: `printf x | bash -c cat` feeds `cat` data, never
+		// code, and walking the bytes would fabricate the phantom program's
+		// effects on a report that must stay precise about its concrete
+		// facts. A non-shell interpreter (`python3 -`) reads its program from
+		// stdin too, but that program is not shell source — stdinIsProgram
+		// keeps the walk off those spellings, and the sink's ⊤ covers the
+		// bytes. Unknown stdin (curl | sh) never reaches this walk and stays
+		// the download cradle.
+		sinkArgv := argv
+		if commandBase(name) == "env" {
+			// The path-qualified `env` spelling's argv still carries env's
+			// own options, assignments and the interpreter operand; without
+			// peeling them the predicate would read the interpreter as a
+			// script operand and over-skip `env bash <<EOF`.
+			sinkArgv = interpreterArgs(argv)
+		}
+		// An xargs-delivered payload never reads its program from stdin: real
+		// xargs places the input items on the payload operands, never as the
+		// program text, so walking them as a program fabricated the phantom
+		// program effects for a command that executes nothing (real sh opens
+		// a script literally named by the first item). The sink top covers
+		// the items either way.
+		if stdinIsProgram(sink, sinkArgv) && !hasXargsWrapper(cmd.Wrappers) {
+			it.execKnownStdinBody()
+		}
 		e := it.markTopEffectFlow("code-execution sink "+strconv.Quote(sink), it.sinkFlowRole(cmd))
 		it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: sink, Loc: sourceLoc(cmd.Pos, it.prog.File)})
 		// A privilege wrapper over a sink (`sudo sh -c …`) still elevates:
@@ -4626,12 +4675,50 @@ func (it *interp) execKnownStdinBody() {
 	if !it.stdinKnown || strings.TrimSpace(it.stdin) == "" {
 		return
 	}
+	if it.payloadDepth >= maxPayloadDepth {
+		// A stdin-delivered program nested deeper than the payload bound (a
+		// heredoc whose body feeds another heredoc, …) recurses once per
+		// level and re-parses the whole remaining body at each level: the
+		// parse work sits outside the step budget, so without the bound a
+		// deeply chained heredoc is quadratic in the source size. Skipping
+		// the walk loses only precision — the enclosing sink branch derives
+		// its own ⊤ for exactly this body — so the bound degrades loudly
+		// instead of amplifying the work (the same contract
+		// execPayloadProgram's bound keeps for command-operand programs).
+		it.addNote("stdin-delivered program nested deeper than the payload bound; the code-execution sink's ⊤ covers it")
+		return
+	}
+	if nestingTooDeep(it.stdin) {
+		// The body's text came from expansions, so it can nest far deeper
+		// than the literal source the main parse's depth guard measured;
+		// beyond the cap the parser's recursion is not survivable. The
+		// enclosing sink branch derives its own ⊤ for the body.
+		it.addNote("stdin-delivered program nests deeper than the analysis bound; the code-execution sink's ⊤ covers it")
+		return
+	}
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	file, err := parser.Parse(strings.NewReader(it.stdin), "<stdin>")
 	if err != nil || file == nil {
-		// A body the grammar rejects is content the analysis cannot bound;
-		// the sink's ⊤ already covers it soundly.
-		return
+		// Real bash reads a here-document whose terminator never arrives to
+		// the end of the input (a warning, then the body it has), and the
+		// common nested spelling produces exactly that: the inner heredoc
+		// consumes the outer body's delimiter line, so the body the walk
+		// re-parses is an unterminated program the shell still executes.
+		// Synthesize the missing delimiter once, where bash stops reading,
+		// and retry. Anything still unparseable is content the analysis
+		// cannot bound; the sink's ⊤ covers it — loudly, like the walk's
+		// other skip paths.
+		body := it.stdin
+		if delim := unclosedHeredocTerminator(body); delim != "" {
+			if !strings.HasSuffix(body, "\n") {
+				body += "\n"
+			}
+			file, err = parser.Parse(strings.NewReader(body+delim+"\n"), "<stdin>")
+		}
+		if err != nil || file == nil {
+			it.addNote("stdin-delivered program is not analyzable as a shell program; the code-execution sink's ⊤ covers it")
+			return
+		}
 	}
 	savedState := it.state
 	savedOut, savedKnown := it.stdout, it.stdoutKnown
@@ -4640,11 +4727,108 @@ func (it *interp) execKnownStdinBody() {
 	savedCtl := it.ctl
 	it.state = it.state.Clone()
 	it.ctl = ctlNone
+	// The body runs in its own process: descriptor bindings it makes die
+	// with it (payloadProcessScope).
+	restoreProc := it.payloadProcessScope()
+	defer restoreProc()
+	// The counter is shared with execPayloadProgram: command-operand payloads
+	// and stdin-delivered programs are one nesting channel (a heredoc body can
+	// carry a `bash -c` payload and vice versa), so one bound caps both.
+	// Deferred, so a recovered panic inside the walk cannot leak depth.
+	it.payloadDepth++
+	defer func() { it.payloadDepth-- }()
 	it.execStmts(file.Stmts)
 	it.state = savedState
 	it.stdout, it.stdoutKnown, it.stdoutTaint = savedOut, savedKnown, savedTaint
 	it.stdin, it.stdinKnown, it.stdinFed = savedStdin, savedStdinKnown, savedStdinFed
 	it.ctl = savedCtl
+}
+
+// heredocOpener returns the delimiter a line opens a here-document with, or ""
+// when it opens none. The scan is best-effort: it recognizes `<<`, `<<-` and a
+// quoted or bare delimiter word, and skips the `<<<` here-string opener. It
+// does not lex quotes, comments or arithmetic, so a prose `<<` yields a false
+// opener — the synthesized terminator the retry then appends either still
+// fails to parse or adds one unknown-command line, both of which land on the
+// same loud degradation as any other unparseable body.
+func heredocOpener(line string) (delim string, stripTab bool) {
+	for i := 0; i+1 < len(line); {
+		if line[i] != '<' || line[i+1] != '<' {
+			i++
+			continue
+		}
+		j := i + 2
+		if j < len(line) && line[j] == '<' {
+			i = j + 1 // a here-string opener (<<<): skip it whole
+			continue
+		}
+		if j < len(line) && line[j] == '-' {
+			stripTab = true
+			j++
+		}
+		// Real bash accepts a blank between the operator and the delimiter
+		// (`cat << EOF`), quoted or bare alike.
+		for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+			j++
+		}
+		if j >= len(line) {
+			return "", false
+		}
+		if q := line[j]; q == '\'' || q == '"' {
+			end := strings.IndexByte(line[j+1:], q)
+			if end < 0 {
+				return "", false
+			}
+			return line[j+1 : j+1+end], stripTab
+		}
+		end := j
+		for end < len(line) && strings.IndexRune(" \t;&|<>()", rune(line[end])) < 0 {
+			end++
+		}
+		if end == j {
+			return "", false
+		}
+		return line[j:end], stripTab
+	}
+	return "", false
+}
+
+// unclosedHeredocTerminator returns the delimiter of the earliest
+// here-document the body opens but never terminates, or "" when every opener
+// is closed. Real bash reads an unterminated here-document to the end of the
+// input, so a body ending inside one is a program the shell executes even
+// though the grammar rejects it — the terminator line the caller synthesizes
+// at the end of the body reproduces exactly where bash stops reading. Only
+// the earliest unclosed document is synthesized: a body with several still
+// open stays unparseable and degrades loudly instead of guessing how the
+// shell would have distributed the bytes.
+func unclosedHeredocTerminator(body string) string {
+	type openHeredoc struct {
+		delim    string
+		stripTab bool
+	}
+	var open []openHeredoc
+	for _, line := range strings.Split(body, "\n") {
+		if len(open) > 0 {
+			// Inside a here-document body: only the earliest document's
+			// terminator line matters, and it closes it.
+			cand := line
+			if open[0].stripTab {
+				cand = strings.TrimLeft(line, "\t")
+			}
+			if cand == open[0].delim {
+				open = open[1:]
+			}
+			continue
+		}
+		if delim, strip := heredocOpener(line); delim != "" {
+			open = append(open, openHeredoc{delim, strip})
+		}
+	}
+	if len(open) == 0 {
+		return ""
+	}
+	return open[0].delim
 }
 
 // captureSubst executes a command-substitution body in a subshell and returns

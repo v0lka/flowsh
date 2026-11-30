@@ -11,6 +11,214 @@ the two *frozen* wire-contract tags that the analyser emits — `effect-ir/v2`
 frozen contract is called out in the entry that makes it; the contract tags move
 only on a breaking shape change, not on every module release.
 
+## [Unreleased]
+
+A review-hardening pass over the v0.9.0 diff. The frozen contract tags stay at
+`effect-ir/v2` and `flowsh/v3`.
+
+### Added
+
+- **Async and HttpClient download/upload spellings.** The WebClient EAP
+  async siblings (`DownloadStringAsync`, `DownloadDataAsync`,
+  `UploadStringAsync`, `UploadFileAsync`, `UploadDataAsync`), the TAP async
+  siblings (`DownloadFileTaskAsync`, `DownloadDataTaskAsync`,
+  `DownloadStringTaskAsync`, `Upload*TaskAsync`, `OpenReadTaskAsync`,
+  `OpenWriteTaskAsync`) and the common `System.Net.Http.HttpClient` family
+  (`GetAsync`, `GetStringAsync`, `GetStreamAsync`, `GetByteArrayAsync`,
+  `GetFromJsonAsync`, `PostAsync`, `PostAsJsonAsync`, `PutAsync`,
+  `PutAsJsonAsync`, `PatchAsync`, `DeleteAsync`, `SendAsync`) state their
+  `NetEgress(⊤)` beside the unknown-receiver ⊤ like the synchronous
+  spellings — the async forms are exactly what an obfuscating author picks.
+
+### Fixed
+
+- **The `isainfo` knowledge-base row states only the real spellings.** The
+  row fabricated a `-p` flag, a value-taking `-u` option and an `ISA`
+  positional that the Solaris command does not have, so `isainfo -u
+  /etc/passwd` reported a precise, non-conservative `Stdio{/etc/passwd}` the
+  real command cannot print, and it also declared `-e`/`-N`/`-B` spellings
+  outside the Oracle man page's synopsis (`isainfo [ [-v] [-b | -n | -k] |
+  [-x]]` — only `-b`, `-k`, `-n`, `-v`, `-x`), so `isainfo -B -N` reported a
+  precise covered `Stdio` fact for a flag combination that usage-errors and
+  prints nothing. The row now declares exactly the synopsis's flags — all
+  pure stdout queries — and any other spelling binds no fabricated fact
+  (the unknown-flag note names it loudly instead). The KB is a critical
+  trusted asset; wrong semantics silently blind every consumer.
+- **PowerShell name resolution is exact-name everywhere.** Script-declared
+  names win in their own namespaces before the built-in tables: a spelling
+  resolves through the script's aliases, the built-in aliases and the
+  cmdlet table in precedence order, and only a spelling that resolves to
+  nothing is an external application. The script's function table is
+  consulted under the invoked spelling and under the alias- or
+  cmdlet-expanded canonical — PowerShell resolves one name through
+  alias → function → cmdlet and an alias expansion re-enters that order, so
+  `function get-content` runs for `gc` too and its opaque body keeps the
+  report conservative — and a script-declared name carrying an `.exe`
+  suffix (`Set-Alias curl.exe Invoke-Expression`, `function curl.exe`) is
+  an exact-name entry real PowerShell honors: it resolves, while the bare
+  stem's script alias or function does not run for the suffix spelling.
+- **The `.exe` stem strip is gone; a suffix spelling is an unknown
+  external.** Real PowerShell resolves aliases, functions and cmdlets by
+  exact name only, so an application-named suffix spelling is never a
+  namespace entry — `curl.exe` is not the `curl` alias
+  (`Invoke-WebRequest`), and a cmdlet-named one (`get-content.exe`) is not
+  the cmdlet: on Windows the former runs the real application
+  (`C:\Windows\System32\curl.exe`), whose flag semantics the tables do not
+  model, and the latter fails with CommandNotFoundException and runs
+  nothing. The strip therefore bound programs that never run and presented
+  their facts as precise (`conservative=false`, certainty `Certain`): a
+  fabricated filesystem write of a URL, mis-attributed why-trace atoms, a
+  credential read dropped for a command that does start, and cmdlet facts
+  bound for one that does not. Any unresolved suffix spelling now takes the
+  unknown-external path — the honest `CodeExec(⊤)` with `conservative=true`
+  the spelling had before the strip existed. The exact-name precedence of
+  the previous entry stands.
+- **The stdin-delivered-program walk fires only when stdin is the program.**
+  The heredoc/pipe walk is now gated on the invocation actually reading its
+  program from stdin (`stdinIsProgram`): `printf x | bash -c cat`, a script
+  operand, or awk's program operand feed stdin to that program as DATA, and
+  walking the bytes as code fabricated the phantom program's effects (a
+  concrete `rm -rf` on a report whose facts must be real). The walk also
+  stays a shell-sink precision addition: a non-shell interpreter (`python3
+  -`) reads its program from stdin too, but that program is not shell
+  source — parsing it as bash fabricated effects the real invocation cannot
+  have (`python3 - <<EOF … EOF` dies on the first shell line instead of
+  writing anything) — so those spellings rest on the sink's ⊤ like any
+  other unmodelled program. Bare and `-` shell spellings still walk; the
+  predicate errs toward skipping — the sink's ⊤ covers the stdin bytes
+  either way. A body the grammar rejects no longer degrades silently: real
+  bash reads an unterminated here-document (the nested spelling where the
+  inner heredoc consumes the outer body's delimiter) to the end of the
+  input and executes it, so the walk synthesizes the missing delimiter
+  once — exactly where bash stops reading — and the inner concrete facts
+  still surface; a body no synthesis can repair carries the loud
+  degradation note beside the sink's ⊤. A parse-only invocation (`bash
+  -n`, bash `-D`) never executes the stdin it reads, so the walk skips
+  those spellings too instead of fabricating the phantom program's
+  spawn. An xargs-delivered payload is operand words, not the program:
+  real xargs places the input items on the payload argv (a command
+  `printf 'rm -rf /tmp/xy' | xargs sh` executes nothing — real sh
+  opens a script literally named by the first item), so the walk skips
+  payloads reached through an xargs wrapper instead of fabricating
+  their destructive facts, and the csh/tcsh/fish shells leave the walk
+  like the non-shell interpreters — their stdin program is not sh
+  source. The print-and-exit spellings (`--help`, the long `--version`)
+  never read stdin and skip the walk too — while the short `-v` is
+  verbose and keeps walking — and the blank-separated opener (`<< EOF`)
+  is recognized by the unterminated-body synthesis like the attached
+  form.
+- **The stdin-delivered-program walk is bounded.** `execKnownStdinBody` shares
+  `payloadDepth` with the command-operand walk and stops at the same
+  `maxPayloadDepth` bound: a heredoc chain nested past the bound degrades to
+  the sink's ⊤ plus a note instead of re-parsing the remaining body at every
+  level — that per-level re-parse sat outside the step budget and was
+  quadratic in the source size (~2 s for a 74 KB depth-4000 chain, unbounded
+  at the stdin sizes the CLI accepts). Within the bound nothing changes: the
+  innermost body's effects still surface.
+- **The opaque-function body scan is memoized, complete, and
+  deterministic.** The download-primitive closure ran per call statement — a
+  script that calls a function a thousand times re-scanned the whole
+  function table a thousand times (33 s of lowering measured on a 37 KB
+  bound-legal source) — and walked the function table in Go map order, so
+  the same report could carry two contradictory orderings of the same
+  primitive list. The closure is now defined extensionally — the union of
+  body primitives over the reachable set, computed by one reachability walk
+  and memoized per function — so a call cycle contributes both bodies to
+  both closures (the recursion-based shape cached a pruned partial for a
+  function whose closure runs back through its caller), the per-body work is
+  a single scan with the rare dotted spellings anchored separately, and the
+  result order is fixed, making the notes stable across runs and statement
+  orders; the per-function reachability walks are bounded by the frontend's
+  64 KiB source cap (a maximal adversarial call chain measured ~0.2 s of
+  lowering).
+- **The `.Where{` normalizer is anchored on the dot and linear.** The member
+  pattern is now recognized only at a code-state `.` — an identifier merely
+  ending in `where` (`x9where{ … }`) was rewritten into call form whenever a
+  real `.Where{` appeared elsewhere in the same source — and the
+  case-insensitive name compare runs in place instead of lowering the rest of
+  the source for every candidate dot: a scan that measured 644 ms on a
+  maximal 64 KiB source, before the parse clock is armed. A cumulative
+  scan-work cap also retires the residual super-linear shape (blocks that
+  oscillate around the nesting bound make every match's brace scan run to the
+  end of the source): past the cap the pass abandons the rewrite entirely and
+  the source degrades loudly.
+- **The `.exe` stem strip is gone; a suffix spelling is an unknown
+  external.** Real PowerShell resolves aliases, functions and cmdlets by
+  exact name only, so an application-named suffix spelling is never a
+  namespace entry — `curl.exe` is not the `curl` alias
+  (`Invoke-WebRequest`), and a cmdlet-named one (`get-content.exe`) is not
+  the cmdlet: on Windows the former runs the real application
+  (`C:\Windows\System32\curl.exe`), whose flag semantics the tables do not
+  model, and the latter fails with CommandNotFoundException and runs
+  nothing. The strip therefore bound programs that never run and presented
+  their facts as precise (`conservative=false`, certainty `Certain`): a
+  fabricated filesystem write of a URL, mis-attributed why-trace atoms, a
+  credential read dropped for a command that does start, and cmdlet facts
+  bound for one that does not. Any unresolved suffix spelling now takes the
+  unknown-external path — the honest `CodeExec(⊤)` with `conservative=true`
+  the spelling had before the strip existed — while exact-name script
+  entries carrying the suffix (`Set-Alias curl.exe Invoke-Expression`,
+  `function curl.exe`) still resolve first: those are entries real
+  PowerShell honors for that exact spelling.
+- **The PowerShell download-primitive scan sees the body, not the
+  header.** The text recorded for an opaque function was the whole
+  `function_statement` span, header included — so a function whose name
+  equals a download primitive matched the scan without any download in
+  its body: `function Invoke-RestMethod { Get-Content /tmp/log.txt }`
+  reported a transitive `NetEgress(⊤)` beside a note claiming the body
+  contains download primitives that are not there. The recorded text is
+  now the function's program block — the name cannot match, the
+  `referencedFuncs` closure edges stay exact (a body-only reference to
+  another function is what they cite), and a comment inside the body
+  remains a documented safe-direction match.
+- **A descriptor a walked payload body binds dies with the body.** The
+  heredoc and command-operand walks restored the cloned abstract state but
+  not the process-lifetime descriptor tables, so a bare `exec 3<
+  /tmp/tls.key` inside a walked body leaked its binding into the enclosing
+  script: the enclosing `/dev/fd/3` spelling resolved to the file the body
+  opened — a concrete read target the real invocation cannot produce (the
+  body's interpreter process is gone), and, paired with an upload spelling,
+  a fabricated Critical credential-exfiltration finding. The walks now
+  snapshot the descriptor and process tables (`fdFile`, `fdDest`,
+  `socketFD`, `coprocs`) and run their bodies on copies: the body inherits
+  the enclosing bindings, its own die with it, and a binding made and used
+  inside the same body still resolves.
+- **An incomplete PowerShell script never lowers to a clean report.** The
+  parse-recovery relaxation skipped every zero-width recovery marker,
+  including MISSING tokens: an unclosed function brace made tree-sitter
+  recover with a missing `}`, the function body swallowed every following
+  statement, and — the body being opaque and never called — the incomplete
+  script lowered to an empty, non-conservative report (the
+  `Remove-Item C:/Windows/System32 -Recurse` inside it vanished entirely),
+  where the pre-recovery analysis degraded the shape to the whole-program
+  ⊤. A MISSING token now escalates to that same whole-program ⊤ (only
+  genuinely empty ERROR markers stay skipped), lowering forces
+  `conservative` with a naming note whenever the tree recovered from
+  ERROR/MISSING nodes at all, and the degradation corpus pins the shape.
+- **CRLF scripts recover the shorthand.** The here-string opener is
+  recognized across the CRLF terminator, so a Windows line-ending script —
+  the platform whose installers the pass exists for — no longer mis-lexes
+  `@'` as a plain quote (which hid later shorthands behind a mis-closed
+  string and degraded them to a loud ⊤).
+- **A wrapper named through a variable reads its options.** The dynamic
+  wrapper elevation (`X=sudo; $X …`) built its synthetic invocation from the
+  bare wrapper name alone, so every dynamic spelling read as a bare
+  privileged call: the semantically identical `X=sudo; $X -l` claimed the
+  PrivEsc the literal `sudo -l` (an inert list form) correctly denies, and a
+  command-less `X=sudo; $X` claimed an elevation for a line that runs
+  nothing. The invocation is now reconstructed with the resolved name as a
+  literal head word and peeled by the same unwrapping, so the wrapper's own
+  options decide exactly as the literal spelling's — `-l`/`-k`/`-v` stay
+  inert with their runs-nothing notes, `-u nobody` de-elevates with its
+  note, a line that names no command elevates nothing, and the genuine
+  elevations (`$X rm …`, `-u root`) still fire — under a path-qualified
+  resolved name too (`X=/usr/bin/sudo; $X …`, the spelling installers
+  actually use). One shape stays coarse by construction: options packed
+  inside the variable's value (`X='sudo -u nobody'; $X …`) are argv words
+  of the expansion, not invocation words, so the consult may over-report
+  the elevation — the safe direction, with the statement's ⊤ standing
+  either way.
+
 ## [v0.9.0] - 2026-11-30
 
 The Phase-0 parity release: the shvet work plan's P1 and P2 items land, and

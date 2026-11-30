@@ -102,5 +102,16 @@ func TestOfficialBashCorpusCovered(t *testing.T) {
 		if s.NetEgress && !hasKindBash(res, engine.KindNetEgress) {
 			t.Errorf("%s: the pinned download fact is missing; effects=%v", s.File, effectKeys(res))
 		}
+		// A script the manifest flags as downloading but whose fetch the
+		// analysis does not reach (the function-indirection residual
+		// knownResidual documents) must still degrade loudly — a conservative
+		// report with the sink's ⊤ — so the residual can never silently
+		// sharpen into a confident no-download verdict.
+		if s.Downloads && !s.NetEgress {
+			t.Logf("%s: the manifest's documented download residual (knownResidual): the fetch is not bound, the script must degrade loudly", s.File)
+			if !res.Conservative || !res.HasTop() {
+				t.Errorf("%s: a documented download residual must degrade loudly (conservative + ⊤), not report clean: conservative=%v top=%v", s.File, res.Conservative, res.Top)
+			}
+		}
 	}
 }

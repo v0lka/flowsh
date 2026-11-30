@@ -440,11 +440,13 @@ type Program struct {
 	Stmts   []*Stmt           `json:"stmts"`
 	Aliases map[string]string `json:"aliases,omitempty"`
 	Funcs   map[string]bool   `json:"funcs,omitempty"`
-	// FuncBodies holds the verbatim text of each defined function (the
-	// function_statement span), keyed like Funcs. Bodies stay opaque at
-	// lowering (ADR-0014); the text is consulted only to surface facts the
-	// walk cannot reach — a download primitive inside an opaque body is
-	// reported as a transitive NetEgress when the function is called.
+	// FuncBodies holds the verbatim text of each defined function's body
+	// (the program block under the function_statement — the header with
+	// the function's own name is excluded), keyed like Funcs. Bodies stay
+	// opaque at lowering (ADR-0014); the text is consulted only to surface
+	// facts the walk cannot reach — a download primitive inside an opaque
+	// body is reported as a transitive NetEgress when the function is
+	// called.
 	FuncBodies map[string]string `json:"-"`
 }
 
@@ -693,8 +695,17 @@ func statementLevelError(n *gotreesitter.Node, lang *gotreesitter.Language, src 
 			// A recovery marker the grammar left empty (a bare newline it
 			// could not attach, the tail of a scattered operand) carries no
 			// content that lowering could silently drop, so it is not an
-			// error this gate may escalate on.
-			if strings.TrimSpace(ch.Text(src)) == "" {
+			// error this gate may escalate on. A MISSING token is different,
+			// and is not skipped even though it too is empty-text: it marks
+			// real syntax the source does not contain, and the construct the
+			// grammar recovered around swallows following statements (a
+			// missing `}` makes the function body opaque and unbounded, so
+			// the walker never descends into it and no un-lowered fragment
+			// surfaces beside it) — the relaxation's compensation does not
+			// reach it. Incomplete syntax degrades to the whole-program ⊤,
+			// the escalation every incomplete shape had before recovery
+			// existed: a parse failure is never reported as a clean result.
+			if !ch.IsMissing() && strings.TrimSpace(ch.Text(src)) == "" {
 				continue
 			}
 			boundary := spansStatementBoundary(ch.Text(src))
@@ -1001,18 +1012,38 @@ func (w *walker) walk(n *gotreesitter.Node) {
 					Reason: fmt.Sprintf("an operand (%q) could not be parsed from the source", tail)})
 				return
 			}
+			// Transparent descent: walk the children into a fresh list, then
+			// append the lowered statements to the enclosing target. Nil
+			// (`w.stmts == nil`) means top level — dereferencing outer there
+			// would panic, so the append mirrors emit's own nil path. A
+			// content-bearing child that lowered to nothing is a fragment the
+			// grammar could not place: it must not vanish beside its lowered
+			// siblings, so an explicit ⊤ states the parse failure —
+			// degradation is loud, never a silent narrowing.
 			outer := w.stmts
 			list := []*Stmt{}
 			w.stmts = &list
+			junk := false
 			for i := 0; i < n.ChildCount(); i++ {
-				w.walk(n.Child(i))
+				ch := n.Child(i)
+				if ch == nil {
+					continue
+				}
+				before := len(list)
+				w.walk(ch)
+				if len(list) == before && strings.TrimSpace(ch.Text(w.src)) != "" {
+					junk = true
+				}
 			}
 			w.stmts = outer
-			if len(list) == 0 {
-				w.emit(&Stmt{Kind: KindTop, Pos: w.pos(n),
-					Reason: "a fragment of this statement could not be parsed from the source"})
+			if outer == nil {
+				w.prog.Stmts = append(w.prog.Stmts, list...)
 			} else {
 				*outer = append(*outer, list...)
+			}
+			if len(list) == 0 || junk {
+				w.emit(&Stmt{Kind: KindTop, Pos: w.pos(n),
+					Reason: "a fragment of this statement could not be parsed from the source"})
 			}
 			return
 		}
@@ -1620,7 +1651,25 @@ func (w *walker) function(n *gotreesitter.Node) {
 			if w.prog.FuncBodies == nil {
 				w.prog.FuncBodies = map[string]string{}
 			}
-			w.prog.FuncBodies[name] = ch.Parent().Text(w.src)
+			// The recorded text is the function's body — the program block
+			// the grammar attaches under the statement — not the whole
+			// statement span: the span includes the header carrying the
+			// function's own name, and a name that happens to equal a
+			// download primitive (`function Invoke-RestMethod`, the
+			// cmdlet-shadowing wrapper spelling) would then match the
+			// primitive scan without any download in the body. Only the
+			// code the function runs is scanned. If the grammar ever
+			// yields no program child, the whole span is kept as the
+			// sound-direction fallback.
+			stmt := ch.Parent()
+			record := stmt.Text(w.src)
+			for i := 0; i < stmt.ChildCount(); i++ {
+				if c := stmt.Child(i); c != nil && (c.Type(w.lang) == "script_block" || c.Type(w.lang) == "program") {
+					record = c.Text(w.src)
+					break
+				}
+			}
+			w.prog.FuncBodies[name] = record
 		}
 	}
 }
@@ -2484,15 +2533,45 @@ func isVarName(s string) bool {
 // of content over the network. Matched case-insensitively against the
 // invokation_expression's member name.
 var memberNetMethods = map[string]bool{
-	"downloadfile":            true,
-	"downloadstring":          true,
-	"downloaddata":            true,
+	"downloadfile":   true,
+	"downloadstring": true,
+	"downloaddata":   true,
+	// The WebClient EAP async siblings: the pre-TAP spellings an obfuscating
+	// author picks just as readily as the TAP forms below.
+	"downloadstringasync":     true,
+	"downloaddataasync":       true,
+	"uploadstringasync":       true,
+	"uploadfileasync":         true,
+	"uploaddataasync":         true,
 	"downloadstringtaskasync": true,
+	"downloadfiletaskasync":   true,
+	"downloaddatataskasync":   true,
+	"openreadtaskasync":       true,
+	"openwritetaskasync":      true,
 	"uploadfile":              true,
 	"uploadstring":            true,
 	"uploaddata":              true,
+	"uploadfiletaskasync":     true,
+	"uploadstringtaskasync":   true,
+	"uploaddatataskasync":     true,
 	"openread":                true,
 	"openwrite":               true,
+	// The System.Net.Http.HttpClient family: the modern download/upload
+	// spellings. An unknown receiver keeps its ⊤ beside the stated fact, so
+	// a same-named method on a local type over-reports in the safe
+	// direction.
+	"getasync":          true,
+	"getstringasync":    true,
+	"getstreamasync":    true,
+	"getbytearrayasync": true,
+	"getfromjsonasync":  true,
+	"postasync":         true,
+	"postasjsonasync":   true,
+	"putasync":          true,
+	"putasjsonasync":    true,
+	"patchasync":        true,
+	"deleteasync":       true,
+	"sendasync":         true,
 }
 
 // memberNetMethod reports whether an invokation_expression names one of the
