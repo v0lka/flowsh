@@ -11,7 +11,7 @@ the two *frozen* wire-contract tags that the analyser emits — `effect-ir/v2`
 frozen contract is called out in the entry that makes it; the contract tags move
 only on a breaking shape change, not on every module release.
 
-## [Unreleased]
+## [v0.9.1] - 2026-11-30
 
 A review-hardening pass over the v0.9.0 diff. The frozen contract tags stay at
 `effect-ir/v2` and `flowsh/v3`.
@@ -142,24 +142,6 @@ A review-hardening pass over the v0.9.0 diff. The frozen contract tags stay at
   oscillate around the nesting bound make every match's brace scan run to the
   end of the source): past the cap the pass abandons the rewrite entirely and
   the source degrades loudly.
-- **The `.exe` stem strip is gone; a suffix spelling is an unknown
-  external.** Real PowerShell resolves aliases, functions and cmdlets by
-  exact name only, so an application-named suffix spelling is never a
-  namespace entry — `curl.exe` is not the `curl` alias
-  (`Invoke-WebRequest`), and a cmdlet-named one (`get-content.exe`) is not
-  the cmdlet: on Windows the former runs the real application
-  (`C:\Windows\System32\curl.exe`), whose flag semantics the tables do not
-  model, and the latter fails with CommandNotFoundException and runs
-  nothing. The strip therefore bound programs that never run and presented
-  their facts as precise (`conservative=false`, certainty `Certain`): a
-  fabricated filesystem write of a URL, mis-attributed why-trace atoms, a
-  credential read dropped for a command that does start, and cmdlet facts
-  bound for one that does not. Any unresolved suffix spelling now takes the
-  unknown-external path — the honest `CodeExec(⊤)` with `conservative=true`
-  the spelling had before the strip existed — while exact-name script
-  entries carrying the suffix (`Set-Alias curl.exe Invoke-Expression`,
-  `function curl.exe`) still resolve first: those are entries real
-  PowerShell honors for that exact spelling.
 - **The PowerShell download-primitive scan sees the body, not the
   header.** The text recorded for an opaque function was the whole
   `function_statement` span, header included — so a function whose name
@@ -221,11 +203,6 @@ A review-hardening pass over the v0.9.0 diff. The frozen contract tags stay at
 
 ## [v0.9.0] - 2026-11-30
 
-The Phase-0 parity release: the shvet work plan's P1 and P2 items land, and
-the corpora that pin them are materialized from their official sources into
-the repository as sha256-pinned fixtures. The frozen contract tags stay at
-`effect-ir/v2` and `flowsh/v3`.
-
 ### Added
 
 - **PowerShell network visibility (P2).** A member download/upload call
@@ -236,17 +213,17 @@ the repository as sha256-pinned fixtures. The frozen contract tags stay at
   curl model; and a call that lands on a function defined in the script scans
   that body — transitively over the functions it names — for download
   primitives, surfacing each as a transitive `NetEgress(⊤)` while the body
-  stays opaque (ADR-0014). The official 6-script posh installer corpus is
+  stays opaque. The official 6-script posh installer corpus is
   pinned (`testdata/official/posh/`) with the under-reporting gate
   (`tests/ps/official_corpus_test.go`): every script with a real download
-  reports NetEgress — spec §12.2's 3/6 fail-open baseline is driven to zero.
-- **The official bash installer corpus.** The seven installers of spec §12.1
+  reports NetEgress — 3/6 fail-open baseline is driven to zero.
+- **The official bash installer corpus.** The seven installers
   are pinned (`testdata/official/bash/`) with a coverage gate
   (`tests/bash/official_corpus_test.go`): every script is covered, concrete
-  facts survive beside the degradation causes §12.1 records, and nvm's real
+  facts survive beside the degradation causes, and nvm's real
   PrivEsc is pinned.
 - **The adversarial obfuscation corpus.** Ten hand-authored obfuscation-class
-  scripts (`testdata/adversarial/`) pin spec §12.3's distribution at exactly
+  scripts (`testdata/adversarial/`) pin the outcome distribution at exactly
   **6 caught / 4 degraded / 0 blind**
   (`tests/analysis/adversarial_corpus_test.go`): in-flight decode exfil,
   heredoc payloads, static base64 decode→execute, hex and octal decodes,
@@ -255,14 +232,14 @@ the repository as sha256-pinned fixtures. The frozen contract tags stay at
 - **Knowledge-base additions.** `ldd` (glibc dependency inspector: FSRead of
   the operands, ProcSpawn for the loader run, inert version flags) and
   `isainfo` (Solaris ISA query: pure Stdio) resolve the platform-check shapes
-  the official installers use, which spec §12.1 recorded as unresolved
-  commands.
+  the official installers use, which the analysis previously left
+  unresolved.
 - **The degradation corpus group.** The alias-with-pipeline case — bash,
   POSIX and PowerShell spellings — and a dynamically-named command feeding an
   interpreter are pinned (`testdata/corpus/degradation_*.json`) behind
   `TestDegradationNoSilentDrops`: an unresolvable construct must surface as
   Conservative / ⊤ / a note, never vanish. This is the P1 acceptance
-  criterion the shvet work plan pins on flowsh (spec §11.2).
+  criterion.
 
 ### Fixed
 
@@ -1089,6 +1066,8 @@ below.
   too coarse to observe the deadline, and widened the repeated-statement source
   so the timeout-to-⊤ path stays covered everywhere (ADR-0013).
 
+[v0.9.1]: https://github.com/v0lka/flowsh/compare/v0.9.0...v0.9.1
+[v0.9.0]: https://github.com/v0lka/flowsh/compare/v0.8.1...v0.9.0
 [v0.8.1]: https://github.com/v0lka/flowsh/compare/v0.8.0...v0.8.1
 [v0.8.0]: https://github.com/v0lka/flowsh/compare/v0.7.0...v0.8.0
 [v0.7.0]: https://github.com/v0lka/flowsh/compare/v0.6.0...v0.7.0
