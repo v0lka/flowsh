@@ -11,6 +11,51 @@ the two *frozen* wire-contract tags that the analyser emits — `effect-ir/v2`
 frozen contract is called out in the entry that makes it; the contract tags move
 only on a breaking shape change, not on every module release.
 
+## [v0.9.2] - 2026-12-05
+
+A hardening release for Bash effect reporting and PowerShell analysis. The
+frozen contract tags stay at `effect-ir/v2` and `flowsh/v3`.
+
+### Added
+
+- **PowerShell network-egress provenance in why-traces.** Separate evidence
+  identifies a frontend model (`ps.net.egress.modeled`), a transfer-like method
+  name on an unresolved receiver (`ps.net.egress.method-name`), or a download
+  marker in opaque function text (`ps.net.egress.opaque-body`). When egress
+  effects merge, each rule keeps its own source evidence. A textual marker
+  is not proof of a transfer; scoring, policy, and network-flow roles are
+  unchanged by the provenance rules.
+
+### Changed
+
+- **PowerShell function scans reuse results across cycles.** The frontend
+  caches the complete set of download markers reachable through textual
+  references for each group of mutually reachable functions, including empty
+  sets. Unrelated bodies are still not scanned, and function bodies remain
+  opaque.
+- **Regression coverage and frontend specs.** The Bash and PowerShell
+  corpora pin fixture-specific effects, reasons for conservative reporting,
+  and parse-recovery status. The frontend specs document the fresh Bash
+  launch state and PowerShell egress evidence.
+- **Source distribution.** The MIT license's copyright notice now names the
+  flowsh team. The tag also includes a PowerShell source snapshot with an
+  `.orig` extension that is not compiled.
+
+### Fixed
+
+- **Known Bash programs on stdin start in a fresh shell state.** The analysis
+  carries over modeled exported variables, launch assignments, working
+  directory, and umask instead of reusing the parent's shell-local state.
+  When a wrapper's launch context is not modeled, the report keeps the
+  conservative execution effect without claiming precise effects from the
+  stdin body.
+- **GNU `ldd` stays conservative for binary operands.** The report includes
+  possible unknown code execution alongside the file-read and process-spawn
+  effects. Version-only probes remain bounded.
+- **PowerShell shorthand normalization counts unterminated blocks against
+  its work budget.** When the budget is exhausted, parsing falls back to the
+  original source rather than continuing the rewrite scan.
+
 ## [v0.9.1] - 2026-11-30
 
 A review-hardening pass over the v0.9.0 diff. The frozen contract tags stay at
@@ -1066,6 +1111,7 @@ below.
   too coarse to observe the deadline, and widened the repeated-statement source
   so the timeout-to-⊤ path stays covered everywhere (ADR-0013).
 
+[v0.9.2]: https://github.com/v0lka/flowsh/compare/v0.9.1...v0.9.2
 [v0.9.1]: https://github.com/v0lka/flowsh/compare/v0.9.0...v0.9.1
 [v0.9.0]: https://github.com/v0lka/flowsh/compare/v0.8.1...v0.9.0
 [v0.8.1]: https://github.com/v0lka/flowsh/compare/v0.8.0...v0.8.1
