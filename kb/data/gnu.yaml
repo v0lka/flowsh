@@ -1321,6 +1321,7 @@ commands:
   # opens the named binaries and the loader opens each listed library, so the
   # operands read. Listing mode also runs the dynamic loader itself (the man
   # page's warning about untrusted binaries), which the ProcSpawn row records.
+  # The binder separately preserves unknown code execution for binary operands.
   # The version flags are inert. This entry resolves the dependency-check
   # shape of the official installers (docker's get.docker.com), which the
   # research corpus recorded as an unresolved command (shvet spec §12.1).

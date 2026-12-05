@@ -337,6 +337,10 @@ func normalizeSource(src string) (string, *posMapper) {
 		depth := 0
 		closeAt := -1
 		for k := braceAt; k < len(src); k++ {
+			work++
+			if work > maxWork {
+				return src, nil
+			}
 			if st[k] != stCode {
 				continue
 			}
@@ -356,9 +360,6 @@ func normalizeSource(src string) (string, *posMapper) {
 			// report the truncation as before.
 			b.WriteByte(src[i])
 			continue
-		}
-		if work += closeAt - i; work > maxWork {
-			return src, nil
 		}
 		// `.` + member name, then the synthesized `(` before the `{`.
 		b.WriteString(src[i : i+1+nameLen])

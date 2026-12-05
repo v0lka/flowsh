@@ -530,9 +530,9 @@ func ParseTimeout(name, src string, timeoutMicros uint64) (prog *Program) {
 	parser := gotreesitter.NewParser(lang)
 	parser.SetTimeoutMicros(timeoutMicros)
 
-	// The `.Where{ … }`/`.ForEach{ … }` operator shorthand is rewritten into
-	// the call form the grammar models before parsing (normalizeSource,
-	// front/ps/normalize.go); pmap maps parsed positions back onto the
+	// The `.Where{ … }` operator shorthand is rewritten into the call form
+	// the grammar models before parsing (normalizeSource, front/ps/normalize.go).
+	// `.ForEach{ … }` is intentionally not normalized. pmap maps parsed positions back onto the
 	// original bytes so every reported location addresses the script the user
 	// wrote. prog.Source below stays the original text for the same reason.
 	norm, pmap := normalizeSource(src)

@@ -6,7 +6,7 @@ package bash_test
 // download cradle, a dynamically-named sudo wrapper elevates (PrivEsc), and
 // a wrapper named through a braced `${X}` expansion resolves the same way.
 // The knowledge-base additions `ldd`/`isainfo` are pinned at the resolution
-// layer: each must resolve instead of degrading to an unresolved ⊤.
+// layer: the inert flag-only forms must resolve without degrading to ⊤.
 
 import (
 	"fmt"
@@ -314,9 +314,8 @@ func TestBracedWrapperResolves(t *testing.T) {
 	}
 }
 
-// TestKbAdditionsResolve pins the KB additions: ldd and isainfo must resolve
-// to their rows instead of degrading to an unresolved ⊤ (spec §12.1's
-// degradation causes), and the benign spellings stay benign.
+// TestKbAdditionsResolve pins the inert KB additions: ldd's version flags
+// and isainfo -b resolve to Stdio without degrading to an unresolved ⊤.
 func TestKbAdditionsResolve(t *testing.T) {
 	r := newResolver(t)
 	cases := []struct {
@@ -324,7 +323,7 @@ func TestKbAdditionsResolve(t *testing.T) {
 		want []engine.EffectKind
 	}{
 		{`ldd --version`, []engine.EffectKind{engine.KindStdio}},
-		{`ldd /usr/bin/docker`, []engine.EffectKind{engine.KindFSRead}},
+		{`ldd -V`, []engine.EffectKind{engine.KindStdio}},
 		{`isainfo -b`, []engine.EffectKind{engine.KindStdio}},
 	}
 	for _, tc := range cases {

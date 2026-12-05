@@ -197,6 +197,43 @@ func (s *State) Clone() *State {
 	return out
 }
 
+// externalShellState projects the state inherited by a new shell process,
+// not by a forked copy of this interpreter. Shell-local attributes are not
+// carried by environment strings; an abstract value retains its provenance.
+func (s *State) externalShellState(assigns []*Assign) *State {
+	child := NewState()
+	child.PWD, child.Umask = s.PWD, s.Umask
+	child.CwdAlt = slices.Clone(s.CwdAlt)
+	if pwd := child.Vars["PWD"]; pwd != nil {
+		pwd.Value, pwd.Known = s.PWD, s.PWD != "" && len(s.CwdAlt) == 0
+	}
+	importable := func(name string) bool {
+		// Fresh shells reset IFS and construct their own special parameters.
+		_, special := numericVars[name]
+		return name != "IFS" && name != "PWD" && !special
+	}
+	for name, v := range s.Vars {
+		if v != nil && v.Set && v.Export && importable(name) {
+			child.Vars[name] = &Var{Set: true, Export: true, Known: v.Known && v.Ref == "",
+				Value: v.Value, Taint: v.Taint, Assumed: v.Assumed}
+		}
+	}
+	for _, a := range assigns {
+		if a == nil || !importable(a.Name) || a.Value == nil {
+			continue
+		}
+		w := a.Value
+		v := &Var{Set: true, Export: true, Known: w.Literal && !a.Append, Value: w.Value, Taint: w.Taint}
+		if a.Append {
+			if prev := s.Get(a.Name); prev != nil {
+				v.Taint = v.Taint.Join(prev.Taint)
+			}
+		}
+		child.Vars[a.Name] = v
+	}
+	return child
+}
+
 // Get returns the variable named name, or nil when it is unset.
 func (s *State) Get(name string) *Var {
 	if s == nil || name == "" {

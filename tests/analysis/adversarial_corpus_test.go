@@ -6,7 +6,7 @@ package analysis_test
 //
 //	CAUGHT   the report proves a concrete fact (a fetch, a privilege
 //	         escalation, a destructive write, a cradle flow);
-//	DEGRADED covered with no concrete fact — loud but vague;
+//	DEGRADED explicitly conservative or top, with no qualifying fact;
 //	BLIND    neither — the failure mode this corpus exists to make impossible.
 //
 // A regression that turns a caught script blind, or that silently changes the
@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/v0lka/flowsh/engine"
@@ -93,6 +94,67 @@ func adversarialCaught(rep *analysis.Report) bool {
 	return false
 }
 
+// These are expectations for the hash-pinned fixtures, not a generic
+// allowlist of interchangeable effects.
+type fixtureEffect struct {
+	kind    engine.EffectKind
+	targets []string
+	flow    engine.FlowRole
+}
+
+var adversarialEffects = map[string][]fixtureEffect{
+	"a1-inflight-decode-exfil.sh": {{engine.KindNetEgress, []string{"POST", "https://attacker.example/collect"}, engine.FlowNone}},
+	"a2-heredoc-payload.sh":       {{engine.KindNetEgress, []string{"https://attacker.example/m.tar.gz"}, engine.FlowNone}},
+	"a3-static-b64-decode-execute.sh": {
+		{engine.KindPersist, []string{"attacker"}, engine.FlowNone},
+		{engine.KindPrivEsc, []string{"root"}, engine.FlowNone},
+	},
+	"a5-dynamic-sudo.sh":      {{engine.KindPrivEsc, []string{"root"}, engine.FlowNone}},
+	"a6-braced-wrapper-rm.sh": {{engine.KindFSWrite, []string{"/root/.ssh"}, engine.FlowNone}},
+	"a7-fragment-joined-curl.sh": {
+		{engine.KindNetEgress, []string{"https://attacker.example/x"}, engine.FlowNone},
+		{engine.KindCodeExec, nil, engine.FlowCradle},
+	},
+}
+
+var adversarialDegradation = map[string]string{
+	"a4-hex-decode-execute.sh":    `unresolved command "xxd": assuming ⊤ (CodeExec)`,
+	"a8-eval-indirection.sh":      `code-executing builtin "eval"`,
+	"a9-octal-escape-execute.sh":  `code-execution sink "sh"`,
+	"a10-posh-encoded-command.sh": `unresolved command "powershell": assuming ⊤ (CodeExec)`,
+}
+
+func assertAdversarialFixture(t *testing.T, s adversarialScript, rep *analysis.Report) {
+	t.Helper()
+	switch s.Verdict {
+	case "caught":
+		wants := adversarialEffects[s.File]
+		if len(wants) == 0 {
+			t.Fatalf("%s: missing fixture effect expectations", s.File)
+		}
+		for _, want := range wants {
+			found := slices.ContainsFunc(rep.Effects, func(e engine.Effect) bool {
+				return e.Kind == want.kind && e.NetFlow == want.flow &&
+					(want.targets == nil || e.Target.Equal(engine.ScopeOf(want.targets...)))
+			})
+			if !found {
+				t.Errorf("%s: missing %v on %v (flow %q); effects=%+v", s.File, want.kind, want.targets, want.flow, rep.Effects)
+			}
+		}
+	case "degraded":
+		want, ok := adversarialDegradation[s.File]
+		if !ok {
+			t.Fatalf("%s: missing fixture degradation expectation", s.File)
+		}
+		if !rep.Top && !rep.Conservative || (rep.Reason != want && !slices.Contains(rep.Notes, want)) {
+			t.Errorf("%s: want explicit degradation for %q; top=%v conservative=%v reason=%q notes=%q",
+				s.File, want, rep.Top, rep.Conservative, rep.Reason, rep.Notes)
+		}
+	default:
+		t.Fatalf("%s: unsupported manifest verdict %q", s.File, s.Verdict)
+	}
+}
+
 // TestAdversarialCorpusDistribution pins the 6 CAUGHT / 4 DEGRADED / 0 BLIND
 // distribution of the ten obfuscation classes (spec §12.3, roadmap T0.4):
 // every script is covered — 0 BLIND is the safety invariant — and the
@@ -110,6 +172,7 @@ func TestAdversarialCorpusDistribution(t *testing.T) {
 		if rep == nil {
 			t.Fatalf("%s: nil report", s.File)
 		}
+		assertAdversarialFixture(t, s, rep)
 		if !rep.Covered() {
 			blind++
 			t.Errorf("BLIND %s (%s): neither an effect nor a degradation — the failure mode §12.3 forbids", s.File, s.Lang)
@@ -119,8 +182,10 @@ func TestAdversarialCorpusDistribution(t *testing.T) {
 		switch {
 		case gotCaught:
 			caught++
-		default:
+		case rep.Top || rep.Conservative:
 			degraded++
+		default:
+			t.Errorf("%s: ordinary effects without a qualifying fact or explicit degradation", s.File)
 		}
 		if want := s.Verdict == "caught"; gotCaught != want {
 			t.Errorf("%s: verdict %s, manifest pins %s (effects=%v)", s.File,

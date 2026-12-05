@@ -917,6 +917,20 @@ func (b *Binder) bindCommand(cmd *kb.Command, argv []Arg, stdinTaint engine.Tain
 		}
 	}
 
+	// ldd's operands identify files, not the code that the loader may run.
+	// Keep the KB's file read and process effects, but do not claim those
+	// exhaust the behavior of an unverified binary. Flag-only invocations
+	// such as --version or -V have no binary to inspect.
+	if cmd.Name == "ldd" && cmd.Dialect == kb.DialectGNU && len(rest) > 0 {
+		e := topEffect(engine.ModeDirect)
+		atoms := []engine.Atom{cmdAtom}
+		for _, arg := range rest {
+			atoms = append(atoms, operandAtom(arg.Value, withFile(arg.Pos, file)))
+		}
+		out = append(out, e)
+		ders = append(ders, derive(e, atoms, "code.exec"))
+	}
+
 	// Intrinsic parameters (kind: self): an effect the command contributes by the
 	// mere fact of being invoked, with no token on the command line to match. It
 	// is lowered unconditionally — regardless of what else matched — so a

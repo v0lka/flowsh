@@ -2913,7 +2913,7 @@ func (it *interp) dispatch(name string, nameOK, nameQuoted bool, argv []string, 
 		// a script literally named by the first item). The sink top covers
 		// the items either way.
 		if stdinIsProgram(sink, sinkArgv) && !hasXargsWrapper(cmd.Wrappers) {
-			it.execKnownStdinBody()
+			it.execKnownStdinBody(cmd)
 		}
 		e := it.markTopEffectFlow("code-execution sink "+strconv.Quote(sink), it.sinkFlowRole(cmd))
 		it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: sink, Loc: sourceLoc(cmd.Pos, it.prog.File)})
@@ -4668,12 +4668,28 @@ func (it *interp) heredoc(w *syntax.Word) {
 // ===========================================================================
 
 // execKnownStdinBody walks the statically-known stdin text as a bash program.
-// The walk runs in a cloned state (like a command substitution's body): its
-// effects are recorded, and the interpreter's own stdin/stdout bookkeeping is
-// restored afterwards so the enclosing command's semantics are unchanged.
-func (it *interp) execKnownStdinBody() {
+// Only the new process's modeled environment is available to the walk. Shell
+// startup, including possible imported functions, remains covered by the sink's
+// top effect.
+func (it *interp) execKnownStdinBody(cmd *Command) {
 	if !it.stdinKnown || strings.TrimSpace(it.stdin) == "" {
 		return
+	}
+	// A wrapper can replace the environment or change the working directory.
+	// Only project it when the recognized wrappers preserve that context.
+	if commandBase(cmd.Name) == "env" {
+		return // unpeeled env: its options and assignments are not modeled here
+	}
+	for _, w := range cmd.Wrappers {
+		switch w.Name {
+		case WrapCommand, WrapNohup, WrapNice, WrapTimeout:
+		case WrapEnv:
+			if len(w.Options) != 0 {
+				return
+			}
+		default:
+			return
+		}
 	}
 	if it.payloadDepth >= maxPayloadDepth {
 		// A stdin-delivered program nested deeper than the payload bound (a
@@ -4720,13 +4736,32 @@ func (it *interp) execKnownStdinBody() {
 			return
 		}
 	}
-	savedState := it.state
+	savedState, savedFuncs := it.state, it.funcRaw
+	savedHash, savedHashOpaque, savedHashWhy := it.hashTable, it.hashOpaque, it.hashOpaqueWhy
+	savedAliasOpaque := it.aliasOpaque
 	savedOut, savedKnown := it.stdout, it.stdoutKnown
 	savedTaint := it.stdoutTaint
 	savedStdin, savedStdinKnown, savedStdinFed := it.stdin, it.stdinKnown, it.stdinFed
-	savedCtl := it.ctl
-	it.state = it.state.Clone()
-	it.ctl = ctlNone
+	savedCtl, savedDepth, savedLoopDepth := it.ctl, it.depth, it.loopDepth
+	savedStatus, savedStatusKnown := it.status, it.statusKnown
+	defer func() {
+		it.state, it.funcRaw = savedState, savedFuncs
+		it.hashTable, it.hashOpaque, it.hashOpaqueWhy = savedHash, savedHashOpaque, savedHashWhy
+		it.aliasOpaque = savedAliasOpaque
+		it.stdout, it.stdoutKnown, it.stdoutTaint = savedOut, savedKnown, savedTaint
+		it.stdin, it.stdinKnown, it.stdinFed = savedStdin, savedStdinKnown, savedStdinFed
+		it.ctl, it.depth, it.loopDepth = savedCtl, savedDepth, savedLoopDepth
+		it.status, it.statusKnown = savedStatus, savedStatusKnown
+	}()
+	it.state = savedState.externalShellState(cmd.Assigns)
+	it.funcRaw = map[string]*syntax.FuncDecl{}
+	it.hashTable, it.hashOpaque, it.hashOpaqueWhy = map[string]string{}, false, ""
+	it.aliasOpaque = false
+	it.ctl, it.depth, it.loopDepth = ctlNone, 0, 0
+	it.status, it.statusKnown = 0, false
+	if v := it.state.Get("PATH"); v != nil && !v.Assumed {
+		it.resolutionAssign("PATH", false, false, v.Known, v.Value)
+	}
 	// The body runs in its own process: descriptor bindings it makes die
 	// with it (payloadProcessScope).
 	restoreProc := it.payloadProcessScope()
@@ -4738,10 +4773,6 @@ func (it *interp) execKnownStdinBody() {
 	it.payloadDepth++
 	defer func() { it.payloadDepth-- }()
 	it.execStmts(file.Stmts)
-	it.state = savedState
-	it.stdout, it.stdoutKnown, it.stdoutTaint = savedOut, savedKnown, savedTaint
-	it.stdin, it.stdinKnown, it.stdinFed = savedStdin, savedStdinKnown, savedStdinFed
-	it.ctl = savedCtl
 }
 
 // heredocOpener returns the delimiter a line opens a here-document with, or ""

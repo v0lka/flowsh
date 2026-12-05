@@ -185,11 +185,10 @@ func (l *lowerer) stmt(s *Stmt) {
 	case KindTop:
 		l.top(s.Reason)
 	case KindNetEgress:
-		// A member download/upload call on a receiver of unknown type: the
-		// transfer is the fact, the receiver is the uncertainty, so the
-		// effect is NetEgress(⊤) and the result stays conservative.
+		// The method name suggests a transfer without establishing the
+		// receiver's type. Keep the existing conservative effect.
 		e := effectOf(engine.KindNetEgress, engine.ScopeTop(), engine.ModeDirect, true)
-		l.emitEff(e, atom(engine.AtomCommand, s.Reason, s.Pos))
+		l.emitWithProvenance(e, "ps.net.egress.method-name", atom(engine.AtomCommand, s.Reason, s.Pos))
 		l.conservative = true
 		l.note("⊤ %s on a receiver of unknown type → NetEgress(⊤)", s.Reason)
 	case KindIf:
@@ -727,16 +726,11 @@ type lowerer struct {
 	// a file of definitions): every later call then degrades to ⊤ rather than
 	// describing a built-in alias it may no longer be.
 	aliasStateUnknown bool
-	// primsCache memoizes, per function key, the download primitives of the
-	// function's reachable closure (downloadPrimitivesFor); bodyPrimsCache
-	// memoizes the primitives of one body's own text; refsCache memoizes,
-	// per function key, the defined functions its body names. Together they
-	// keep the body-text scan of an opaque-function call linear in the
-	// program regardless of how often the function is called, and all are
-	// per-lowering state: nothing survives the call.
-	primsCache     map[string][]string
-	bodyPrimsCache map[string][]string
-	refsCache      map[string][]string
+	// primsCache holds only complete reachable sets, including empty sets.
+	primsCache map[string]primitiveSet
+	// Non-token names need an anchored scan. Build the sorted list once,
+	// even when it is empty; a non-nil cache means it has been built.
+	nonTokenFuncNames []string
 	// state is the abstract variable environment Σ: values the script
 	// assigns, consulted when a word references a variable so statically-known
 	// values can lower to concrete targets.
@@ -778,11 +772,22 @@ type lowerer struct {
 // emitEff records one effect together with the derivation that justifies it,
 // citing the concrete source atoms (command, operand, redirect, source, sink).
 func (l *lowerer) emitEff(e engine.Effect, atoms ...engine.Atom) {
+	provenance := ""
+	if e.Kind == engine.KindNetEgress {
+		provenance = "ps.net.egress.modeled"
+	}
+	l.emitWithProvenance(e, provenance, atoms...)
+}
+
+func (l *lowerer) emitWithProvenance(e engine.Effect, provenance string, atoms ...engine.Atom) {
 	if e.Kind == engine.KindNetEgress && l.curPipe != 0 {
 		l.pipeNet[l.curPipe] = true
 	}
 	l.effects = append(l.effects, e)
 	l.ders = append(l.ders, engine.Derivation{Effect: e, Atoms: atoms, Rules: []string{ruleForKind(e.Kind)}})
+	if provenance != "" {
+		l.ders = append(l.ders, engine.Derivation{Effect: e, Atoms: atoms, Rules: []string{provenance}})
+	}
 }
 
 func (l *lowerer) note(format string, args ...any) {
@@ -833,7 +838,7 @@ func (l *lowerer) opaqueShellFunc(c *Command, display, key string) {
 	l.note("⊤ shell function %s → CodeExec(⊤, transitively): body is opaque", display)
 	if prims := l.downloadPrimitivesFor(key); len(prims) > 0 {
 		e := effectOf(engine.KindNetEgress, engine.ScopeTop(), engine.ModeTransitive, true)
-		l.emitEff(e, atom(engine.AtomCommand, display, c.Pos))
+		l.emitWithProvenance(e, "ps.net.egress.opaque-body", atom(engine.AtomCommand, display, c.Pos))
 		l.note("⊤ shell function %s: body contains download primitives (%s) → NetEgress(⊤, transitively)",
 			display, strings.Join(prims, ", "))
 	}
@@ -3360,13 +3365,10 @@ func dedupSorted(xs []string) []string {
 	return out
 }
 
-// downloadPrimitives are the source-text markers of a network transfer this
-// frontend can miss when a function body is opaque (ADR-0014): the cmdlet
-// spellings, the .NET WebClient shape, and the external fetchers. Matched
-// case-insensitively as substrings of the body text — the scan runs only on
-// the body of a function the script actually calls, so an unrelated script's
-// vocabulary cannot widen the report.
-var downloadPrimitives = []string{
+// downloadPrimitives are whole-word source-text markers of a possible network
+// transfer in an opaque function body (ADR-0014). Matching is case-insensitive
+// and scans only bodies reachable by text reference from a called function.
+var downloadPrimitives = [...]string{
 	"invoke-webrequest",
 	"invoke-restmethod",
 	"webclient",
@@ -3379,110 +3381,116 @@ var downloadPrimitives = []string{
 	"wget",
 }
 
-// downloadPrimitivesFor surfaces the download primitives reachable from a
-// called function: the union of the body primitives over every function
-// REACHABLE from it through the functions its text names (its own body
-// included) — a body that only calls another defined function still runs
-// that function's downloads. Returns the primitives in the fixed
-// downloadPrimitives order, deduplicated.
-//
-// The closure is defined extensionally rather than by value recursion: one
-// reachability walk collects the reachable set, and the memoized result is
-// complete by construction for every call order — a call cycle (A calls B,
-// B calls A) contributes both bodies to both closures instead of pruning a
-// member off a back edge. The work is memoized per function on the lowerer,
-// so a function called N times costs one walk and the total work across any
-// program is linear in the function-table text — the scan runs inside
-// lowering, outside both the parse clock and the step budget, and an
-// adversarial function table must not turn a call statement into a
-// quadratic (or per-call) scan. The walk order is deterministic (each body's
-// reference list is deterministic), so the report notes never flap. The cost
-// is one reachability walk per distinct called function over its closure —
-// quadratic in the function count only for a fully-connected call graph,
-// which the PS frontend's 64 KiB source bound caps in practice (a maximal
-// adversarial chain measured well under a second of lowering).
+// primitiveSet is a bit per entry in downloadPrimitives.
+type primitiveSet uint16
+
+// Fail the build rather than silently dropping a marker that exceeds the set.
+const _ primitiveSet = 1<<len(downloadPrimitives) - 1
+
+// downloadPrimitivesFor returns the union of markers in the named body and
+// all bodies reachable by its text references, in downloadPrimitives order.
 func (l *lowerer) downloadPrimitivesFor(key string) []string {
 	if l.prog == nil || len(l.prog.FuncBodies) == 0 {
 		return nil
 	}
 	if l.primsCache == nil {
-		l.primsCache = map[string][]string{}
-	}
-	if prims, ok := l.primsCache[key]; ok {
-		return prims
-	}
-	set := make(map[string]bool, len(downloadPrimitives))
-	seen := map[string]bool{key: true}
-	work := []string{key}
-	for len(work) > 0 {
-		name := work[len(work)-1]
-		work = work[:len(work)-1]
-		for _, p := range l.bodyPrims(name) {
-			set[p] = true
-		}
-		for _, ref := range l.referencedFuncs(name) {
-			if !seen[ref] {
-				seen[ref] = true
-				work = append(work, ref)
+		l.primsCache = make(map[string]primitiveSet)
+		for name := range l.prog.FuncBodies {
+			if !isTokenizable(name) {
+				l.nonTokenFuncNames = append(l.nonTokenFuncNames, name)
 			}
 		}
+		sort.Strings(l.nonTokenFuncNames)
 	}
-	out := make([]string, 0, len(set))
-	for _, p := range downloadPrimitives {
-		if set[p] {
+	set, ok := l.primsCache[key]
+	if !ok {
+		l.cachePrimitiveClosures(key)
+		set = l.primsCache[key]
+	}
+	var out []string
+	for i, p := range downloadPrimitives {
+		if set&(1<<i) != 0 {
 			out = append(out, p)
 		}
 	}
-	l.primsCache[key] = out
 	return out
 }
 
-// bodyPrims returns the download primitives one function's own body text
-// names, in downloadPrimitives order — scanned once per body (memoized),
-// whatever the call pattern.
-func (l *lowerer) bodyPrims(key string) []string {
-	if l.bodyPrimsCache == nil {
-		l.bodyPrimsCache = map[string][]string{}
+// cachePrimitiveClosures lazily walks only reachable, uncached bodies. Tarjan's
+// low links identify strongly connected components in sink-first order. All
+// members of a component have the same closure; fold their own markers and
+// the finished successors' closures, then publish the result for every member.
+// Each body is scanned once and each edge examined at most twice across all
+// queries. The anchored text searches for non-token names are separate from
+// this O(V+E) graph work. DFS depth is bounded by the function count (the
+// parser caps the source at 64 KiB).
+func (l *lowerer) cachePrimitiveClosures(root string) {
+	type pending struct {
+		name string
+		refs []string
+		own  primitiveSet
 	}
-	if prims, ok := l.bodyPrimsCache[key]; ok {
-		return prims
-	}
-	var prims []string
-	if body, ok := l.prog.FuncBodies[key]; ok {
-		lower := strings.ToLower(body)
-		for _, p := range downloadPrimitives {
-			// Anchored on word boundaries: the primitives are command
-			// spellings, so prose that merely contains them as a fragment
-			// (`$curl_handle`, a comment's "curly") must not state a
-			// download the body does not spell.
-			if containsWord(lower, p) {
-				prims = append(prims, p)
+	active := make(map[string]int)
+	var stack []pending
+	next := 0
+	var visit func(string) int
+	visit = func(name string) int {
+		index := next
+		next++
+		start := len(stack)
+		body := strings.ToLower(l.prog.FuncBodies[name])
+		refs := l.referencedFuncs(body)
+		active[name] = index
+		stack = append(stack, pending{name, refs, bodyPrims(body)})
+		low := index
+		for _, ref := range refs {
+			if _, done := l.primsCache[ref]; done {
+				continue
+			}
+			if i, onStack := active[ref]; onStack {
+				low = min(low, i)
+			} else {
+				low = min(low, visit(ref))
 			}
 		}
+		if low == index {
+			members := stack[start:]
+			var set primitiveSet
+			for _, member := range members {
+				set |= member.own
+				for _, ref := range member.refs {
+					// An uncached reference is internal to this component.
+					set |= l.primsCache[ref]
+				}
+			}
+			for _, member := range members {
+				delete(active, member.name)
+				l.primsCache[member.name] = set
+			}
+			clear(members)
+			stack = stack[:start]
+		}
+		return low
 	}
-	l.bodyPrimsCache[key] = prims
-	return prims
+	visit(root)
 }
 
-// referencedFuncs returns the defined functions one body names, cached per
-// body so each body is scanned once no matter how often its function is
-// called. Deterministic order — the tokenizable names in first-occurrence
-// order, then the names with characters outside the word set (the dot of
-// `curl.exe`) in sorted order, matched with the anchored scan — so the
-// closure walk never depends on Go's map iteration order and the report's
-// notes never flap between runs.
-func (l *lowerer) referencedFuncs(key string) []string {
-	if l.refsCache == nil {
-		l.refsCache = map[string][]string{}
+// bodyPrims returns the markers anchored on word boundaries: a fragment
+// like $curl_handle or "curly" is not the primitive "curl".
+func bodyPrims(lower string) primitiveSet {
+	var set primitiveSet
+	for i, p := range downloadPrimitives {
+		if containsWord(lower, p) {
+			set |= 1 << i
+		}
 	}
-	if refs, ok := l.refsCache[key]; ok {
-		return refs
-	}
-	body, ok := l.prog.FuncBodies[key]
-	if !ok {
-		return nil
-	}
-	lower := strings.ToLower(body)
+	return set
+}
+
+// referencedFuncs returns the defined functions one lowercased body names.
+// Tokenizable names come first in first-occurrence order, followed by names
+// with non-word bytes in sorted order.
+func (l *lowerer) referencedFuncs(lower string) []string {
 	var refs []string
 	seen := map[string]bool{}
 	// One tokenizing pass: a name made of word bytes (letters, digits, dash,
@@ -3505,22 +3513,11 @@ func (l *lowerer) referencedFuncs(key string) []string {
 			start = -1
 		}
 	}
-	// Names with non-word bytes never surface as tokens; they are rare (a
-	// dotted spelling), so the anchored scan over the sorted name list stays
-	// negligible while keeping their closure edges exact.
-	var dotted []string
-	for name := range l.prog.FuncBodies {
-		if !isTokenizable(name) {
-			dotted = append(dotted, name)
-		}
-	}
-	sort.Strings(dotted)
-	for _, name := range dotted {
-		if !seen[name] && containsWord(lower, name) {
+	for _, name := range l.nonTokenFuncNames {
+		if containsWord(lower, name) {
 			refs = append(refs, name)
 		}
 	}
-	l.refsCache[key] = refs
 	return refs
 }
 

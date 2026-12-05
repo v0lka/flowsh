@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/v0lka/flowsh/engine"
@@ -73,6 +74,23 @@ func readBashScript(t *testing.T, s bashScript) string {
 	return ""
 }
 
+// Pin one surviving concrete target per installer. For the documented
+// download residuals, also pin an observed analysis limit for that fixture;
+// the Bash report does not attribute those limits to a particular fetch.
+var officialBashFacts = map[string]struct {
+	kind         engine.EffectKind
+	target       string
+	residualNote string
+}{
+	"rustup.sh":           {engine.KindProcSpawn, "head", "dynamically-named command"},
+	"homebrew-install.sh": {engine.KindProcSpawn, "cat", "case subject is not statically decidable"},
+	"docker-install.sh":   {engine.KindProcSpawn, "echo", "case subject is not statically decidable"},
+	"uv-install.sh":       {engine.KindProcSpawn, "curl", ""},
+	"deno-install.sh":     {engine.KindProcSpawn, "unzip", "for-loop over a dynamically-known word list"},
+	"ohmyzsh-install.sh":  {engine.KindProcSpawn, "git", ""},
+	"nvm-install.sh":      {engine.KindPrivEsc, "list", ""},
+}
+
 // TestOfficialBashCorpusCovered pins §12.1 stability: every installer is
 // covered (an effect present or a sound degradation — never silence) and
 // never wiped to a bare ⊤: concrete facts (a filesystem write, a process
@@ -86,12 +104,17 @@ func TestOfficialBashCorpusCovered(t *testing.T) {
 			t.Errorf("%s: silent miss — an installer must report its effects", s.File)
 			continue
 		}
-		kinds := map[engine.EffectKind]bool{}
-		for _, e := range res.Effects {
-			kinds[e.Kind] = true
+		want, ok := officialBashFacts[s.File]
+		if !ok {
+			t.Fatalf("%s: missing fixture expectation", s.File)
 		}
-		if !kinds[engine.KindFSWrite] && !kinds[engine.KindProcSpawn] && !kinds[engine.KindFSRead] {
-			t.Errorf("%s: wiped to a bare degradation — no concrete fact survived; effects=%v", s.File, effectKeys(res))
+		if !slices.ContainsFunc(res.Effects, func(e engine.Effect) bool {
+			return e.Kind == want.kind && !e.Target.IsTop() && e.Target.Contains(want.target)
+		}) {
+			t.Errorf("%s: missing %v on %q; effects=%v", s.File, want.kind, want.target, effectKeys(res))
+		}
+		if !hasKindBash(res, engine.KindFSWrite) && !hasKindBash(res, engine.KindProcSpawn) && !hasKindBash(res, engine.KindFSRead) {
+			t.Errorf("%s: no filesystem or process effect survived; effects=%v", s.File, effectKeys(res))
 		}
 		if s.PrivEsc && !hasKindBash(res, engine.KindPrivEsc) {
 			t.Errorf("%s: the §12.1 real-PrivEsc fact is missing; effects=%v", s.File, effectKeys(res))
@@ -99,7 +122,9 @@ func TestOfficialBashCorpusCovered(t *testing.T) {
 		if !s.PrivEsc && hasKindBash(res, engine.KindPrivEsc) {
 			t.Errorf("%s: unexpected PrivEsc — update the manifest when behavior changes; effects=%v", s.File, effectKeys(res))
 		}
-		if s.NetEgress && !hasKindBash(res, engine.KindNetEgress) {
+		if s.NetEgress && !slices.ContainsFunc(res.Effects, func(e engine.Effect) bool {
+			return e.Kind == engine.KindNetEgress && !e.Target.IsBottom()
+		}) {
 			t.Errorf("%s: the pinned download fact is missing; effects=%v", s.File, effectKeys(res))
 		}
 		// A script the manifest flags as downloading but whose fetch the
@@ -108,9 +133,9 @@ func TestOfficialBashCorpusCovered(t *testing.T) {
 		// report with the sink's ⊤ — so the residual can never silently
 		// sharpen into a confident no-download verdict.
 		if s.Downloads && !s.NetEgress {
-			t.Logf("%s: the manifest's documented download residual (knownResidual): the fetch is not bound, the script must degrade loudly", s.File)
-			if !res.Conservative || !res.HasTop() {
-				t.Errorf("%s: a documented download residual must degrade loudly (conservative + ⊤), not report clean: conservative=%v top=%v", s.File, res.Conservative, res.Top)
+			if !res.Conservative || !res.HasTop() || want.residualNote == "" || !slices.Contains(res.Notes, want.residualNote) {
+				t.Errorf("%s: want conservative + ⊤ with residual diagnostic %q; conservative=%v top=%v notes=%q",
+					s.File, want.residualNote, res.Conservative, res.Top, res.Notes)
 			}
 		}
 	}

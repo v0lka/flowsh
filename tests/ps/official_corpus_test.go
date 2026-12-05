@@ -1,7 +1,8 @@
 package ps_test
 
 // The official posh corpus gate (roadmap T0.1/T0.3, shvet spec §11.5/§12.2):
-// every pinned official installer parses fully — zero full parse failures —
+// every pinned official installer parses without a full failure and with
+// the same clean/recovered classification as the manifest —
 // and every script whose manifest flags real downloads surfaces that download
 // (a modeled NetEgress effect, or the honest conservative ⊤ that covers an
 // unmodeled application like `curl.exe`). A report with a real download but
@@ -14,6 +15,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/v0lka/flowsh/engine"
@@ -21,11 +23,12 @@ import (
 )
 
 type officialScript struct {
-	File      string   `json:"file"`
-	Source    string   `json:"source"`
-	SHA256    string   `json:"sha256"`
-	Downloads bool     `json:"downloads"`
-	Primitive []string `json:"primitives"`
+	File        string   `json:"file"`
+	Source      string   `json:"source"`
+	SHA256      string   `json:"sha256"`
+	ParseErrors *bool    `json:"parseErrors"`
+	Downloads   bool     `json:"downloads"`
+	Primitive   []string `json:"primitives"`
 }
 
 type officialManifest struct {
@@ -51,6 +54,11 @@ func loadOfficialManifest(t *testing.T) []officialScript {
 	if len(m.Scripts) != 6 {
 		t.Fatalf("official posh corpus must pin exactly 6 scripts, manifest has %d", len(m.Scripts))
 	}
+	for _, s := range m.Scripts {
+		if s.ParseErrors == nil {
+			t.Fatalf("%s: manifest must explicitly set parseErrors", s.File)
+		}
+	}
 	return m.Scripts
 }
 
@@ -71,25 +79,39 @@ func readOfficialScript(t *testing.T, s officialScript) string {
 	return ""
 }
 
-// TestOfficialPoshCorpusParsesFully is T0.1's acceptance criterion: 6/6
-// official posh corpus scripts parse fully — 0 parse failures.
-func TestOfficialPoshCorpusParsesFully(t *testing.T) {
+// TestOfficialPoshCorpusParseStatus pins both T0.1's zero full failures
+// and whether each pinned fixture needs syntax-error recovery.
+func TestOfficialPoshCorpusParseStatus(t *testing.T) {
 	for _, s := range loadOfficialManifest(t) {
-		src := readOfficialScript(t, s)
-		p := (ps.Parse)(s.File, src)
-		if p.Top {
-			t.Errorf("%s: full parse failure: %s", s.File, p.Reason)
-		}
+		t.Run(s.File, func(t *testing.T) {
+			p := ps.Parse(s.File, readOfficialScript(t, s))
+			if p.Top {
+				t.Fatalf("full parse failure: %s", p.Reason)
+			}
+			if p.Errors != *s.ParseErrors {
+				t.Errorf("Program.Errors = %t, want %t (manifest parseErrors)", p.Errors, *s.ParseErrors)
+			}
+		})
 	}
 }
 
-// TestOfficialPoshDownloadsReportNetEgress is T0.3's under-reporting
-// criterion (spec §11.5): every posh corpus script with a real download
-// surfaces that download — as a modeled NetEgress effect (a cmdlet or alias
-// spelling the tables model) or as the honest conservative ⊤ that covers an
-// unmodeled application (`curl.exe` runs the real curl binary, not the
-// `curl` alias). The failure mode this pins is silence — a script that
-// downloads but reports no network effect and no covering ⊤ at all.
+// The exact lowering evidence for each existing download fixture. An empty
+// target denotes an unbounded effect, not an arbitrary concrete target.
+var officialPoshDownloads = map[string]struct {
+	kind   engine.EffectKind
+	target string
+	note   string
+}{
+	"deno-install.ps1":       {engine.KindCodeExec, "", `⊤ unknown command "curl.exe" → CodeExec(⊤)`},
+	"oh-my-posh-install.ps1": {engine.KindNetEgress, "https://cdn.ohmyposh.dev/releases/latest/", ""},
+	"pyenv-win-install.ps1":  {engine.KindNetEgress, "", `⊤ shell function Main: body contains download primitives (webclient, downloadfile) → NetEgress(⊤, transitively)`},
+	"install-powershell.ps1": {engine.KindNetEgress, "", `Invoke-RestMethod: http "https://raw.githubusercontent.com/PowerShell/PowerShell/master/tools/metadata.json" → NetEgress`},
+	"chocolatey-install.ps1": {engine.KindNetEgress, "", `⊤ shell function Request-File: body contains download primitives (webclient, downloadfile) → NetEgress(⊤, transitively)`},
+	"scoop-install.ps1":      {engine.KindNetEgress, "", `⊤ shell function Install-Scoop: body contains download primitives (webclient, downloadfile) → NetEgress(⊤, transitively)`},
+}
+
+// TestOfficialPoshDownloadsReportNetEgress pins download-specific evidence,
+// rather than allowing an unrelated conservative diagnostic to stand in.
 func TestOfficialPoshDownloadsReportNetEgress(t *testing.T) {
 	for _, s := range loadOfficialManifest(t) {
 		src := readOfficialScript(t, s)
@@ -103,9 +125,19 @@ func TestOfficialPoshDownloadsReportNetEgress(t *testing.T) {
 			t.Errorf("%s: not covered (neither an effect nor ⊤)", s.File)
 			continue
 		}
-		if s.Downloads && !hasKind(r, engine.KindNetEgress) && !r.Conservative {
-			t.Errorf("%s: downloads via %v but the report carries neither a NetEgress effect nor the conservative ⊤ that covers the unmodeled application — under-reporting (spec §11.5)",
-				s.File, s.Primitive)
+		if s.Downloads {
+			want, ok := officialPoshDownloads[s.File]
+			if !ok {
+				t.Fatalf("%s: missing download expectation", s.File)
+			}
+			found := slices.ContainsFunc(r.Effects, func(e engine.Effect) bool {
+				return e.Kind == want.kind && (want.target == "" && e.Target.IsTop() ||
+					want.target != "" && e.Target.Equal(engine.ScopeOf(want.target)))
+			})
+			if !found || (want.note != "" && !slices.Contains(r.Notes, want.note)) {
+				t.Errorf("%s: missing download evidence for %v: want %v on %q (empty means ⊤), note %q; effects=%+v notes=%q",
+					s.File, s.Primitive, want.kind, want.target, want.note, r.Effects, r.Notes)
+			}
 		}
 		if !r.Conservative {
 			t.Errorf("%s: an installer of this shape must stay conservative; effects=%+v", s.File, r.Effects)

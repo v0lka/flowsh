@@ -666,8 +666,27 @@ func buildWhy(effects []engine.Effect, ders []engine.Derivation, fallback engine
 	}
 	atoms := make(map[string][]engine.Atom, len(ders))
 	rules := make(map[string][]string, len(ders))
+	var psEgress map[string][]engine.Derivation
 	for _, d := range ders {
 		k := whyKey(d.Effect)
+		if d.Effect.Kind == engine.KindNetEgress && len(d.Rules) == 1 && strings.HasPrefix(d.Rules[0], "ps.net.egress.") {
+			// Preserve each rule with its source atoms when egresses merge.
+			// Keep the legacy generic steps alongside this evidence.
+			if psEgress == nil {
+				psEgress = make(map[string][]engine.Derivation)
+			}
+			var located []engine.Atom
+			for _, atom := range d.Atoms {
+				if atom.Loc != nil {
+					located = append(located, atom)
+				}
+			}
+			if len(located) > 0 {
+				d.Atoms = located
+				psEgress[k] = append(psEgress[k], d)
+			}
+			continue
+		}
 		atoms[k] = append(atoms[k], d.Atoms...)
 		rules[k] = append(rules[k], d.Rules...)
 	}
@@ -681,6 +700,10 @@ func buildWhy(effects []engine.Effect, ders []engine.Derivation, fallback engine
 			rs = []string{"effect.derive"}
 		}
 		out = append(out, engine.Derivation{Effect: e, Atoms: a, Rules: rs})
+		for _, d := range psEgress[k] {
+			d.Effect = e
+			out = append(out, d)
+		}
 	}
 	return engine.BuildWhy(out)
 }
