@@ -235,7 +235,6 @@ func TestExecClassD_CodeExecSink(t *testing.T) {
 func TestExecSinkSet(t *testing.T) {
 	r := newResolver(t)
 	for _, src := range []string{
-		`sh -c "rm -rf /"`,
 		`bash <<< "rm -rf /"`,
 		`python3 -c "import os"`,
 		`node -e "1"`,
@@ -246,6 +245,62 @@ func TestExecSinkSet(t *testing.T) {
 		if !hasTopKind(res, engine.KindCodeExec) {
 			t.Fatalf("%q: expected ⊤ CodeExec, got %v", src, effectKeys(res))
 		}
+	}
+}
+
+// A shell invoked with `-c CMD` runs CMD as a shell program: the command
+// string is analysed as the program it is instead of degrading the whole
+// invocation to ⊤. Shells do not attach the command to the option
+// (`bash -c'echo A'` is the rejected word `-cecho A`), so the operand follows
+// the `-c`-bearing word — including when `-c` sits in a flag cluster or follows
+// a value-taking option.
+func TestExecShellCommandString(t *testing.T) {
+	r := newResolver(t)
+	for _, tc := range []struct{ src, target string }{
+		{`bash -c 'rm -rf /tmp/x'`, "/tmp/x"},
+		{`sh -c 'rm -rf /tmp/x'`, "/tmp/x"},
+		{`dash -c 'rm -rf /tmp/x'`, "/tmp/x"},
+		{`zsh -ec 'rm -rf /tmp/x'`, "/tmp/x"},            // -c in a flag cluster
+		{`bash -o errexit -c 'rm -rf /tmp/x'`, "/tmp/x"}, // value option before -c
+		{`bash -O extglob -c 'rm -rf /tmp/x'`, "/tmp/x"}, // -O takes a value
+		{`bash -c -e 'rm -rf /tmp/x'`, "/tmp/x"},         // string is the first operand, not the next word
+		{`bash -c -- 'rm -rf /tmp/x'`, "/tmp/x"},         // -- terminates the options
+	} {
+		res := bash.ExecBash(tc.src, r)
+		if res.Top || res.HasTop() {
+			t.Fatalf("%q: unexpected ⊤: effects=%v reason=%q", tc.src, effectKeys(res), res.Reason)
+		}
+		if !hasEffect(res, engine.KindFSWrite, tc.target) {
+			t.Fatalf("%q: missing FSWrite{%s}: %v", tc.src, tc.target, effectKeys(res))
+		}
+	}
+}
+
+// An unknown or unparsable `-c` payload keeps the sink's ⊤ (no-silent-miss).
+func TestExecShellCommandStringDegrades(t *testing.T) {
+	r := newResolver(t)
+	for _, src := range []string{
+		`bash -c 'if true; then'`, // unparsable program
+		`sh -c "$UNKNOWN"`,        // payload word not statically known
+	} {
+		res := bash.ExecBash(src, r)
+		if !hasTopKind(res, engine.KindCodeExec) {
+			t.Fatalf("%q: expected ⊤ CodeExec, got %v", src, effectKeys(res))
+		}
+	}
+}
+
+// Nested `-c` payloads recurse only up to the payload bound; deeper text keeps
+// the sink's ⊤ instead of recursing without limit.
+func TestExecShellCommandStringBounded(t *testing.T) {
+	r := newResolver(t)
+	src := `rm -rf /tmp/x`
+	for i := 0; i < 8; i++ {
+		src = "bash -c '" + src + "'"
+	}
+	res := bash.ExecBash(src, r)
+	if !hasTopKind(res, engine.KindCodeExec) {
+		t.Fatalf("nested -c payload should hit the payload bound (⊤ CodeExec), got %v", effectKeys(res))
 	}
 }
 

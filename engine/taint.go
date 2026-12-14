@@ -1200,8 +1200,8 @@ func DetectExfil(effects []Effect) []Exfil {
 // network reaches a code-execution sink. Source is a NetEgress the content could
 // have arrived on; Sink is the CodeExec the analysis found reached by network
 // content (a pipe to a shell/interpreter, a source/`.` of a fetched path, a sink
-// invoked on a command substitution). The exec of a path a download wrote is
-// not currently asserted: no frontend establishes that flow.
+// invoked on a command substitution, or the execution of a file a download wrote
+// — the download-then-run chain the composition facade assembles).
 //
 // The IR carries the flow evidence per sink (Effect.NetFlow == FlowCradle) but
 // records no link from a sink to the particular egress that fed it, so Source is

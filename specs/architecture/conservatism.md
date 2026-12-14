@@ -124,7 +124,13 @@ The interpreter's budget bounds are:
   to a client that interprets it (`stdinCodeClient`: sqlite3's `.shell`, gdb's
   `shell`, an interactive SQL client's `\!`, ssh's remote login shell) emits
   `markTopEffectFlow("command language on standard input to …")`
-  (`front/bash/exec.go`).
+  (`front/bash/exec.go`). The ⊤ is additive, not a replacement: a client whose
+  row declares the effect the stdin bytes leave through keeps binding
+  (`stdinClientKeepsRow` for ssh's HOST `NetEgress`, `deferredExecutionClient`
+  for at/batch/crontab's `Persist`), so the report keeps the concrete channel
+  beside the unbounded code. For ssh the remote command words are also not
+  local operands: `sshLocalOperands` drops them from the credential-path scan,
+  because `ssh u@evil "cat .env"` reads the remote `.env`, never a local one.
 - **Command-hash opacity.** The shell's command-hash table: a dynamic
   `hash -p` leaves name resolution unbound (`markTopEffectFlow("name
   resolution unbound after a dynamic hash -p")`), and a hashed name whose

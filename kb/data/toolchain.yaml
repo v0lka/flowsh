@@ -114,6 +114,82 @@ commands:
       - spec: COMMAND
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: args}
+      # bun(1) is both a runtime/package runner (COMMAND above) and a package
+      # manager. Its dependency subcommands are positional operands exactly
+      # like npm's: `bun add`/`bun install` write node_modules and fetch from
+      # the registry (both effects), the removal synonyms delete from the
+      # store, and the bookkeeping/query forms are declared so the operands
+      # bind instead of being swallowed by the generic COMMAND operand.
+      # The runtime subcommands (run, x, exec, test, build, create) keep the
+      # generic COMMAND treatment — they execute code.
+      - spec: add
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: install
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: i
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: remove
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: rm
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: uninstall
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: update
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: upgrade
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: link
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: unlink
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: outdated
+        kind: positional
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      - spec: why
+        kind: positional
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      - spec: pm
+        kind: positional
+        effect: {kind: FSMeta, mode: Direct, valueFrom: args}
+      - spec: audit
+        kind: positional
+        effect: {kind: NetEgress, mode: Direct, valueFrom: args}
+      - spec: info
+        kind: positional
+        effect: {kind: NetEgress, mode: Direct, valueFrom: args}
+      - spec: publish
+        kind: positional
+        effect: {kind: NetEgress, mode: Direct, valueFrom: args}
       - spec: "-g"
         kind: flag
         effect: {kind: PrivEsc, mode: Conditional, valueFrom: args}

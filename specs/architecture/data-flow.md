@@ -234,6 +234,20 @@ contributes a `NetEgress` to that host, tainted with everything the same
 command read; a spelling that could be either a single-label UNC host or a
 doubled POSIX separator is not guessed and becomes a `NetEgress` over ⊤.
 
+`applyDownloadCradles` (`internal/analysis/download_cradle.go`) runs on the
+bash/POSIX path, where it assembles the download-then-run cradle the frontends
+cannot see: it collects the files an ingest write (`FSWrite` carrying
+`FlowIngest`) put on disk, then links a later execution of one of those files —
+a path-qualified invocation (`./f`, `/tmp/f`) or a script interpreter /
+`source`/`.` with the file as its script operand (`bash f`, `source f`) — by
+adding a `FlowCradle` `CodeExec` over the executed path. The link is order-aware
+(the execution must follow a `curl`/`wget` invocation) and one-sided (it only
+adds a sink), so `curl -o f … && chmod +x f && ./f` asserts a `cradleFlows`
+pair, while a download that is never executed, an execution of a file that was
+not downloaded, a download that follows the execution, and a benign consumer
+(`cat f`) do not. The PowerShell path has no per-command resolution view to
+assemble the same link and leaves the chain unasserted.
+
 The report's destructiveness is the effect-derived
 `ComputeDestructiveness` joined with the KB destructive class (bash, `.Join(kbDestruct)`)
 or the frontend escalation (PowerShell, `.Join(psDestruct)`); `Score.Destructiveness`
@@ -302,6 +316,12 @@ Features the code covers beyond the paths above, kept concise:
   implied by UNC (SMB) and `[user@]host:/path` write targets — ⊤ target when
   the spelling is ambiguous — folded with the command's read provenance (see
   the facade section; JS skips it).
+- **Download-then-run composition.** `applyDownloadCradles` links an ingest
+  write (`FSWrite` carrying `FlowIngest`) to a later execution of the same file
+  — `./f`, `/tmp/f`, `bash f`, `source f` — by adding a `FlowCradle` `CodeExec`
+  over the executed path, asserting the cradle flow the frontends cannot see
+  across two commands (bash/POSIX; order-aware (the exec must follow a
+  `curl`/`wget`) and one-sided).
 - **D6 raise-only joins.** KB destructive classes (bash, JS) and the PS
   frontend escalation join the report destructiveness and
   `Score.Destructiveness`/`Score.Grade` on all three dialect paths.

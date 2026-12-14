@@ -135,8 +135,14 @@ commands:
         effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
       # The output-to-file family (Finding 16): `--output=<file>` is documented
       # on git diff/log/show/status as "output to a specific file instead of
-      # stdout", i.e. an arbitrary-path file write.
+      # stdout", i.e. an arbitrary-path file write. git-archive(1) spells it
+      # `-o <file>` too; without an output option archive streams the archive
+      # to standard output, so the write belongs to the option, not the
+      # subcommand.
       - spec: "--output"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "-o"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
       - spec: "--git-dir"
@@ -171,6 +177,28 @@ commands:
         kind: positional
         effect: {kind: NetEgress, mode: Direct, valueFrom: args}
       - spec: checkout
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      # git-archive(1) reads the tree and writes only where --output-directory
+      # names; without it the archive streams to standard output (dx-A3).
+      - spec: archive
+        kind: positional
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      - spec: "--output-directory"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      # git-format-patch(1) writes one mbox file per commit (0001-*.patch, or
+      # --output/--output-directory's target); git-apply(1) and git-am(1)
+      # modify the worktree and the index from a patch; git-archive(1) writes
+      # the archive its -o/--output names (stdout without it). All four are
+      # file-writing subcommands.
+      - spec: format-patch
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: apply
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: am
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
       - spec: reset

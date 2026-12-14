@@ -209,6 +209,26 @@ commands:
       - spec: "-readonly"
         kind: flag
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      # Archive mode (-A/--archive, --create, --file/-f) writes the archive
+      # file --file names (dx-A3/sqlite3 archive forms).
+      - spec: "-A"
+        kind: flag
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: "--archive"
+        kind: flag
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: "-c"
+        kind: flag
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: "--create"
+        kind: flag
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: "-f"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "--file"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
       - spec: "-csv"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}

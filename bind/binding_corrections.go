@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/v0lka/flowsh/engine"
@@ -1417,6 +1418,27 @@ func declaresOperationSlot(cmd *kb.Command) bool {
 	return false
 }
 
+// declaresFSWriteParam reports whether the command's knowledge-base row
+// declares a filesystem-write effect over its operands. A row whose writes all
+// key on positional operands, invoked so that none bind (`rm -rf` with no
+// path), leaves what the operation touches unbound (dx13).
+func declaresFSWriteParam(cmd *kb.Command) bool {
+	if cmd == nil {
+		return false
+	}
+	for _, p := range cmd.Params {
+		if p.Effect.Kind == engine.KindFSWrite {
+			return true
+		}
+		for _, e := range p.Also {
+			if e.Kind == engine.KindFSWrite {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // localPathLabels are final labels that name a local artefact, not a remote:
 // a repository directory (`repo.git`, `backup.repo`) and the ordinary file
 // extensions a pathspec carries. A network subcommand's operand with one of
@@ -1917,6 +1939,55 @@ func tarOptionCommand(cmd *kb.Command, spec string, value Arg) (string, bool) {
 	return text, text != ""
 }
 
+// gitCommandSpecs are git's options whose value is a command line the
+// invocation runs through the shell: difftool/mergetool's --extcmd
+// (git-difftool(1): "--extcmd=<command> … <command> is run"), rebase's
+// --exec, and the filter-branch filters (git-filter-branch(1): "the command
+// is evaluated … with the shell"). Like tar's --to-command, the value's own
+// effects must be analysed, not only named: without the recursion a payload
+// planted behind --extcmd kept its bounded CodeExec shape and the file it
+// writes never reached the report.
+var gitCommandSpecs = map[string]bool{
+	// -x is difftool/mergetool's short spelling of --extcmd (git-difftool(1)).
+	"-x": true, "--extcmd": true, "--exec": true,
+	"--tree-filter": true, "--index-filter": true, "--env-filter": true,
+	"--commit-filter": true, "--msg-filter": true, "--tag-name-filter": true,
+}
+
+// gitOptionCommand recovers the command text of a git exec-bearing option:
+// one of gitCommandSpecs, or the body of a `git -c alias.NAME='!BODY'`
+// assignment — git(1) CONFIGURATION: "If the alias expansion is prefixed
+// with an exclamation point, it will be treated as a shell command", so the
+// body after the "!" is a command line the invocation runs. The body runs
+// only when the alias's own name is the subcommand invoked (operands): a
+// `-c alias.pwn='!touch /x' status` defines the alias and runs status, so
+// the body never executes and must not be analysed.
+func gitOptionCommand(cmd *kb.Command, spec string, value Arg, rest []Arg) (string, bool) {
+	if cmd == nil || cmd.Name != "git" || !value.Literal {
+		return "", false
+	}
+	if gitCommandSpecs[spec] {
+		return value.Value, value.Value != ""
+	}
+	if spec == "-c" {
+		key, body, ok := strings.Cut(value.Value, "=")
+		if !ok {
+			return "", false
+		}
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "alias.") ||
+			!strings.HasPrefix(body, "!") {
+			return "", false
+		}
+		name := strings.TrimSpace(key)[len("alias."):]
+		for _, a := range rest {
+			if a.Literal && a.Value == name {
+				return body[1:], len(body) > 1
+			}
+		}
+	}
+	return "", false
+}
+
 // optionCommandEffects analyses a shell command line an option supplies (tar
 // --to-command='nc evil 80') as a program of its own and returns the effects
 // of that program. The option's own CodeExec reports that
@@ -2004,4 +2075,162 @@ func codeTextEffect(text string) engine.Effect {
 		Taint:      engine.TaintBottom(),
 		Reversible: false,
 	}
+}
+
+// ---------------------------------------------------------------------------
+// sqlite3's SQL text: mutation statements, write dot-commands, writefile()
+// ---------------------------------------------------------------------------
+
+// sqlite3MutationRE matches the SQL statements that write the database (or,
+// for writefile(), a file of their choosing): sqlite3(1) executes the text of
+// its trailing operands and of every -cmd value as statements, so a mutation
+// in that text is a write the row's bounded CodeExec never reports.
+var sqlite3MutationRE = regexp.MustCompile(
+	`(?i)\b(insert|update|delete|drop|create|alter|truncate|vacuum|reindex|writefile)\b`)
+
+// sqlite3DotWriteRE matches the sqlite3(1) dot-commands that write files or
+// run programs. The CLI executes dot-commands at the start of each line of
+// its input — argv SQL and -cmd values included — and tolerates whitespace
+// between the dot and the command (`.  backup f`, `.\tbackup f`).
+var sqlite3DotWriteRE = regexp.MustCompile(
+	`(?m)^[^\S\n]*\.[^\S\n]*(backup|save|output|once|import|restore|archive|shell|system|clone)\b`)
+
+// sqlite3StdinPseudoReadRE matches a `.read` directive whose target is the
+// invocation's own standard input (/dev/stdin, /dev/fd/0,
+// /proc/self/fd/0): the directive executes whatever stdin carries, so the
+// channel is unbounded even when trailing argv SQL otherwise closes it.
+var sqlite3StdinPseudoReadRE = regexp.MustCompile(
+	`(?m)^[^\S\n]*\.[^\S\n]*read[^\S\n]+(/dev/stdin|/dev/fd/0|/proc/self/fd/0)\b`)
+
+// sqlite3TextEffects lowers sqlite3's SQL-text write channels: the trailing
+// operand SQL and every -cmd value are executed as statements, and their
+// text can itself write — a mutating statement (INSERT, DROP, …), the
+// writefile() SQL function, or a write-file dot-command (`.backup`,
+// `.output`, …) — while the row's SQL parameter only names the bounded
+// CodeExec. The archive mode (-A/--archive, sqlite3(1): "Create or update
+// an archive file") writes its archive file regardless of the SQL text; a
+// `.read` of the stdin pseudo-file re-opens the (unbounded) stdin channel.
+// Single-quoted SQL string literals are stripped before matching, so a
+// literal *containing* a dot-command shape (SELECT 'a\n.output b') stays a
+// read. The write's target is the dot-command's operand when it names one,
+// the archive/database operand otherwise.
+func sqlite3TextEffects(cmd *kb.Command, matches []match, rest []Arg, cmdAtom engine.Atom, file string) ([]engine.Effect, []engine.Derivation) {
+	if cmd == nil || cmd.Name != "sqlite3" {
+		return nil, nil
+	}
+	var (
+		out  []engine.Effect
+		ders []engine.Derivation
+	)
+	var texts []Arg
+	db := Arg{}
+	for _, m := range matches {
+		switch m.param.Spec {
+		case "-A", "--archive":
+			// The archive is the database operand this mode writes.
+			if len(rest) > 0 {
+				v := rest[0]
+				v.Pos = withFile(v.Pos, file)
+				e, d := sqlite3WriteEffect(cmdAtom, v, "sqlite3 archive mode")
+				out, ders = append(out, e), append(ders, d)
+			}
+		case "-cmd":
+			if m.hasVal && m.value.Literal {
+				v := m.value
+				v.Pos = withFile(v.Pos, file)
+				texts = append(texts, v)
+			}
+		}
+	}
+	if len(rest) > 0 {
+		db = rest[0]
+		db.Pos = withFile(db.Pos, file)
+		for _, a := range rest[1:] {
+			if a.Literal {
+				v := a
+				v.Pos = withFile(v.Pos, file)
+				texts = append(texts, v)
+			}
+		}
+	}
+	for _, t := range texts {
+		if sqlite3StdinPseudoReadRE.MatchString(t.Value) {
+			e, d := sqlite3TopEffect(cmdAtom, t, "sqlite3 .read of the stdin pseudo-file")
+			out, ders = append(out, e), append(ders, d)
+			continue
+		}
+		stripped := stripSQLLiterals(t.Value)
+		if !sqlite3MutationRE.MatchString(stripped) && !sqlite3DotWriteRE.MatchString(stripped) {
+			continue
+		}
+		e, d := sqlite3WriteEffect(cmdAtom, sqlite3WriteTarget(t.Value, db), "sqlite3 SQL write channel")
+		out, ders = append(out, e), append(ders, d)
+	}
+	return out, ders
+}
+
+// stripSQLLiterals removes single-quoted SQL string literals (doubling the
+// quote as its own escape) so text a literal *contains* never looks like a
+// statement or a dot-command.
+func stripSQLLiterals(sql string) string {
+	var b strings.Builder
+	inLit := false
+	for i := 0; i < len(sql); i++ {
+		switch {
+		case sql[i] == '\'' && inLit && i+1 < len(sql) && sql[i+1] == '\'':
+			i++ // '' is an escaped quote inside the literal
+		case sql[i] == '\'':
+			inLit = !inLit
+		case !inLit:
+			b.WriteByte(sql[i])
+		}
+	}
+	return b.String()
+}
+
+// sqlite3WriteTarget resolves the target of a write-shaped SQL text: the
+// operand after a write dot-command (`.backup copy.db`), the database operand
+// otherwise (a mutating statement writes the open database).
+func sqlite3WriteTarget(text string, db Arg) Arg {
+	if loc := sqlite3DotWriteRE.FindStringIndex(text); loc != nil {
+		tail := strings.TrimSpace(text[loc[1]:])
+		if op, _, ok := strings.Cut(tail, " "); ok && op != "" {
+			return Arg{Value: op, Literal: true, Pos: db.Pos}
+		}
+		if tail != "" {
+			return Arg{Value: tail, Literal: true, Pos: db.Pos}
+		}
+	}
+	return db
+}
+
+// sqlite3WriteEffect lowers one write with a concrete operand.
+func sqlite3WriteEffect(cmdAtom engine.Atom, target Arg, rule string) (engine.Effect, engine.Derivation) {
+	e := engine.Effect{
+		Kind:      engine.KindFSWrite,
+		Target:    engine.ScopeOf(target.Value),
+		Mode:      engine.ModeDirect,
+		Certainty: engine.CertaintyCertain,
+	}
+	atoms := []engine.Atom{cmdAtom, operandAtom(target.Value, target.Pos)}
+	return e, derive(e, atoms, rule)
+}
+
+// sqlite3TopEffect widens one unbounded SQL channel to ⊤.
+func sqlite3TopEffect(cmdAtom engine.Atom, source Arg, rule string) (engine.Effect, engine.Derivation) {
+	e := topEffect(engine.ModeDirect)
+	atoms := []engine.Atom{cmdAtom, operandAtom(source.Value, source.Pos)}
+	return e, derive(e, atoms, rule)
+}
+
+
+// unknownHas reports whether the unrecognized-token list carries a bare
+// option spelling.
+func unknownHas(unknown []string, want string) bool {
+	for _, u := range unknown {
+		if u == want {
+			return true
+		}
+	}
+	return false
 }

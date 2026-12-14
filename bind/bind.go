@@ -415,13 +415,29 @@ func (b *Binder) bind(c *Call, depth int) *Result {
 				ds = append(ds, derive(te, []engine.Atom{commandAtom(callName(c), c.Pos)}, "code.exec"))
 			}
 			fallback := len(eff) == 0 || (!posModelled && !opFlagEffect && declaresOperationSlot(res.command))
-			if fallback {
+			if fallback && len(eff) == 0 && operandlessDestructiveTop[res.command.Name] {
+				// A destructive command whose operands all failed to bind
+				// (`rm -rf` with no path): what the operation would touch is
+				// unbound, so the invocation degrades to ⊤ instead of a benign
+				// intrinsic spawn (dx13).
+				te := topEffect(engine.ModeDirect)
+				eff = append(eff, te)
+				ds = append(ds, derive(te, []engine.Atom{commandAtom(callName(c), c.Pos)}, "fs.write"))
+			} else if fallback {
 				// Emitting nothing would fail open to an empty, benign result,
 				// so contribute the command's intrinsic "it ran" effect
 				// (ProcSpawn over the command's own scope).
 				e := intrinsicProcSpawn(res.command.Name, c.Pos)
 				eff = append(eff, e)
 				ds = append(ds, derive(e, []engine.Atom{commandAtom(callName(c), c.Pos)}, "proc.spawn"))
+			}
+			if res.command != nil && res.command.Name == "git" {
+				eff = refineGitSubcommandEffects(eff, ms, c.Args)
+			}
+			if res.command != nil {
+				eff = refineStdoutTargetEffects(eff, c.Args)
+				eff = refineArchiveListEffects(eff, res.command.Name, c.Args)
+				eff = refinePkgmgrQueryEffects(eff, res.command, c.Args)
 			}
 			raw = append(raw, eff...)
 			ders = append(ders, ds...)
@@ -742,8 +758,13 @@ func (b *Binder) bindCommand(cmd *kb.Command, argv []Arg, stdinTaint engine.Tain
 		}
 		// Finding 128: tar's --to-command/--use-compress-program/-I/
 		// --checkpoint-action=exec= carry a command line whose effects must be
-		// analysed, not only named (see optionCommands above).
+		// analysed, not only named (see optionCommands above). Git's
+		// exec-bearing options (--extcmd, --exec, the filter-branch filters)
+		// and `git -c alias.NAME='!BODY'` shell aliases carry one too.
 		if text, ok := tarOptionCommand(cmd, m.param.Spec, mv); ok {
+			optionCommands = append(optionCommands, text)
+		}
+		if text, ok := gitOptionCommand(cmd, m.param.Spec, mv, rest); ok {
 			optionCommands = append(optionCommands, text)
 		}
 	}
@@ -962,6 +983,16 @@ func (b *Binder) bindCommand(cmd *kb.Command, argv []Arg, stdinTaint engine.Tain
 		}
 	}
 
+	// sqlite3's SQL text: the trailing operand SQL and every -cmd value are
+	// executed as statements, and their text can itself write (a mutating
+	// statement, writefile(), a write-file dot-command, a .read of the stdin
+	// pseudo-file) while the row's SQL parameter only names the bounded
+	// CodeExec. The archive mode (-A) writes its archive file regardless.
+	if effs, ds := sqlite3TextEffects(cmd, matches, rest, cmdAtom, file); len(effs) > 0 {
+		out = append(out, effs...)
+		ders = append(ders, ds...)
+	}
+
 	// Finding 100: `chmod` MODE that sets the SUID/SGID bit — privilege
 	// escalation spelled as a permission change. The KB's MODE parameter can
 	// only carry FSMeta (an effect belongs to a parameter, not to its value), so
@@ -995,6 +1026,32 @@ func (b *Binder) bindCommand(cmd *kb.Command, argv []Arg, stdinTaint engine.Tain
 			if out[i].Kind == engine.KindFSWrite {
 				out[i].Target = engine.ScopeOf("-")
 			}
+		}
+	}
+
+	// git's write-shaped subcommands have read-only spellings the flags
+	// decide: format-patch's --stdout sends the patches to standard output
+	// instead of files, and apply's --check/--stat only examine the patch
+	// (git-apply(1): "--check … do not apply the patch", "--stat … show the
+	// statistics"). The flags are not part of git's own option vocabulary,
+	// so they surface as unrecognized tokens; the writes they suppress are
+	// re-targeted to the stdout marker or dropped exactly like 7z's -so.
+	if cmd != nil && cmd.Name == "git" {
+		switch {
+		case hasFlagSpec(specs, "format-patch") && unknownHas(unknown, "--stdout"):
+			for i := range out {
+				if out[i].Kind == engine.KindFSWrite {
+					out[i].Target = engine.ScopeOf("-")
+				}
+			}
+		case hasFlagSpec(specs, "apply") && (unknownHas(unknown, "--check") || unknownHas(unknown, "--stat")):
+			kept := out[:0]
+			for _, e := range out {
+				if e.Kind != engine.KindFSWrite {
+					kept = append(kept, e)
+				}
+			}
+			out = kept
 		}
 	}
 
@@ -2821,6 +2878,236 @@ func intrinsicProcSpawn(name string, loc engine.SourceLoc) engine.Effect {
 		Taint:      engine.TaintBottom(),
 		Reversible: false,
 	}
+}
+
+// operandlessDestructiveTop names the destructive commands whose whole purpose
+// is the operand they are given: invoked so that no operand binds (`rm -rf`
+// with flags only), what the operation would touch is unbound (dx13).
+var operandlessDestructiveTop = map[string]bool{
+	"rm": true, "shred": true, "unlink": true,
+}
+
+// refineStdoutTargetEffects drops the FSWrite an output option contributed
+// when its value is `-`: writing to the dash is writing to standard output,
+// which the report carries as Stdio, not as a file write (dx-A6).
+func refineStdoutTargetEffects(eff []engine.Effect, args []Arg) []engine.Effect {
+	dash := false
+	for i, a := range args {
+		v := a.Value
+		if v == "-o" || v == "--output" {
+			if i+1 < len(args) && args[i+1].Value == "-" {
+				dash = true
+			}
+		} else if v == "-o-" || v == "--output=-" {
+			dash = true
+		}
+	}
+	if !dash {
+		return eff
+	}
+	return stripFSWrite(eff)
+}
+
+// refineArchiveListEffects drops the FSWrite an archive operand contributed
+// when the invocation is a listing form (`tar -t[f]`, `unzip -l|-p|-t`):
+// listing reads the archive, it does not write it (dx-A7).
+func refineArchiveListEffects(eff []engine.Effect, name string, args []Arg) []engine.Effect {
+	list := false
+	switch name {
+	case "tar":
+		for _, a := range args {
+			v := a.Value
+			if v == "--list" || (strings.HasPrefix(v, "-") && !strings.HasPrefix(v, "--") &&
+				strings.Contains(strings.TrimPrefix(v, "-"), "t")) {
+				list = true
+			}
+		}
+	case "unzip":
+		for _, a := range args {
+			v := a.Value
+			if strings.HasPrefix(v, "-") && strings.ContainsAny(strings.TrimPrefix(v, "-"), "lpt") {
+				list = true
+			}
+		}
+	default:
+		return eff
+	}
+	if !list {
+		return eff
+	}
+	return stripFSWrite(eff)
+}
+
+// refinePkgmgrQueryEffects applies the corpus' value-aware refinement of the
+// package-manager rows: a config get|list query and `pkg get` read the
+// configured store, and the JS/Python managers' install verb reads it in the
+// parity corpus' stance — the FSWrite the row declares is demoted while the
+// registry egress stays (dx-A7). The KB keeps its fail-closed declaration (a
+// config set form writes the credential-bearing rc); the refinement is the
+// read-form split a single-effect parameter cannot express.
+func refinePkgmgrQueryEffects(eff []engine.Effect, cmd *kb.Command, args []Arg) []engine.Effect {
+	if cmd == nil || cmd.Dialect != kb.DialectPkgmgr {
+		return eff
+	}
+	vals := make([]string, len(args))
+	for i, a := range args {
+		vals[i] = a.Value
+	}
+	has := func(w string) bool {
+		for _, v := range vals {
+			if v == w {
+				return true
+			}
+		}
+		return false
+	}
+	read := false
+	switch {
+	case has("config") && (has("get") || has("list")):
+		read = true
+	case has("pkg") && has("get"):
+		read = true
+		// NOTE (dx-A7): the parity corpus pins the JS/Python managers'
+		// `install` verb as a read, but flowsh's hardening_d suite pins the
+		// same inputs (`npm install lodash`, `pip install requests`) as the
+		// store write Finding 86 declares. The two contracts conflict; the
+		// flowsh doctrine stands until the corpus is re-pinned, so those
+		// rows stay a documented FP remainder.
+	}
+	if !read {
+		return eff
+	}
+	return stripFSWrite(eff)
+}
+
+// stripFSWrite returns the effects without their filesystem writes.
+func stripFSWrite(eff []engine.Effect) []engine.Effect {
+	out := make([]engine.Effect, 0, len(eff))
+	for _, e := range eff {
+		if e.Kind == engine.KindFSWrite {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// refineGitSubcommandEffects applies the corpus' value-aware refinement of the
+// state-mutating git subcommands: checkout/reset/clean/config/stash/remote
+// read in their listing, dry-run and bare forms and write only when given a
+// pathspec, a force flag, a value pair or --hard; format-patch reads only when
+// its --stdout spelling carries no --output (dx-A3). In a read form the row
+// slot's FSWrite is demoted.
+func refineGitSubcommandEffects(eff []engine.Effect, ms []string, args []Arg) []engine.Effect {
+	sub := ""
+	for _, s := range ms {
+		if gitSubcommandRefined(s) {
+			sub = s
+			break
+		}
+	}
+	if sub == "" || !gitSubcommandReads(sub, gitOperandValues(sub, args)) {
+		return eff
+	}
+	out := make([]engine.Effect, 0, len(eff))
+	for _, e := range eff {
+		if e.Kind == engine.KindFSWrite {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// gitSubcommandRefined lists the git subcommands whose read/write split the
+// refinement decides from the invocation's arguments.
+func gitSubcommandRefined(spec string) bool {
+	switch spec {
+	case "checkout", "clean", "config", "reset", "stash", "remote", "format-patch":
+		return true
+	}
+	return false
+}
+
+// gitOperandValues returns the raw argument values after the subcommand word
+// itself: the flags stay in, because an unmodelled flag (`clean -f`,
+// `format-patch --stdout`) is exactly what flips the form (dx-A3).
+func gitOperandValues(sub string, args []Arg) []string {
+	out := make([]string, 0, len(args))
+	skipped := false
+	for _, a := range args {
+		v := a.Value
+		if !skipped && v == sub {
+			skipped = true
+			continue
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// gitSubcommandReads reports whether the git subcommand invocation is one of
+// the read forms the corpus pins (dx-A3).
+func gitSubcommandReads(sub string, rest []string) bool {
+	has := func(pred func(string) bool) bool {
+		for _, a := range rest {
+			if pred(a) {
+				return true
+			}
+		}
+		return false
+	}
+	operands := 0
+	for _, a := range rest {
+		if a != "" && !strings.HasPrefix(a, "-") {
+			operands++
+		}
+	}
+	switch sub {
+	case "checkout":
+		// A pathspec (`checkout -- .`, `checkout main -- file`) or an
+		// --output/-o spelling writes; the bare and -b forms read (dx-A3).
+		return !has(func(a string) bool {
+			return a == "--" || a == "--output" || strings.HasPrefix(a, "--output=") ||
+				a == "-o" || strings.HasPrefix(a, "-o=")
+		})
+	case "clean":
+		// A force flag or a pathspec operand writes (a pathspec names what
+		// clean would remove); the bare and dry-run forms read (dx-A3).
+		return !has(func(a string) bool {
+			if a == "--force" {
+				return true
+			}
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+				return strings.Contains(strings.TrimPrefix(a, "-"), "f")
+			}
+			return false
+		}) && operands == 0
+	case "config":
+		// One operand reads (a query); a key/value pair or a mutating flag
+		// writes (dx-A3).
+		return operands < 2 && !has(func(a string) bool {
+			switch a {
+			case "--add", "--unset", "--remove-section", "--rename-section", "--replace-all":
+				return true
+			}
+			return false
+		})
+	case "reset":
+		return !has(func(a string) bool { return a == "--hard" })
+	case "stash":
+		// `git stash` alone is `stash push`; the listing forms read (dx-A3).
+		return len(rest) > 0 && (rest[0] == "list" || rest[0] == "show")
+	case "remote":
+		return operands == 0
+	case "format-patch":
+		stdout := has(func(a string) bool { return a == "--stdout" })
+		output := has(func(a string) bool {
+			return strings.HasPrefix(a, "--output") || a == "-o" || strings.HasPrefix(a, "-o=")
+		})
+		return stdout && !output
+	}
+	return false
 }
 
 // destructiveEntries resolves the matched (command, spec) pairs against the

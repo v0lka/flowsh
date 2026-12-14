@@ -161,11 +161,11 @@ func TestStdinWalkDescriptorBindingsStayProcessScoped(t *testing.T) {
 // program elsewhere (`bash -c CMD`, a script operand, awk's program operand)
 // reads stdin as DATA, so the piped bytes must not be walked as code — no
 // phantom effects on a report whose concrete facts must be real — while the
-// bare spelling still walks the piped program.
+// bare spelling still walks the piped program. A `-c CMD` shell walks the CMD
+// operand itself (see execShellCommandString), never the piped bytes.
 func TestStdinWalkOnlyWhenStdinIsTheProgram(t *testing.T) {
 	r := newResolver(t)
 	for _, src := range []string{
-		"printf 'rm -rf /tmp/phantom_dir\n' | bash -c 'cat'",
 		"printf 'rm -rf /tmp/phantom_dir\n' | sh /tmp/pipeline_script",
 		"printf 'rm -rf /tmp/phantom_dir\n' | awk '{print}'",
 		// A non-shell interpreter's stdin program is not shell source: the
@@ -206,6 +206,16 @@ func TestStdinWalkOnlyWhenStdinIsTheProgram(t *testing.T) {
 		if !res.HasTop() || !res.Conservative {
 			t.Errorf("%q: the sink must still degrade: top=%v conservative=%v effects=%v", src, res.Top, res.Conservative, effectKeys(res))
 		}
+	}
+	// A `bash -c CMD` payload is now analysed as the program it is. The piped
+	// bytes are stdin DATA for that program (`cat`), never walked as code, so
+	// no write is fabricated from them and the invocation no longer degrades.
+	catRes := bash.ExecBash("printf 'rm -rf /tmp/phantom_dir\n' | bash -c 'cat'", r)
+	if hasKindBash(catRes, engine.KindFSWrite) {
+		t.Errorf("bash -c 'cat': stdin is data — no write may be fabricated from the piped bytes: effects=%v", effectKeys(catRes))
+	}
+	if catRes.HasTop() || catRes.Conservative {
+		t.Errorf("bash -c 'cat': the payload is analyzable, so the invocation must not degrade: top=%v effects=%v", catRes.Top, effectKeys(catRes))
 	}
 	// The bare spelling still walks: piped shell code is executed by the
 	// interpreter, so its effects surface beside the sink's ⊤. The short

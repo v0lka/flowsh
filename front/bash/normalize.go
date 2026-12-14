@@ -1068,6 +1068,14 @@ var wrapperSpecs = map[string]*wrapperSpec{
 	// The ARCH word is only consumed when it actually names an architecture:
 	// consuming the program word as ARCH (`setarch -R rm -rf /x`) would bind
 	// `-rf` as the payload command and fabricate the report.
+	// arch (the macOS/BSD sibling of setarch) runs the command that follows
+	// under a selected architecture: `arch -arm64 cmd`. The architecture word
+	// arrives flag-shaped, so the option run consumes it like any other
+	// unknown flag; a command-less `arch` prints the current architecture and
+	// stays on its own knowledge-base row (Stdio), hence requirePayload.
+	"arch": {
+		requirePayload: true,
+	},
 	WrapSetarch: {
 		fixedArgs:      1,
 		fixedIfIn:      setarchArchitectures,
@@ -1214,6 +1222,31 @@ func (s *wrapperSpec) dynamicValueOption(prefix string) ([]string, bool) {
 // It returns the wrapper chain (outermost first), the environment assignments
 // the wrappers contributed, and the index of the first word that is part of the
 // effective command (== len(words) when nothing remains).
+// plainLitWord reports whether the word is a single unquoted literal part, so
+// its text is subject to brace expansion; a quoted word (`'{rm,}'`) is not.
+func plainLitWord(w *syntax.Word) bool {
+	if w == nil || len(w.Parts) != 1 {
+		return false
+	}
+	_, ok := w.Parts[0].(*syntax.Lit)
+	return ok
+}
+
+// braceAlternatives expands a single-level brace-alternative word
+// (`{env,}` → ["env", ""], `{a,b}` → ["a", "b"]); nil when the text is not a
+// brace-alternative shape (dx18).
+func braceAlternatives(raw string) []string {
+	if len(raw) < 3 || raw[0] != '{' || raw[len(raw)-1] != '}' || !strings.Contains(raw, ",") {
+		return nil
+	}
+	inner := raw[1 : len(raw)-1]
+	// One level only: a nested or ranged brace is not an alternative list.
+	if strings.ContainsAny(inner, "{}") {
+		return nil
+	}
+	return strings.Split(inner, ",")
+}
+
 func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, int) {
 	var (
 		wrappers []*Wrapper
@@ -1224,6 +1257,25 @@ func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, int) {
 		raw, ok := literalOf(words[i])
 		if !ok {
 			break
+		}
+		// An unquoted brace-alternative head (`{env,} rm …`, `{nice,} rm …`)
+		// expands to its alternatives as separate words; the empty alternative
+		// vanishes in word splitting. Splice the non-empty alternatives in and
+		// restart the peel so the expanded head binds as the wrapper it names;
+		// a quoted head is a plain literal word with no expansion (dx18).
+		if plainLitWord(words[i]) {
+			if alts := braceAlternatives(raw); alts != nil {
+				expanded := make([]*syntax.Word, 0, len(alts)+len(words)-i-1)
+				for _, alt := range alts {
+					if alt == "" {
+						continue
+					}
+					expanded = append(expanded, &syntax.Word{Parts: []syntax.WordPart{&syntax.Lit{Value: alt}}})
+				}
+				words = append(expanded, words[i+1:]...)
+				i = 0
+				continue
+			}
 		}
 		// A wrapper written with a path prefix or escaping (`/usr/bin/timeout`,
 		// `\env`, `e\nv`, `./timeout`) names the same program as the bare

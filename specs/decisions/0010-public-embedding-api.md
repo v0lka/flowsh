@@ -76,6 +76,14 @@ behaviour (argument/stdin reading, text/JSON rendering, exit codes) stays in
 `cmd/flowsh` and does not leak into the API, and the API exposes only the
 analyse → `*Report` operation, not the CLI's rendering.
 
+> **Historical record.** The API has since gained an additive second value
+> surface: the shell parse surface (`api.Parse`, `api.Surface` and its member
+> types), which reports the syntax of a shell source rather than its effects
+> (see [ADR-0021](./0021-public-parse-surface.md) and the
+> [parse surface contract](../contracts/parse.md)). The paragraph's point
+> still holds — the CLI's argument/stdin/rendering behaviour stays in
+> `cmd/flowsh` — but the API is no longer limited to the report operation.
+
 The **corpus harness is deliberately not re-exported**: `Case`, `LoadCorpus`,
 `CorpusDir`, `CorpusDirFrom`, `Filter`, the `Group*` constants and
 `GuardFallClasses` remain internal testing aids. In-module tests (including the
@@ -90,6 +98,12 @@ Versioning is unchanged and orthogonal: the embedding surface is pinned by the
 two report-contract constants — `SchemaVersion` (`effect-ir/v1`) for the effect
 IR shape and `ToolVersion` (`flowsh/v1`) for the document as a whole — not by
 the module version or by the package's API shape.
+
+> **Historical record.** The additive parse surface now carries its own
+> independent tag, `SurfaceVersion` (`parse-surface/v1`), beside the report
+> tags (see [ADR-0021](./0021-public-parse-surface.md)); the report's live tags
+> are stated in the Status note above. The paragraph's rule — pin to a
+> contract tag, never to a module version — still holds for each surface.
 
 ## Consequences
 

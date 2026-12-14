@@ -7,7 +7,7 @@ This component documents the wrapper machinery of the bash frontend: the closed 
 ## Key Files
 
 - `front/bash/normalize.go` — `wrapperSpec` (the per-wrapper consumption spec), `wrapperSpecs` (the closed 41-entry inventory), `commandStringWrappers`, `takesValue`/`dynamicValueOption`, `unwrap` (the peel loop), `ipNetnsExec`, `setarchArchitectures`, `SudoValueOpts`, and the find(1) payload extraction (`findExecActions`/`findPayloads`/`findPayload`).
-- `front/bash/exec.go` — `commandStringPayload`/`wrapperCommandString`/`wrapperOptionsCommandString` (execution-time analysis of `-c` command strings), the find-payload dispatch (bounded by `maxFindDepth`), and the ⊤ "wrapper consumed the whole command line" degrade.
+- `front/bash/exec.go` — `commandStringPayload`/`wrapperCommandString`/`wrapperOptionsCommandString` (execution-time analysis of wrapper `-c` command strings), `shellCommandString`/`execShellCommandString` (recursion into a shell binary's own `-c CMD`), the find-payload dispatch (bounded by `maxFindDepth`), and the ⊤ "wrapper consumed the whole command line" degrade.
 
 ## Behavior
 
@@ -91,6 +91,12 @@ Payload wrappers whose command-less form is a query or usage error — peeled on
 ### Command-string wrappers (`commandStringWrappers`)
 
 `su`, `runuser`, `script` and `flock` take their payload as a *shell command string* (`su -c CMD`, `script -c CMD [FILE]`, `flock -c CMD FILE`) rather than as argv words. The word-level peel cannot express that payload, so `front/bash/exec.go` extracts the string, parses it as the shell line it is, and analyses it as the invocation it performs — degrading to ⊤ ("wrapper payload is a command string the analysis cannot bound") when it cannot be bound. The command-name-to-option mapping lives in `exec.go` (`wrapperCommandStringOpts`), keeping the normalizer free of binding decisions. `flock` is therefore a word-peel wrapper for its `FILE COMMAND` form *and* a command-string wrapper for its `-c` form.
+
+### Shell `-c` command strings (`bash -c CMD`)
+
+A shell binary invoked with `-c CMD` (`sh`, `bash`, `dash`, `ash`, `zsh`, `ksh`, `ksh93` — `shellProgramShells`) runs CMD as a shell program. The shell is a code-execution *sink*, so the invocation used to degrade to ⊤ `CodeExec`; instead `shellCommandString` extracts the command operand and `execShellCommandString` analyses it as the program it is, bounded by `maxPayloadDepth` and the `maxNestingDepth` parse guard, in the same fresh external-shell state the statically-known-stdin walk uses (`execChildShellProgram`). A literal payload therefore yields its real effects (`bash -c 'rm -rf /tmp/x'` → `FSWrite /tmp/x`) and a pipeline payload yields its real flows (`sh -c 'curl X | sh'` → a cradle); an unknown, empty-of-operand, or unparsable payload keeps the sink's ⊤ (`no-silent-miss`).
+
+Shells do **not** attach the command to the option: `bash -c'echo A'` is the single word `-cecho A`, which real bash rejects ("option requires an argument"), so the command string is the first non-option operand after the invocation's option words (`bash -c -e CMD` still runs CMD). `shellCommandString` scans those option words, honouring flag clusters (`-ec`), value-taking `-o`/`-O` (separated value), long `--rcfile`/`--init-file`, and the `--` terminator. The walked payload is the shell's program, never its stdin: `printf … | bash -c 'cat'` feeds the payload stdin as *data* and does not walk the piped bytes. csh/tcsh and fish are deliberately absent from `shellProgramShells` — their `-c` text is not sh source, so they stay ⊤ sinks.
 
 ### The multi-word wrapper (`ip netns exec`)
 

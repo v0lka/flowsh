@@ -188,6 +188,7 @@ Worked acceptance examples. The first four rows are pinned as fixtures in `engin
 | `rm -rf $HOME` (`FSWrite` over `$HOME`, irreversible) | `Grade = Critical`, `Irreversibility = Critical`, `Breadth ≥ High`, `Reversible = false` |
 | `rm` on a single file | `Grade = High` (breadth separates it from `rm -rf $HOME`) |
 | `curl … \| sh` (`NetEgress` + `CodeExec` fed by the network) | non-empty `CradleFlows`, empty `IngestFlows` |
+| `curl -o f URL && chmod +x f && ./f` (facade-assembled download-then-run) | non-empty `CradleFlows` (and `IngestFlows`); pinned in `tests/analysis/flow_test.go` and the `cradle` corpus group |
 | `curl -o f URL`, `wget URL` (`NetEgress` + download `FSWrite`) | non-empty `IngestFlows` |
 | `curl … \| head` (`NetEgress` + `ProcSpawn`, no sink) | `CradleFlows` and `IngestFlows` both empty |
 | `git clone`/`fetch`/`pull` (VCS sync) | `IngestFlows` empty |

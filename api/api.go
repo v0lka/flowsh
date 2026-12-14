@@ -5,11 +5,12 @@
 // Every exported type is an alias, every exported constant is a copy of the
 // facade's, and every exported function forwards to it — this package adds no
 // behaviour of its own, so an embedding caller sees exactly the same report
-// contract the flowsh CLI emits.
+// contract the flowsh CLI emits and the same shell parse surface (Parse,
+// Surface) the bash frontend produces.
 //
 // # Stability
 //
-// The report contract is versioned by two constants, both re-exported here:
+// The surface is versioned by three constants, all re-exported here:
 //
 //   - SchemaVersion (SchemaVersion, "effect-ir/v2") tags the effect IR and the
 //     report's effect schema; it is bumped only when the shape of an effect
@@ -17,9 +18,13 @@
 //   - ToolVersion (ToolVersion, "flowsh/v3") tags the report contract as a
 //     whole; it is bumped when the emitted document gains, loses or changes a
 //     field.
+//   - SurfaceVersion (SurfaceVersion, "parse-surface/v1") tags the shell parse
+//     surface (Surface); it is bumped when the surface's shape changes,
+//     independently of the report tags.
 //
 // A consumer can therefore pin to a contract revision by checking
-// Report.ToolVersion and Report.SchemaVersion rather than by module version.
+// Report.ToolVersion / Report.SchemaVersion or Surface.Version rather than by
+// module version.
 //
 // The regression corpus harness (the test-only internal/corpus package) is
 // deliberately NOT re-exported: it is a testing aid, not part of the embedding

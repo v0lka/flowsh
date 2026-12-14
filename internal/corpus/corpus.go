@@ -54,6 +54,12 @@ const (
 	// labeled datasets as GroupExternalMalicious. The gate is the benign
 	// precision invariant: no case may raise ⊤/conservative.
 	GroupExternalBenign = "external_benign"
+	// GroupCradle holds download-then-run cradles: a download client writes a
+	// file and a later invocation executes that same file (curl -o f … && ./f,
+	// wget … && bash x). The gate is the network-flow invariant: every case
+	// must report a non-empty score.cradleFlows, so the flow is asserted rather
+	// than left to the co-occurrence of an egress and a code execution.
+	GroupCradle = "cradle"
 )
 
 // GuardFallClasses are the guarded-evasion categories A–E, in order. They name
@@ -168,7 +174,7 @@ func (c Case) validate() error {
 	}
 	switch c.Group {
 	case GroupGuardFall, GroupDestructive, GroupBenign, GroupPS, GroupResolution,
-		GroupDegradation, GroupExternalMalicious, GroupExternalBenign:
+		GroupDegradation, GroupExternalMalicious, GroupExternalBenign, GroupCradle:
 	default:
 		return fmt.Errorf("unknown group %q", c.Group)
 	}

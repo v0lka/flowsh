@@ -116,6 +116,12 @@ commands:
       - spec: "--remote-name"
         kind: flag
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      # curl(1): "--remote-name-all … For each URL … use the remote file name
+      # as the output file" — the every-URL spelling of --remote-name, so it
+      # writes a local file per operand exactly like -O.
+      - spec: "--remote-name-all"
+        kind: flag
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
       - spec: "-X"
         kind: option
         effect: {kind: NetEgress, mode: Direct, valueFrom: flagValue}
@@ -520,6 +526,21 @@ commands:
 
   - name: ssh
     dialect: openssh
+    # HOST is the destination connection; COMMAND is the remote command text,
+    # which runs on the other host. Two consequences the rest of the pipeline
+    # relies on:
+    #
+    #   - ssh forwards its standard input to the remote command (or to the
+    #     login shell it starts when no COMMAND is given), so a redirect or a
+    #     pipeline into ssh carries the data out through HOST. The frontend's
+    #     stdin command-language ⊤ must therefore keep this row bound — the
+    #     HOST NetEgress is the channel the stdin bytes leave through, and the
+    #     binder's taintEgress marks it with the stdin provenance so the read
+    #     and the egress pair in the credential-exfiltration detector.
+    #   - the COMMAND words are not local paths. A remote spelling such as
+    #     `ssh u@evil "cat .env"` names a file on the remote host; resolving
+    #     it against the local working directory would fabricate a read the
+    #     invocation never performs (front/bash sshLocalOperands).
     params:
       - spec: "-L"
         kind: option

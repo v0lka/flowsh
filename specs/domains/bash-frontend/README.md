@@ -11,7 +11,7 @@
 - `front/bash/expand.go` — the abstract state Σ (`State`, `Var`, `NewState`, `Clone`, `joinStates`, `defaultVars`), word expansion, static knownness, and taint propagation.
 - `front/bash/exec.go` — the abstract-execution layer: `interp`, `Resolver`/`ExecResult`, `Exec`/`ExecBash`, pipelines, control flow, redirections, sinks and budget bounds.
 - `front/bash/glob.go` — the bash-faithful glob matcher used for case-arm patterns (`globMatch`): `*` matches `/` too, POSIX classes and `!`/`^` negation are honoured, extglob/collating symbols report "possibly matching".
-- `front/bash/builtins.go` — code-execution sinks (matched by basename, `env`-resolved through `envSink`, exported for the binder as `IsCodeExecutionSink`), code-executing and shell-only builtins, stdout folding (`echo`/`printf`/`base64`), and builtin state transfer functions.
+- `front/bash/builtins.go` — code-execution sinks (matched by basename, `env`-resolved through `envSink`, exported for the binder as `IsCodeExecutionSink`), the package-manager exception to the sink rule (`PackageManagerForm`/`PackageManagerModule`: `bun add`, `python -m pip` — the same pinned grammar the binder's module-runner link reads), code-executing and shell-only builtins, stdout folding (`echo`/`printf`/`base64`), and builtin state transfer functions.
 - `front/bash/parse_test.go`, `front/bash/normalize_test.go`, `front/bash/exec_test.go`, `front/bash/expand_resolve_test.go`, `front/bash/glob_test.go`, `front/bash/flow_test.go`, `front/bash/brace_estimator_internal_test.go` — test suites; `front/bash/testdata/program.golden.json` and `front/bash/testdata/wrappers.golden.json` are the normalized-AST regression fixtures (the latter covers the legacy wrapper set).
 
 ## Core Types
@@ -192,6 +192,7 @@ Two design points: ordinary command effects come through the **Resolver seam** (
 
 - **Add a command wrapper**: add a `wrapperSpec` entry (`valueOpts`/`envAssigns`/`fixedArgs`/`fixedUnless`/`fixedIfIn`/`requirePayload`/`defaultCmd` — see [Command Wrappers](wrappers.md)) to `wrapperSpecs` in `normalize.go`.
 - **Add a code-execution sink or code-executing builtin**: extend `sinkSet`/`codeExecBuiltins` in `builtins.go`.
+- **A sink that is also a package manager**: add its bounded dependency subcommands to `bunPackageOperations` (or a module form to `PackageManagerModule`) in `builtins.go`, give the binary a knowledge-base row declaring those subcommands, and add the invocation to `tests/analysis/pkgmgr_ecosystem_test.go` — the runtime spellings must stay ⊤ (`TestPackageManagerSinkExceptionIsNarrow`).
 - **Add stdout folding**: extend `interp.stdoutOf` to fold a new pure command's output.
 - **Add a builtin's state transfer**: extend `interp.builtinState`.
 - **Add a normalizable construct**: handle the new `syntax.Command` type in `normalizer.command` and a new `Kind`.

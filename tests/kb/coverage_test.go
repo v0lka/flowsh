@@ -30,7 +30,7 @@ var commonBinaries = []string{
 	// Language runtimes and their ecosystem tooling.
 	"node", "bun", "python", "uv", "poetry", "ruby", "bundle",
 	"java", "mvn", "gradle", "dotnet", "php", "composer", "elixir", "mix",
-	"npm", "yarn", "pnpm", "pip", "gem", "cargo", "go", "rustc",
+	"npm", "yarn", "pnpm", "nuget", "pip", "gem", "cargo", "go", "rustc",
 	// Build, test and lint drivers.
 	"make", "cmake", "ninja", "tsc", "eslint", "prettier", "vitest", "jest",
 	// golangci-lint is deliberately absent (see linting.yaml): the marker
@@ -101,6 +101,10 @@ var familyProbes = []struct {
 	{"toolchain", "go build ./..."},
 	{"toolchain", "cargo build"},
 	{"toolchain", "npm install"},
+	{"toolchain", "npm i lodahs"},
+	{"toolchain", "bun add lodahs"},
+	{"toolchain", "python -m pip install lodahs"},
+	{"toolchain", "nuget install Newtonsoft.Json"},
 	{"toolchain", "uv sync"},
 	{"toolchain", "poetry install"},
 	{"toolchain", "ruby app.rb"},

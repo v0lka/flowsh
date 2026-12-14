@@ -129,6 +129,24 @@ func (b *Binder) resolve(c *Call) resolved {
 		}
 	}
 
+	// 3b. interpreter module runner — `python -m pip …` / `python3 -mpip …`
+	// runs the named module's CLI, so the module is the binary that actually
+	// executes: the interpreter's own words (its options and the module
+	// operand) are consumed and the remaining words bind against the module's
+	// knowledge-base row. Only the package-manager module is mapped
+	// (bash.PackageManagerModule, the same pinned grammar the frontend's sink
+	// rule consults): an arbitrary module's effects are the interpreter's
+	// unbounded execution, which the frontend keeps as ⊤.
+	if module, consumed, ok := bash.PackageManagerModule(c.Name, argValues(c.Args)); ok && consumed <= len(c.Args) {
+		if cmd, ok := b.k.Command(module); ok {
+			return resolved{
+				res:     Resolution{Kind: ResolveCommand, Name: cmd.Name, Invoked: c.Name},
+				command: cmd,
+				args:    c.Args[consumed:],
+			}
+		}
+	}
+
 	// 4. package/build runner — npm exec rm …, poetry run rm …, npx vitest …:
 	// the payload names the program that actually executes, so it is looked up
 	// in the knowledge base and bound with the runner's own words consumed. A
@@ -302,4 +320,15 @@ func wordHasSubst(w *bash.Word) bool {
 		}
 	}
 	return false
+}
+
+// argValues returns the value texts of an invocation's arguments. The
+// module-runner resolution link consumes whole words by position, so it reads
+// the same text the frontend's PackageManagerModule grammar does.
+func argValues(args []Arg) []string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = a.Value
+	}
+	return out
 }

@@ -41,6 +41,128 @@ func isSink(name string) bool { return sinkSet[commandBase(name)] }
 // bare `node -e …` runs, so the runner spelling must stay ⊤ too.
 func IsCodeExecutionSink(name string) bool { return isSink(name) }
 
+// ---------------------------------------------------------------------------
+// Package-manager forms of a sink
+// ---------------------------------------------------------------------------
+
+// bunPackageOperations are bun(1)'s dependency-management subcommands. bun is
+// both a runtime/package runner (which executes code the analysis cannot bound
+// and therefore stays ⊤) and a package manager; these subcommands only rewrite
+// the local store/manifest and talk to the registry, so the knowledge base
+// declares their effects and the invocation must bind through its row instead
+// of degrading to the runtime's ⊤. The runtime subcommands (run, x, exec,
+// test, build, create) are deliberately absent: they execute code.
+var bunPackageOperations = map[string]bool{
+	"add": true, "install": true, "i": true,
+	"remove": true, "rm": true, "uninstall": true,
+	"update": true, "upgrade": true,
+	"link": true, "unlink": true,
+	"outdated": true, "why": true, "pm": true,
+	"audit": true, "info": true, "publish": true,
+}
+
+// bunOperationValueFlags are bun's own value-taking options that may precede
+// the subcommand: a subcommand scan must step over their value so that
+// `bun --cwd app add x` still sees `add`.
+var bunOperationValueFlags = map[string]bool{
+	"--cwd": true, "--config": true, "--registry": true,
+}
+
+// PackageManagerForm reports whether an invocation of a code-execution sink
+// names a declared package-manager operation (`bun add …`, `python -m pip …`)
+// rather than an unbounded program. It is the exported predicate the shell
+// frontend applies before its sink rule: the only spellings it admits are the
+// ones whose effects the knowledge base models as bounded store/registry
+// operations. Everything else — `bun run build`, `python app.py`, `python -c …`
+// — keeps the sink's ⊤.
+func PackageManagerForm(name string, argv []string) bool {
+	switch commandBase(name) {
+	case "bun":
+		sub, ok := firstOperand(argv, bunOperationValueFlags)
+		return ok && bunPackageOperations[sub]
+	case "python", "python2", "python3":
+		_, _, ok := PackageManagerModule(name, argv)
+		return ok
+	}
+	return false
+}
+
+// PackageManagerModule reports whether an interpreter invocation spells a
+// module-run form of a package manager (`python -m pip …`, `python3 -mpip …`)
+// and returns the module name plus the number of leading words it consumes
+// (the interpreter's own options and the module operand). The binder uses it
+// to resolve the invocation to the module's knowledge-base row — `python -m
+// pip install x` binds pip's install row with `x` as the surviving operand —
+// so the frontend's sink rule and the binder's resolution read the same
+// pinned grammar. Only pip is mapped: an arbitrary module's effects are the
+// interpreter's unbounded execution, which the frontend keeps as ⊤.
+func PackageManagerModule(name string, argv []string) (string, int, bool) {
+	switch commandBase(name) {
+	case "python", "python2", "python3":
+		for i := 0; i < len(argv); i++ {
+			a := argv[i]
+			if a == "-m" {
+				if i+1 < len(argv) && isPipModule(argv[i+1]) {
+					return argv[i+1], i + 2, true
+				}
+				return "", 0, false
+			}
+			if strings.HasPrefix(a, "-m") && len(a) > 2 {
+				if isPipModule(a[2:]) {
+					return a[2:], i + 1, true
+				}
+				return "", 0, false
+			}
+			if !strings.HasPrefix(a, "-") {
+				return "", 0, false
+			}
+			// Options that take a separate value: step over it so the scan
+			// still reaches `-m`.
+			switch a {
+			case "-c", "-W", "-X":
+				i++
+			}
+		}
+	}
+	return "", 0, false
+}
+
+// isPipModule reports whether module names the pip package manager.
+func isPipModule(module string) bool { return module == "pip" || module == "pip3" }
+
+// firstOperand returns the first non-flag word of argv, stepping over the
+// values of the given value-taking options. It returns false for a `--`
+// terminator before any operand (nothing after it is the subcommand) and for
+// an argv with no operand at all.
+func firstOperand(argv []string, valueFlags map[string]bool) (string, bool) {
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			return "", false
+		}
+		if strings.HasPrefix(a, "-") {
+			if flag, attached := sinkFlag(a); valueFlags[flag] && !attached {
+				i++
+			}
+			continue
+		}
+		return a, true
+	}
+	return "", false
+}
+
+// sinkFlag splits a flag word into its name and whether its value is attached
+// to the same word (--cwd=app, -cX).
+func sinkFlag(word string) (string, bool) {
+	if eq := strings.IndexByte(word, '='); eq >= 0 {
+		return word[:eq], true
+	}
+	if !strings.HasPrefix(word, "--") && len(word) > 2 {
+		return word[:2], true
+	}
+	return word, false
+}
+
 // commandBase returns the name an invocation actually runs: the basename of a
 // path-qualified name ("/bin/sh" → "sh"), and the name itself when it carries no
 // path separator. A path with no final component ("/", "/x/..") is returned
@@ -603,6 +725,12 @@ func (it *interp) builtinState(name string, argv []string, cmd *Command) {
 					delete(it.state.Funcs, a)
 				} else {
 					it.state.Unset(a)
+					// Unsetting PATH (or clearing BASH_CMDS) plants the same
+					// unresolvable search state a rebind does (dx26).
+					if a == "PATH" || isBashCMDSName(a) {
+						it.resolutionAssign(a, false, false, true, "")
+						it.pathPlantShadow(a, true, "", false, cmd.Pos)
+					}
 				}
 			}
 		}
@@ -626,6 +754,14 @@ func (it *interp) builtinState(name string, argv []string, cmd *Command) {
 		}
 		for _, n := range vars {
 			it.state.SetUnknown(n, engine.TaintOf(engine.TaintUntrusted))
+			// `read PATH` plants the resolution shadow too: the value the shell
+			// reads into PATH is not statically known, so later command words
+			// resolve through a search path the analysis cannot reconstruct
+			// (dx25).
+			if n == "PATH" {
+				it.resolutionAssign(n, false, false, false, "")
+				it.pathPlantShadow(n, false, "", false, cmd.Pos)
+			}
 		}
 	}
 }
@@ -642,6 +778,11 @@ func readVars(argv []string) []string {
 				continue
 			}
 			if strings.HasPrefix(a, "-") {
+				// The glued array spelling `-aPATH` assigns PATH: the tail is
+				// the array operand, not data (dx26).
+				if len(a) > 2 && a[1] == 'a' {
+					out = append(out, a[2:])
+				}
 				continue
 			}
 			opts = false

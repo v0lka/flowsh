@@ -19,6 +19,7 @@
 - `tests/analysis/` — the regression suite kept outside the package: `effect_pins_test.go`, the per-area files (`bash_normalization_pins`, `bash_taint_pins`, `binding_pins`, `engine_ir_pins`, `kb_model_pins`, `powershell_pins`, `residual_pins`, `egress_pins`) the `hardening_a`–`hardening_o` series (with `hardening_race`/`hardening_norace` build-tag variants) pin corrected behaviour. Every test reproduces the payload of a past regression and asserts the corrected verdict, so a future change that reopens it fails here.
 - `internal/analysis/canonical.go` — the per-command resolution view (`CommandCall`, `CallRedirect`) with binary-name normalization (`normalizeBinary`), and the effect-based canonical form (`Canonical`, `buildCanonical`: staging fold + non-path target filter + deterministic key).
 - `internal/analysis/remote_sink.go` — the remote-write rule: a write (`FSWrite`/`FSMeta`) whose target names a remote authority contributes a `NetEgress` tainted with the program's read provenance, so a credential copied off the host forms an exfiltration pair. It recognises a UNC authority (`\\host\share`, `//host/share`) and the export/scp spelling `[user@]host:/path` (`engine.UNCHost`, `engine.UNCUnresolved`, `engine.HostPath`); an authority the text does not prove widens to an unresolved (⊤) sink rather than being taken for a local path.
+- `internal/analysis/download_cradle.go` — the download-then-run flow assembly: `applyDownloadCradles` links a file a download client wrote (an `FSWrite` carrying `FlowIngest`) to a later execution of that same file (`./f`, `/tmp/f`, `bash f`, `source f`, …) and adds the `FlowCradle` `CodeExec` sink the frontends cannot see across two commands. It is order-aware (the execution must follow a `curl`/`wget` invocation) and one-sided (it only adds a sink; it never removes an effect or changes a benign program), so `curl -o f … && chmod +x f && ./f` asserts a `cradleFlows` pair while a download that is never run, an execution of a file that was not downloaded, or a benign consumer (`cat f`) does not. `cleanScriptPath` normalises the exec-token and the ingest target to one comparable form.
 - `internal/analysis/canonical_test.go` — the retry-splitting repros (npx vs `node_modules/.bin` binary path; staged write + `mv` vs `sed -i`), the normalization table, the staging-fold boundary rules and the ⊤-survival invariant.
 - `cmd/flowsh/main.go` — the CLI front-end that consumes this facade (see [CLI](cli.md)).
 - `api/api.go` — the public embedding surface: a thin type-alias re-export of this facade for external Go modules (see [Public Embedding Surface](#public-embedding-surface-api)).
@@ -110,6 +111,8 @@ The JSON field contract (a flowsh report is an engine report plus CLI metadata):
 Nested `engine.Effect` fields: `kind`, `target`, `mode`, `certainty`, `taint`, `reversible`, `netFlow` (`omitempty` — present only for a network-flow sink: `cradle` on a `CodeExec`, `ingest` on an `FSWrite`).
 
 Nested `engine.Score` fields: `destructiveness`, `irreversibility`, `breadth`, `influence`, `exfil`, `confidence` (int, `[0,100]`), `reversible`, `grade`, `exfilPairs` (array of `{source, sink}`, `omitempty`), `cradleFlows` (array of `{source, sink}` for network→code-execution flows, `omitempty`), `ingestFlows` (array of `{source, sink}` for network→filesystem flows, `omitempty`).
+
+`cradleFlows` covers both halves of the download cradle: the streaming forms a frontend establishes (`curl … | sh`, `source <(curl …)`, `sh -c "$(curl …)"`) and the download-then-run chain the facade assembles (`curl -o f … && chmod +x f && ./f`, `wget … && bash x`). The assembled sink is a `CodeExec` over the executed path (`ScopeOf("f")`) carrying `netFlow: "cradle"`; `DetectCradleFlows` pairs it with every `NetEgress` of the program, exactly as for the frontend-established sinks. The `ingestFlows` sink is the `FSWrite` of the downloaded body (`netFlow: "ingest"`).
 
 `Report` methods:
 
@@ -268,20 +271,20 @@ The facade reads no environment variables; its only runtime configuration is the
 
 ## Public Embedding Surface (`api/`)
 
-The facade is consumed by external Go programs through the sibling top-level package `api/` (import path `github.com/v0lka/flowsh/api`) — the CLI and the API are equal first-class entry points, differing only in how they render the `*Report` ([ADR-0010](../decisions/0010-public-embedding-api.md)).
+The facade is consumed by external Go programs through the sibling top-level package `api/` (import path `github.com/v0lka/flowsh/api`) — the CLI and the API are equal first-class entry points, differing only in how they render the `*Report` ([ADR-0010](../decisions/0010-public-embedding-api.md)). Since [ADR-0021](../decisions/0021-public-parse-surface.md) the API also exposes a shell parse surface (`Parse`), a syntax view beside the effect report.
 
 `api/` is a thin type-alias re-export of `internal/analysis`: it defines no types, constants or logic of its own. Its surface is exactly:
 
 | Kind | `api/` name | Alias of |
 | --- | --- | --- |
-| type | `Lang`, `Report`, `DestructiveFinding`, `CommandCall`, `CallRedirect`, `Canonical`, `Analyzer`, `Options`, `JavaScriptContext` | the same `analysis` types (`=`) |
-| var | `Langs` | a defensive copy of `analysis.Langs` (`append([]analysis.Lang(nil), …)`), so an embedding caller that writes to it cannot mutate the facade's slice — the one exported non-alias |
-| const | `ToolName`, `SchemaVersion`, `ToolVersion`, `RootArgument`, `RootStdin`, `LangBash`, `LangPOSIX`, `LangPowerShell`, `LangJavaScript` | the same `analysis` constants |
-| func | `ParseLang`, `Analyze`, `AnalyzeWith`, `NewAnalyzer`, `Bool` | one-line forwarders to `analysis` |
+| type | `Lang`, `Report`, `DestructiveFinding`, `CommandCall`, `CallRedirect`, `Canonical`, `Analyzer`, `Options`, `JavaScriptContext`; and the parse surface `Surface`, `Variant`, `Segment`, `Field`, `RedirectOp`, `ShellPayload`, `QuoteKind`, `QuoteState`, `QuoteStepper` | the same `analysis` types (`=`) |
+| var | `Langs` | a defensive copy of `analysis.Langs` (`append([]analysis.Lang(nil), …)`), so an embedding caller that writes to it cannot mutate the facade's slice — the one exported non-alias of the report surface; `ErrParseUnsupportedLang` copies the parse-surface sentinel |
+| const | `ToolName`, `SchemaVersion`, `ToolVersion`, `RootArgument`, `RootStdin`, `LangBash`, `LangPOSIX`, `LangPowerShell`, `LangJavaScript`; and the parse surface `SurfaceVersion`, `QuoteNone`/`QuoteSingle`/`QuoteDouble`/`QuoteANSIC`, `QuoteKindNone`/`QuoteKindSingle`/`QuoteKindDouble`/`QuoteKindANSI`/`QuoteKindMixed`, `VariantBash`/`VariantPOSIX` | the same `analysis` constants |
+| func | `ParseLang`, `Analyze`, `AnalyzeWith`, `NewAnalyzer`, `Bool`; and `Parse` | one-line forwarders to `analysis` |
 
 Because every exported type is a type **alias**, the boundary is transparent — an embedding caller passes `api.Options` where an `analysis.Options` is expected and reads the same `Report` the CLI emits. A consequence of the alias (and not duplicating types) is that a change to an internal type is, by construction, a change to the public API.
 
-The embedding contract is versioned by the two report constants, not by the module version: a consumer pins to `Report.SchemaVersion` (`effect-ir/v2`, the effect IR shape) and `Report.ToolVersion` (`flowsh/v3`, the document as a whole), as described in [Report Contract](../contracts/report-json.md).
+The embedding contract is versioned by contract constants, not by the module version: a consumer pins to `Report.SchemaVersion` (`effect-ir/v2`, the effect IR shape) and `Report.ToolVersion` (`flowsh/v3`, the document as a whole), as described in [Report Contract](../contracts/report-json.md), and to `Surface.Version` (`SurfaceVersion`, `parse-surface/v1`) for the parse surface, as described in [Parse Surface](../contracts/parse.md). The report and parse tags move independently.
 
 The corpus harness is deliberately **not** re-exported: `Case`, `LoadCorpus`, `CorpusDir`, `CorpusDirFrom`, `Filter`, the `Group*` constants and `GuardFallClasses` live in the test-only `internal/corpus` package — testing aids, not part of the embedding surface (in-module tests, including the external `engine_test` benchmark, reach them there).
 
@@ -293,6 +296,7 @@ The determinism claim is gated by the external test file `api/api_test.go`: `Tes
 - **Add a corpus group**: add a `Group*` constant, accept it in `Case.validate`'s group switch, and add the matching conformance test using `Filter`.
 - **Add corpus cases**: drop a new `*.json` document (`{name, description, cases[]}`) into `testdata/corpus`; `LoadCorpus` picks it up automatically. GuardFall cases must carry a valid `Category` (`A`–`E`); non-GuardFall cases must not. A posh case may set `"windows": true` to be analysed under the Windows-native provider profile (registry `Persist` effects; validated to posh-only) — see `corpus.Case.Windows`.
 - **Add a report field**: extend `Report` with a JSON tag and, if it affects validity, `Report.Validate`. Consumers pin to `schemaVersion`, so additive fields are the safe path — but a new `Report` field is a change to the CLI envelope, so bump `ToolVersion` (v1 carried `why`, `resolution` and `destructive`; v2 added `commandCalls` and `canonical`) and update [Report Contract](../contracts/report-json.md).
+- **Add a parse-surface field**: extend `bash.Surface` (or a member type) and its JSON tag, regenerate `front/bash/testdata/surface.golden.json`, and bump `SurfaceVersion`; the surface is a document contract see [Parse Surface](../contracts/parse.md).
 - **Rebind the knowledge base**: swap `NewAnalyzer`'s `bind.NewDefault()` for another binder; the rest of the pipeline is unchanged.
 
 ## Related Specs
@@ -301,6 +305,8 @@ The determinism claim is gated by the external test file `api/api_test.go`: `Tes
 - [Report Contract](../contracts/report-json.md) — the emitted JSON document boundary.
 - [Layer Architecture](../architecture/layers.md) — the layer table and import graph, including the `api/` public-API layer.
 - [ADR-0010: Public embedding API](../decisions/0010-public-embedding-api.md) — why the embedding surface exists and how it is versioned.
+- [Parse Surface](../contracts/parse.md) — the shell parse surface `api.Parse` exposes.
+- [ADR-0021: Public parse surface](../decisions/0021-public-parse-surface.md) — why the API gained a syntax surface beside the report.
 - [ADR-0019: The determinism gate tolerates a parse-budget ⊤](../decisions/0019-determinism-gate-parse-budget-trip.md) — what the concurrency gate may claim on a loaded host.
 - [Spec System](../META.md) — document formats and update rules.
 - [Index](../INDEX.md) — task-to-spec navigation.

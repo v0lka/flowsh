@@ -94,10 +94,12 @@ const (
 	FlowNone FlowRole = ""
 	// FlowCradle marks a CodeExec reached by network content: the download
 	// cradle. It covers a pipe to a shell/interpreter (curl … | sh), a
-	// source/`.` of a fetched path (source <(curl …)) and a code-execution sink
-	// invoked on a command substitution (sh -c "$(curl …)"). The exec of a path
-	// a download wrote (chmod +x f && ./f) is not currently asserted: no
-	// frontend establishes that flow.
+	// source/`.` of a fetched path (source <(curl …)), a code-execution sink
+	// invoked on a command substitution (sh -c "$(curl …)"), and — assembled by
+	// the composition facade — the exec of a path a download wrote (curl -o f …
+	// && chmod +x f && ./f). The frontends establish the first three from the
+	// value flow; the fourth crosses two commands and is linked by
+	// analysis.applyDownloadCradles.
 	FlowCradle FlowRole = "cradle"
 	// FlowIngest marks an FSWrite of downloaded content: a download client
 	// writing the fetched body to a file (curl -o/-O, wget default/-O).

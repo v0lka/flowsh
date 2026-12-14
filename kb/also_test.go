@@ -144,6 +144,7 @@ func TestPackageInstallDeclaresBothEffects(t *testing.T) {
 	exceptions := map[[2]string]string{
 		{"apt", "update"}: "index refresh (NetEgress by doctrine)",
 		{"apk", "update"}: "index refresh (NetEgress by doctrine)",
+		{"nuget", "add"}:  "copies a package into a local folder feed — no registry contact",
 	}
 	k, err := Load()
 	if err != nil {

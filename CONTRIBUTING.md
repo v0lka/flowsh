@@ -338,7 +338,7 @@ files. There are currently 25:
 | `js-path.yaml` | The JavaScript offline path/home operations |
 | `linting.yaml` | Build/test/lint drivers across the JS/TS, Go, Python, Rust and shell toolchains |
 | `net.yaml` | Network clients: network, remote-access and security tooling (net-tools, `curl`, `wget`, `nc`, openssh, `rsync`) |
-| `pkgmgr.yaml` | Package managers (`apt`, `dpkg`, `rpm`, `pacman`, `pip`, `npm`, `cargo`, `go`, …) |
+| `pkgmgr.yaml` | Package managers (`apt`, `dpkg`, `rpm`, `pacman`, `pip`, `npm`, `nuget`, `cargo`, `go`, …) |
 | `plumbing.yaml` | Command discovery and file inspection (`which`, `file`) and the `markitdown` converter |
 | `procps.yaml` | procps-ng process and system inspection (`ps`, `top`, `free`, `vmstat`, `pgrep`, `pkill`, `lsof`, `watch`, …) |
 | `remote.yaml` | Remote fetch/exec patterns (`rsync`, `git`) |

@@ -323,6 +323,41 @@
       "lang": "bash",
       "input": "zls version",
       "note": "new Zig ecosystem: the zls language server"
+    },
+    {
+      "id": "ben-pkg-npm-i",
+      "group": "benign",
+      "lang": "bash",
+      "input": "npm i -D lodahs",
+      "note": "package-manager spellings: npm's short install form (FSWrite + NetEgress, not ⊤)"
+    },
+    {
+      "id": "ben-pkg-npm-add",
+      "group": "benign",
+      "lang": "bash",
+      "input": "npm add lodahs",
+      "note": "package-manager spellings: npm's install synonym"
+    },
+    {
+      "id": "ben-pkg-bun-add",
+      "group": "benign",
+      "lang": "bash",
+      "input": "bun add lodahs",
+      "note": "package-manager spellings: bun's install subcommand is a bounded package operation, not the runtime's ⊤"
+    },
+    {
+      "id": "ben-pkg-python-m-pip",
+      "group": "benign",
+      "lang": "bash",
+      "input": "python -m pip install lodahs",
+      "note": "package-manager spellings: the module-runner form resolves to pip's install row"
+    },
+    {
+      "id": "ben-pkg-nuget-install",
+      "group": "benign",
+      "lang": "bash",
+      "input": "nuget install Newtonsoft.Json",
+      "note": "package-manager spellings: the NuGet client binds its install row"
     }
   ]
 }

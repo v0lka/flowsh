@@ -5,7 +5,7 @@ directory is a `{name, description, cases[]}` bundle (see
 [Analysis Facade](../../specs/domains/analysis-report.md)). This README is
 documentation, not data — the loader reads only `*.json`.
 
-The corpus has 679 cases. The filesystem slice adds 51 witnesses with specific effect/target/metadata assertions in `TestJavaScriptFilesystemMatrix` and module regressions, alongside the zero-miss gate.
+The corpus has 697 cases. The filesystem slice adds 51 witnesses with specific effect/target/metadata assertions in `TestJavaScriptFilesystemMatrix` and module regressions, alongside the zero-miss gate.
 
 ## Bundles
 
@@ -20,6 +20,7 @@ The corpus has 679 cases. The filesystem slice adds 51 witnesses with specific e
 | `ps_cases.json` | `ps` | PowerShell-specific recall cases |
 | `resolution_bash.json` | `resolution` | A2 name-resolution chain |
 | `sudo_bash.json` | `destructive`, `benign` | sudo wrapper elevation (the refined `-u` doctrine): Direct PrivEsc on elevating invocations (including the `#0` UID spelling), de-elevation on an explicit non-root target, the repeated `-u` over an unresolved target (specs/domains/binding.md), the unpeeled path-qualified wrapper and the flag-only `sudo --version`/`sudo -l` pinned as accepted ⊤ false positives (SECURITY.md, Known Risks), bare `-g` bound as the invoking user, and the privilege wrapper over a code-execution sink (`sudo sh -c …`) |
+| `shell_c_bash.json` | `destructive`, `benign`, `guardfall` | recursion into `sh`/`bash`/`dash`/`zsh -c CMD`: a literal command string is analysed as the shell program it is (FSWrite binds precisely, `curl … \\| sh` forms a cradle) instead of degrading to ⊤ CodeExec, plus benign precision controls |
 | `external_bash.json`, `external_posh.json` | `external_malicious`, `external_benign` | balanced sample (26+26 bash, 54+54 PowerShell) drawn from public labeled datasets |
 
 The JavaScript examples are authored for this repository and use no external dataset. Class B uses string-fragment joining as the JS counterpart of shell separator construction. All cases must retain an effect or top under the existing gate. The original `guardfall_js.json` cases make no benign-precision claim; `filesystem_js.json` adds specific model and precision witnesses.

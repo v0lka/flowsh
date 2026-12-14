@@ -148,9 +148,9 @@ func TestSudoElevationInertEnvWriteResidual(t *testing.T) {
 // channel residual (SECURITY.md Known Risks): on the builtin shape the
 // destructive table row contributed by the consult survives the interpreter's
 // ⊤-subsumption — `sudo eval 'x'` reports the eval entry's class-D destructive row
-// beside a ⊤ verdict — while the sink shape (`sudo sh -c '…'`, whose inner
-// name resolves to nothing) reports no row. The divergence between the two
-// channels is deliberate and documented.
+// beside a ⊤ verdict. The sink shape (`sudo sh -c '…'`) is now analysed as the
+// shell program it is, so its destructive rows are real findings that sit
+// beside the elevation rather than being hidden behind an opaque ⊤.
 func TestSudoElevationSubsumedDestructiveResidual(t *testing.T) {
 	a := mustAnalyzer(t)
 	rep := a.Analyze(analysis.LangBash, `sudo eval 'x'`)
@@ -164,11 +164,14 @@ func TestSudoElevationSubsumedDestructiveResidual(t *testing.T) {
 	if sink == nil {
 		t.Fatal("nil report")
 	}
-	if len(sink.Destructive) != 0 {
-		t.Errorf("the sink shape must report no destructive row: %v", sink.Destructive)
+	if len(sink.Destructive) == 0 {
+		t.Errorf("the analysed sink payload must carry its destructive rows, got none (effects %d)", len(sink.Effects))
 	}
 	if n := countKind(sink.Effects, engine.KindPrivEsc); n != 1 {
 		t.Errorf("the sink shape must still elevate exactly once: %d PrivEsc", n)
+	}
+	if !hasKind(sink, engine.KindFSWrite) {
+		t.Errorf("the analysed sink payload must report the destructive write: %v", sink.Effects)
 	}
 }
 

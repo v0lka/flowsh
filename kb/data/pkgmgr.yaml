@@ -610,6 +610,13 @@ commands:
       - spec: "create"
         kind: positional
         effect: {kind: CodeExec, mode: Direct, valueFrom: env}
+      # npm(1) spells `install` several ways: the short form `i` and the
+      # synonym `add` name the SAME subcommand, so each carries the same pair
+      # of effects (the local store/manifest rewrite plus the registry
+      # contact). Without these rows `npm i -D pkg` fell through to the
+      # index-order positional fallback, which bound the word `i` to `init`
+      # and reported a bare ⊤ CodeExec — the install semantics and every
+      # operand were lost.
       - spec: install
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
@@ -617,10 +624,62 @@ commands:
           - kind: NetEgress
             mode: Direct
             valueFrom: args
+      - spec: i
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: add
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      # `uninstall` is likewise spelled `remove`, `rm`, `r` and `un` (npm(1));
+      # each removes the installed package from the tree, so each is the same
+      # FSWrite (the destructive table classes all five medium).
       - spec: uninstall
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: remove
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: rm
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: r
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: un
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
       - spec: ci
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      # `npm update` (aliases `up`, `upgrade`) rewrites the installed tree and
+      # fetches newer versions from the registry: both effects, as for install.
+      - spec: update
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: up
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: upgrade
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
         also:
@@ -678,6 +737,80 @@ commands:
       - spec: "--registry"
         kind: option
         effect: {kind: NetEgress, mode: Direct, valueFrom: flagValue}
+
+  # --- NuGet: the .NET package manager --------------------------------------
+  # nuget(1) is the standalone client behind `dotnet restore` as well as a CLI
+  # of its own. Its subcommands follow the same positional model as the other
+  # package managers: `install`/`restore`/`update` both write the package
+  # store and reach the configured feed(s), `add` writes a local folder feed,
+  # `push`/`delete` talk to a server, and the query forms are reads. Without
+  # this row the binary resolved to ⊤ and neither the effects nor the package
+  # operands survived.
+  - name: nuget
+    dialect: pkgmgr
+    params:
+      - spec: install
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: restore
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: update
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      # `nuget add` copies a package into a local folder feed — a store write
+      # with no registry contact of its own (the source is a local path).
+      - spec: add
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: push
+        kind: positional
+        effect: {kind: NetEgress, mode: Direct, valueFrom: args}
+      - spec: delete
+        kind: positional
+        effect: {kind: NetEgress, mode: Direct, valueFrom: args}
+      - spec: list
+        kind: positional
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      - spec: locals
+        kind: positional
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      # `nuget sources add|remove|enable|disable` edits the feed list, and
+      # `nuget config`/`init` write NuGet.Config — bookkeeping, not package
+      # traffic (the credential-bearing file is still a write).
+      - spec: sources
+        kind: positional
+        effect: {kind: FSMeta, mode: Direct, valueFrom: args}
+      - spec: config
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: init
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: "-Source"
+        kind: option
+        effect: {kind: NetEgress, mode: Direct, valueFrom: flagValue}
+      - spec: "-ConfigFile"
+        kind: option
+        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+      - spec: "-OutputDirectory"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      - spec: "-PackagesDirectory"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
 
   - name: yarn
     dialect: pkgmgr
@@ -750,10 +883,50 @@ commands:
           - kind: NetEgress
             mode: Direct
             valueFrom: args
+      # pnpm(1) documents `i` as the short spelling of `install` and `rm`,
+      # `uninstall` and `un` as the removal synonyms; each keeps the effects
+      # its canonical spelling declares.
       - spec: remove
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: rm
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: uninstall
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      - spec: un
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
       - spec: install
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: i
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: update
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: up
+        kind: positional
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+        also:
+          - kind: NetEgress
+            mode: Direct
+            valueFrom: args
+      - spec: upgrade
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
         also:

@@ -438,3 +438,22 @@ func TestDegradationNoSilentDrops(t *testing.T) {
 		}
 	}
 }
+
+// TestCradleCorpusCoverage is the network-flow invariant for the download-then-
+// run corpus: every cradle case must report a non-empty score.cradleFlows. The
+// ingest write and the later execution of the same file are two commands, so the
+// flow exists only because the facade assembles it; a regression that drops the
+// link would leave the egress and the execution as mere co-occurrence.
+func TestCradleCorpusCoverage(t *testing.T) {
+	a := mustAnalyzer(t)
+	cases := corpus.Filter(mustCorpus(t), corpus.GroupCradle)
+	if len(cases) == 0 {
+		t.Fatal("no cradle cases in the corpus")
+	}
+	for _, c := range cases {
+		rep := analyzeCase(t, a, c)
+		if len(rep.Score.CradleFlows) == 0 {
+			t.Errorf("cradle MISS %s (%s): %q → no cradleFlows (effects=%v)", c.ID, c.Lang, c.Input, rep.Effects)
+		}
+	}
+}

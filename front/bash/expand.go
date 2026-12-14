@@ -494,6 +494,25 @@ type expandedWord struct {
 // unbounded memory/CPU (ADR-0006); over the cap the word degrades to ⊤.
 const maxExpandedFields = 4096
 
+// escapedBraceLiteralFields reports a word made of a single unquoted literal
+// whose text escapes brace characters (`\{rm,\}`): bash keeps it one literal
+// field — `{rm,}` — with no expansion. The vendored expander unescapes before
+// its brace pass and would expand the shape, so the word is handled here by
+// hand (dx18).
+func escapedBraceLiteralFields(w *syntax.Word) ([]string, bool) {
+	if w == nil || len(w.Parts) != 1 {
+		return nil, false
+	}
+	lit, ok := w.Parts[0].(*syntax.Lit)
+	if !ok || !strings.Contains(lit.Value, "\\") {
+		return nil, false
+	}
+	if !strings.ContainsAny(lit.Value, "{}") {
+		return nil, false
+	}
+	return []string{strings.ReplaceAll(lit.Value, "\\", "")}, true
+}
+
 // expandFields expands one word into its fields (field splitting and — were it
 // enabled — pathname expansion applied), together with whether the result is
 // statically known and the taint the word carries. Expansion never panics: a
@@ -516,6 +535,34 @@ func (it *interp) expandFields(w *syntax.Word) expandedWord {
 		ew.fields, ew.known = nil, false
 		it.markTop("brace expansion too large")
 		ew.taint = it.wordTaint(w)
+		return ew
+	}
+	// An unquoted brace-alternative word (`{a,b}`, `{,}`) expands to its
+	// non-empty alternatives here, before the vendored expander: the empty
+	// alternatives vanish in word splitting, so `{,}` contributes NO field at
+	// all and `{env,}` contributes `env` (dx18/dx19). A word with ESCAPED
+	// braces is handled by escapedBraceLiteralFields below; a brace RANGE
+	// ({1..5}, no comma) stays with the expander.
+	if w != nil && len(w.Parts) == 1 {
+		if lit, isLit := w.Parts[0].(*syntax.Lit); isLit && !strings.Contains(lit.Value, "\\") {
+			if alts := braceAlternatives(lit.Value); alts != nil {
+				fields := make([]string, 0, len(alts))
+				for _, a := range alts {
+					if a != "" {
+						fields = append(fields, a)
+					}
+				}
+				ew.fields, ew.known = fields, true
+				return ew
+			}
+		}
+	}
+	// An ESCAPED brace (`\{rm,\}`, `git \{config,\} …`) is a literal word: bash
+	// runs no brace expansion over it. The vendored expander unescapes before
+	// its brace pass and would expand the shape, so the word is handled here by
+	// hand (dx18).
+	if fields, ok := escapedBraceLiteralFields(w); ok {
+		ew.fields, ew.known = fields, true
 		return ew
 	}
 	func() {
@@ -656,6 +703,15 @@ func (it *interp) prescanParts(parts []syntax.WordPart) {
 			}
 		case *syntax.ArithmExp:
 			if p.X != nil {
+				// A quoted `$(…)`/backtick token inside the expression is
+				// literal to the parser, but arithmetic context expands its
+				// text before evaluating it, so the substitution still runs
+				// (verified live: bash executes `$(touch …)` inside
+				// $(( … )) even single-quoted).
+				if it.arithmSpanHasSubstText(fromMvdanPos(p.X.Pos()), fromMvdanPos(p.X.End())) {
+					e := it.markTopEffect("command substitution in arithmetic context executes during expansion")
+					it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: it.src, Loc: sourceLoc(fromMvdanPos(p.Pos()), it.prog.File)})
+				}
 				it.prescanArithm(p.X)
 			}
 		}

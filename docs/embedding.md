@@ -8,7 +8,7 @@ binary performs. The supported import path is:
 import "github.com/v0lka/flowsh/api"
 ```
 
-`api` is the public analysis surface; the optional `policy` package evaluates its reports. Everything under `internal/`, including the composition facade `internal/analysis/` and the test-only corpus harness `internal/corpus/`, cannot be imported by a module outside `github.com/v0lka/flowsh` (Go's `internal/` rule) and is **not** a supported API. The CLI and the API are equal entry points over the same facade; the CLI is the first consumer of it (see [ADR-0010](../specs/decisions/0010-public-embedding-api.md)).
+`api` is the public analysis and parse surface; the optional `policy` package evaluates its reports. Everything under `internal/`, including the composition facade `internal/analysis/` and the test-only corpus harness `internal/corpus/`, cannot be imported by a module outside `github.com/v0lka/flowsh` (Go's `internal/` rule) and is **not** a supported API. The CLI and the API are equal entry points over the same facade; the CLI is the first consumer of it (see [ADR-0010](../specs/decisions/0010-public-embedding-api.md)).
 
 This guide shows the embedding workflow. For the report *document* a consumer
 parses, see the [JSON report reference](report-json.md); for the command line,
@@ -157,19 +157,79 @@ func analyseWith(src string) error {
 
 `Options.Root` is honored for every dialect. `Options.Windows` remains PowerShell-only and `Options.Vars` remains bash/POSIX-only; JS ignores both. `Options.JavaScript` is JavaScript-only and is ignored by bash/POSIX and PowerShell.
 
+## Parsing shell source
+
+`api.Parse(lang, src)` is the parse counterpart of `api.Analyze`: it returns a
+quote-provenanced **syntax** view of a shell command line instead of its
+effects. It is the stable surface for a consumer that must inspect the command
+line itself — which words a segment received, whether a word was quoted, which
+redirect operator carried a here-document and what its body was, whether a
+shell invocation hides a `-c` payload — without writing its own shell splitter.
+
+```go
+func inspect(src string) error {
+	s, err := api.Parse(api.LangBash, src)
+	if err != nil {
+		return err // only for a non-shell dialect: ErrParseUnsupportedLang
+	}
+	if s.Top {
+		return fmt.Errorf("cannot parse: %s", s.Reason) // degrade to ⊤
+	}
+	for _, seg := range s.Segments {
+		fmt.Printf("%s (invoked %s)\n", seg.Binary, seg.Invoked)
+		for _, f := range seg.Fields {
+			fmt.Printf("  field %q quote=%s literalDollar=%v\n", f.Text, f.Quote, f.LiteralDollar)
+		}
+		for _, r := range seg.Redirects {
+			fmt.Printf("  redirect %s%s -> %q body=%q\n", r.Fd, r.Op, r.Target, r.Body)
+		}
+	}
+	for _, p := range s.Payloads {
+		fmt.Printf("payload depth=%d via=%s: %s\n", p.Depth, p.Via, p.Text)
+	}
+	return nil
+}
+```
+
+- **Segments** are one per simple command in source order, including commands
+  nested in pipelines, control structures, function bodies and command/process
+  substitutions. `Text` is the raw source slice; `Name` is the command after the
+  frontend's wrapper peel (`sudo rm …` → `rm`), `Binary` its basename.
+- **Fields** carry quote provenance: `Quote` is `none`, `single`, `double`,
+  `ansi` or `mixed`, `Quoted` also covers a word quoted only by backslash
+  escapes, and `LiteralDollar` marks a `$` the shell does not expand (a
+  `'…'` span, `$'…'` part or escape pair). Text has quoting removed and escapes
+  applied, but expansions stay in their written form (`$v`, `$(cmd)`).
+- **Redirects** report the operator (`>`, `>>`, `>|`, `&>`, `<<`, `<<<`, …), the
+  fd prefix, the quote-removed target, and — for `<<`/`<<-` — the here-document
+  body (terminator excluded).
+- **Payloads** are the statically known nested-shell strings: a shell's `-c`
+  operand, a command-string wrapper's `-c`/`--command` value (`su`, `runuser`,
+  `script`, `flock`), and `eval`'s joined arguments, nested to eight levels.
+- **`api.QuoteStepper`** is the byte-level quote state machine for text the AST
+  does not retain verbatim (comments, heredoc bodies, unparsed fragments).
+
+`Parse` is shell-only: it accepts `LangBash` and `LangPOSIX` and returns an
+error wrapping `api.ErrParseUnsupportedLang` for PowerShell or JavaScript. A
+parse failure is not an error: like every frontend it degrades to the top
+element ⊤ (`Surface.Top`, `Surface.Reason`, `Surface.ErrPos`). The surface is
+tagged by `api.SurfaceVersion` (`parse-surface/v1`), independently of the
+report tags. See the [parse surface contract](../specs/contracts/parse.md).
+
 ## Exported surface
 
 Every `api` symbol below is a **type alias**, a **copied constant**, or a
-**one-line forwarder** over `internal/analysis`. `api` adds no behaviour of its
-own, so an embedding caller sees exactly the CLI's report contract.
+**one-line forwarder** over `internal/analysis`/`front/bash`. `api` adds no
+behaviour of its own, so an embedding caller sees exactly the CLI's report
+contract and the bash frontend's parse surface.
 
 | Kind | Symbols |
 | ---- | ------- |
-| Types (aliases) | `Analyzer`, `CallRedirect`, `Canonical`, `CommandCall`, `DestructiveFinding`, `JavaScriptContext`, `Lang`, `Options`, `Report` |
-| Constants | `ToolName`, `SchemaVersion`, `ToolVersion`, `RootArgument`, `RootStdin`, `LangBash`, `LangPOSIX`, `LangPowerShell`, `LangJavaScript` |
-| Variables | `Langs` |
-| Functions | `ParseLang`, `Analyze`, `AnalyzeWith`, `NewAnalyzer`, `Bool` |
-| Methods | `(*Report).Encode`, `(*Report).Validate`, `(*Report).Covered`, `(*Report).HasTop`, `(*Analyzer).Analyze`, `(*Analyzer).AnalyzeWith` |
+| Types (aliases) | `Analyzer`, `CallRedirect`, `Canonical`, `CommandCall`, `DestructiveFinding`, `Field`, `JavaScriptContext`, `Lang`, `Options`, `QuoteKind`, `QuoteState`, `QuoteStepper`, `RedirectOp`, `Report`, `Segment`, `ShellPayload`, `Surface`, `Variant` |
+| Constants | `ToolName`, `SchemaVersion`, `ToolVersion`, `SurfaceVersion`, `RootArgument`, `RootStdin`, `LangBash`, `LangPOSIX`, `LangPowerShell`, `LangJavaScript`, `QuoteNone`, `QuoteSingle`, `QuoteDouble`, `QuoteANSIC`, `QuoteKindNone`, `QuoteKindSingle`, `QuoteKindDouble`, `QuoteKindANSI`, `QuoteKindMixed`, `VariantBash`, `VariantPOSIX` |
+| Variables | `Langs`, `ErrParseUnsupportedLang` |
+| Functions | `ParseLang`, `Analyze`, `AnalyzeWith`, `Parse`, `NewAnalyzer`, `Bool` |
+| Methods | `(*Report).Encode`, `(*Report).Validate`, `(*Report).Covered`, `(*Report).HasTop`, `(*Analyzer).Analyze`, `(*Analyzer).AnalyzeWith`, `(*Surface).Encode` |
 
 The methods are reached through the aliases: `go doc` lists them on the facade
 types they belong to (`internal/analysis.Report` and `internal/analysis.Analyzer`)
@@ -193,17 +253,19 @@ a decision is itself serialisable; `Config` and `Policy` do not.
 
 ## Stability and versioning
 
-The embedding surface is versioned by the **report-contract constants** rather
-than by the module version or the package's shape. Both are re-exported and
-stamped into every report:
+The embedding surface is versioned by **contract constants** rather than by the
+module version or the package's shape. They are re-exported and stamped into
+the document they tag:
 
 | Constant | Value | Tags |
 | -------- | ----- | ---- |
 | `api.SchemaVersion` | `effect-ir/v2` | The shape of the effect IR and the report's effect payload. |
 | `api.ToolVersion` | `flowsh/v3` | The report document as a whole (envelope + CLI fields). |
+| `api.SurfaceVersion` | `parse-surface/v1` | The shell parse-surface document (`Surface`), independently of the report tags. |
 
-**Pin to a contract revision by checking `Report.SchemaVersion` and
-`Report.ToolVersion` rather than by relying on a module version.** A change to
+**Pin to a contract revision by checking the document's tag —
+`Report.SchemaVersion`/`Report.ToolVersion` for a report, `Surface.Version`
+for a parse surface — rather than by relying on a module version.** A change to
 the shape of an emitted field bumps the corresponding tag; the analyser never
 renames or removes a field silently.
 
@@ -276,6 +338,10 @@ See the [policy specification](../specs/domains/policy.md) for the full contract
   `engine.KindCredAccess`. It sits outside `internal/`, and the shape it freezes
   is the effect payload the
   [report contract](../specs/contracts/report-json.md) pins.
+- **`Parse` is a syntax view, not an analysis.** It never expands variables,
+  resolves aliases or functions, reads the environment or produces effects; it
+  is shell-only (`LangBash`/`LangPOSIX`) and degrades to ⊤ rather than erroring
+  on unparseable shell text. Use `Analyze` when you need effects.
 - **No runtime dependencies.** The knowledge base is compiled into the binary,
   so an embedding program needs nothing at run time, and the analyser is a pure
   function from command text to report: it never executes, fetches, or writes
@@ -287,6 +353,8 @@ See the [policy specification](../specs/domains/policy.md) for the full contract
 - [CLI user-guide](cli.md) — the other supported consumer of the facade.
 - [ADR-0010: Public embedding API](../specs/decisions/0010-public-embedding-api.md) — why `api/` is a type-alias re-export and how it is versioned.
 - [ADR-0017: Report policy package](../specs/decisions/0017-report-policy-package.md) — the optional public decision layer and its amendment to ADR-0010's sole-public-surface framing.
+- [ADR-0021: Public parse surface](../specs/decisions/0021-public-parse-surface.md) — why `api.Parse` and the surface types exist.
+- [Parse surface contract](../specs/contracts/parse.md) — the full parse-surface semantics and breaking-change rules.
 - [Layer Architecture](../specs/architecture/layers.md) — where `api/` sits relative to the facade and the CLI.
 - [Analysis Report](../specs/domains/analysis-report.md) — the facade `api` re-exports.
 - [Report Contract](../specs/contracts/report-json.md) — the `flowsh/v3` envelope pinned across the boundary.
