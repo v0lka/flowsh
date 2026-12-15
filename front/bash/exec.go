@@ -241,6 +241,14 @@ type interp struct {
 	coprocs map[string][]int
 	// payloadDepth bounds the nesting of command-operand programs.
 	payloadDepth int
+	// detached is set while a background/coprocess statement is executing: the
+	// job outlives the analysed command's lifecycle, so a shell program it
+	// launches (a `-c` payload or a statically-known stdin body) is not walked
+	// as part of the command's own bounded execution — the code-execution
+	// sink keeps its ⊤ instead. The statement's own concrete effects (a plain
+	// `sleep 5 &`, a redirection, a resolved command) are still reported
+	// normally; only the child-shell-program recursion stands down.
+	detached bool
 
 	// stmtRedirs accumulates the resolved redirections of the statement
 	// currently executing; cmdRedirs is the snapshot taken once the statement's
@@ -1002,21 +1010,6 @@ func (it *interp) execStmts(ss []*syntax.Stmt) {
 	}
 }
 
-// recordDetachedJob records the conservative ⊤ CodeExec for a background or
-// coprocess statement. Launching the job detaches its execution and completion
-// from the analysed command's lifecycle (a job outlives the shell statement
-// that started it), so the report must not claim the command is bounded. The
-// job's own effects are still reported beside this effect; nested background
-// jobs merge with it during normalization.
-func (it *interp) recordDetachedJob(s *syntax.Stmt) {
-	reason, text := "background job runs detached from the command's completion", "&"
-	if s.Coprocess {
-		reason, text = "coprocess job runs detached from the command's completion", "coproc"
-	}
-	detach := it.markTopEffect(reason)
-	it.derive(detach, engine.Atom{Kind: engine.AtomCommand, Text: text, Loc: sourceLoc(fromMvdanPos(s.Pos()), it.prog.File)})
-}
-
 func (it *interp) execStmt(s *syntax.Stmt) {
 	if s == nil {
 		return
@@ -1088,17 +1081,14 @@ func (it *interp) execStmt(s *syntax.Stmt) {
 	}
 	it.cmdRedirs = it.stmtRedirs
 	if s.Cmd == nil {
-		// A redirection-only statement can still be backgrounded (`> f &`): the
-		// job is detached even though it invokes no command.
-		if s.Background || s.Coprocess {
-			it.recordDetachedJob(s)
-		}
 		return
 	}
 	if s.Background || s.Coprocess {
 		saved := it.state
 		savedCtl := it.ctl
 		savedResolution := it.saveResolutionScope()
+		savedDetached := it.detached
+		it.detached = true
 		it.state = it.state.Clone()
 		// A background job (or coprocess) runs in its own subshell: a
 		// control-flow signal it raises must not escape to the enclosing
@@ -1108,7 +1098,7 @@ func (it *interp) execStmt(s *syntax.Stmt) {
 		it.scopeDepth++
 		it.pushLocalScope()
 		it.execCommand(s.Cmd)
-		it.recordDetachedJob(s)
+		it.detached = savedDetached
 		it.popLocalScope()
 		it.scopeDepth--
 		it.state = saved
@@ -1188,6 +1178,8 @@ func (it *interp) execCommand(c syntax.Command) {
 		saved := it.state
 		savedCtl := it.ctl
 		savedResolution := it.saveResolutionScope()
+		savedDetached := it.detached
+		it.detached = true
 		it.state = it.state.Clone()
 		it.ctl = ctlNone
 		it.scopeDepth++
@@ -1203,10 +1195,7 @@ func (it *interp) execCommand(c syntax.Command) {
 			coproc = v
 		}
 		it.recordCoproc(coproc, effStart)
-		// A coprocess runs detached from the analysed command's lifecycle; keep
-		// the report conservative with a ⊤ CodeExec beside the body's effects.
-		coprocDetach := it.markTopEffect("coprocess job runs detached from the command's completion")
-		it.derive(coprocDetach, engine.Atom{Kind: engine.AtomCommand, Text: "coproc", Loc: sourceLoc(fromMvdanPos(c.Pos()), it.prog.File)})
+		it.detached = savedDetached
 		it.state = saved
 		it.ctl = savedCtl
 		it.scopeDepth--
@@ -5381,6 +5370,10 @@ func (it *interp) execKnownStdinBody(cmd *Command) {
 	if !it.stdinKnown || strings.TrimSpace(it.stdin) == "" {
 		return
 	}
+	if it.detached {
+		it.addNote("detached job's stdin-delivered program; the code-execution sink's ⊤ covers it")
+		return
+	}
 	// A wrapper can replace the environment or change the working directory.
 	// Only project it when the recognized wrappers preserve that context.
 	if commandBase(cmd.Name) == "env" {
@@ -5625,6 +5618,10 @@ func (it *interp) execShellCommandString(text string, cmd *Command) bool {
 	if text == "" {
 		// `sh -c ''` is a valid empty program: it runs nothing.
 		return true
+	}
+	if it.detached {
+		it.addNote("detached job's shell -c payload; the code-execution sink's ⊤ covers it")
+		return false
 	}
 	if it.payloadDepth >= maxPayloadDepth {
 		it.addNote("shell -c payload nested deeper than the payload bound; the code-execution sink's ⊤ covers it")

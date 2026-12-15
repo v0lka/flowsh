@@ -11,6 +11,32 @@ the two *frozen* wire-contract tags that the analyser emits — `effect-ir/v2`
 frozen contract is called out in the entry that makes it; the contract tags move
 only on a breaking shape change, not on every module release.
 
+## [v0.10.3] - 2026-12-15
+
+A corrective release for the v0.10.1 detached-job signal: the blanket ⊤ on
+every background/coprocess statement was a precision regression, since
+backgrounded simple commands (`sleep 5 &`) are a large share of real shell
+input. The signal is narrowed to the one construct the audited detached-exec
+case actually depends on.
+
+### Reverted
+
+- **Background/coprocess jobs are no longer conservatively ⊤ by themselves.**
+  A `&` or `coproc` statement is again walked in a cloned Σ and its own
+  concrete effects are reported — `sleep 5 &` grades Low and stays bounded.
+  The redirection-only `> f &` ⊤ is removed with it.
+
+### Kept
+
+- **A child-shell program launched detached keeps the sink's ⊤.** When a
+  background/coprocess statement runs a shell with a `-c` payload (`bash -c
+  '…' &`) or a statically-known stdin body, that payload is not walked
+  (`it.detached`; `execShellCommandString` / `execKnownStdinBody` stand down),
+  so the sink keeps its ⊤. The same payload in the foreground is still
+  walked, and the detached job's other effects are reported normally.
+- **The sqlite3 attached-schema scoping from v0.10.1/v0.10.2 is unchanged**
+  (including the reserved `main`/`temp` schema fix).
+
 ## [v0.10.2] - 2026-12-15
 
 A hardening release for the v0.10.1 analysis fixes: it closes a sqlite3
@@ -50,6 +76,8 @@ A patch release for two behaviour regressions in the v0.10.0 analysis.
   (`nohup bash -c '...' &`), so the report no longer carried a ⊤. Launching a
   background or coprocess job now emits an additive ⊤ `CodeExec` with a note
   naming the construct; the job's own effects are still reported beside it.
+  *(Narrowed in v0.10.3 to a detached child-shell program — backgrounded
+  simple commands are bounded again.)*
 - **sqlite3 mutations scoped to an `ATTACH`ed schema do not fabricate a write
   to the opened database.** `ATTACH 'scratch.db' AS s; CREATE TABLE s.t ...`
   only writes the attached file; a mutation the analysis cannot prove targets
