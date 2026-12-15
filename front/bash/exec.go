@@ -3197,7 +3197,7 @@ func (it *interp) dispatch(name string, nameOK, nameQuoted bool, argv []string, 
 	// store/registry effects — so they fall through to the declared-effects
 	// binding below instead of degrading to ⊤. Every other spelling of the
 	// same binary (bun run/create, python script/-c) keeps the ⊤.
-	if sink := sinkName(name, argv); sink != "" && !(PackageManagerForm(name, argv) && it.packageManagerStartupBounded(name, argv)) {
+	if sink := sinkName(name, argv); sink != "" && (!PackageManagerForm(name, argv) || !it.packageManagerStartupBounded(name, argv)) {
 		// The shell's command-hash state can shadow the sink name itself: after
 		// `PATH=/tmp/evil:$PATH` (hashOpaque) or `hash -p /tmp/evil sh` (an
 		// untrusted binding), `sh` is not the system shell whose `-c` payload or
@@ -4200,15 +4200,9 @@ func (it *interp) declareLocal(name string) bool {
 	return true
 }
 
-// opaqueResolution records that name resolution is no longer provable, keeping
-// the first cause so the ⊤ effect names it. It is a non-local (persistent)
-// mutation.
-func (it *interp) opaqueResolution(why string) {
-	it.opaqueResolutionScoped(why, false)
-}
-
-// opaqueResolutionScoped is opaqueResolution for a mutation that may be local
-// to an enclosing function call. A non-local mutation increments
+// opaqueResolutionScoped records that name resolution is no longer provable,
+// keeping the first cause so the ⊤ effect names it. The mutation may be local
+// to an enclosing function call: a non-local mutation increments
 // nonLocalResMutations so the function call does not restore the state away;
 // a local one is undone by callFunc when the call returns.
 func (it *interp) opaqueResolutionScoped(why string, local bool) {

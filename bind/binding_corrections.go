@@ -2398,10 +2398,9 @@ func stripSQLComments(sql string) string {
 		}
 		if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
 			i += 2
-			for i+1 < len(sql) && !(sql[i] == '*' && sql[i+1] == '/') {
+			for i+1 < len(sql) && (sql[i] != '*' || sql[i+1] != '/') {
 				if sql[i] == '\n' {
 					b.WriteByte('\n')
-					lineStart = true
 				}
 				i++
 			}

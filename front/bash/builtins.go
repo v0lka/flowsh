@@ -197,11 +197,11 @@ func parsePythonModuleForm(argv []string) (pythonModuleSpec, bool) {
 		}
 		for j := 0; j < len(body); j++ {
 			c := body[j]
-			switch {
-			case c == 'c':
+			switch c {
+			case 'c':
 				// Inline code takes precedence over `-m`: fail closed.
 				return spec, false
-			case c == 'm':
+			case 'm':
 				rest := body[j+1:]
 				if rest == "" {
 					if i+1 >= len(argv) || !isPipModule(argv[i+1]) {
@@ -217,7 +217,7 @@ func parsePythonModuleForm(argv []string) (pythonModuleSpec, bool) {
 				spec.module = rest
 				spec.consumed = i + 1
 				return spec, true
-			case c == 'W' || c == 'X':
+			case 'W', 'X':
 				// Options that take a value (-W warning, -X opt): skip an
 				// attached value, or consume the next word.
 				if j+1 >= len(body) {
@@ -227,14 +227,13 @@ func parsePythonModuleForm(argv []string) (pythonModuleSpec, bool) {
 					i++
 				}
 				j = len(body)
-			case c == 'E':
+			case 'E':
 				spec.ignoreEnv = true
-			case c == 'I':
+			case 'I':
 				spec.ignoreEnv, spec.safePath = true, true
-			case c == 'P':
+			case 'P':
 				spec.safePath = true
-			case c == 'b' || c == 'B' || c == 'd' || c == 'O' || c == 'q' ||
-				c == 's' || c == 'S' || c == 'u' || c == 'v':
+			case 'b', 'B', 'd', 'O', 'q', 's', 'S', 'u', 'v':
 				// Value-less flags with no effect on the module-run form.
 			default:
 				// -i (interactive REPL after the module runs) and any unknown
@@ -350,10 +349,7 @@ func (it *interp) pythonModuleShadowed(module string) bool {
 			}
 		}
 	}
-	if it.archiveExtractsIntoPWD(cwd) {
-		return true
-	}
-	return false
+	return it.archiveExtractsIntoPWD(cwd)
 }
 
 // archiveExtractsIntoPWD reports whether an earlier tar/unzip invocation in

@@ -3021,11 +3021,12 @@ func refineStdoutTargetEffects(eff []engine.Effect, name string, args []Arg) []e
 	dash := false
 	for i, a := range args {
 		v := a.Value
-		if v == "-o" || v == "--output" {
+		switch v {
+		case "-o", "--output":
 			if i+1 < len(args) && args[i+1].Value == "-" {
 				dash = true
 			}
-		} else if v == "-o-" || v == "--output=-" {
+		case "-o-", "--output=-":
 			dash = true
 		}
 	}
@@ -3222,13 +3223,6 @@ var gitGlobalValueOptions = map[string]bool{
 	"-C": true, "-c": true, "--git-dir": true, "--work-tree": true,
 	"--namespace": true, "--super-prefix": true, "--config-env": true,
 	"--attr-source": true, "--exec-path": true,
-}
-
-// gitSubcommandWord returns the first positional word of a git invocation
-// after its global options, i.e. the subcommand git will run.
-func gitSubcommandWord(args []Arg) string {
-	w, _ := gitSubcommandWordInfo(args)
-	return w
 }
 
 // gitSubcommandWordInfo returns git's first positional word after its global
