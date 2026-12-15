@@ -2296,7 +2296,7 @@ func sqlite3TextEffects(cmd *kb.Command, matches []match, rest []Arg, archiveTai
 			add(e, d)
 		}
 		stripped := stripSQLLiterals(noComments)
-		if sqlite3MutationRE.MatchString(stripped) {
+		if sqlite3MutationRE.MatchString(stripped) && sqlite3MutationWritesMain(stripped, sqlite3AttachSchemaSet(noComments)) {
 			e, d := sqlite3WriteTargetEffect(cmdAtom, db, "sqlite3 SQL write channel")
 			add(e, d)
 		}
@@ -2616,16 +2616,26 @@ func sqlite3WritefileTarget(sql string) (Arg, bool) {
 	return Arg{}, false
 }
 
-// sqlite3AttachTarget extracts the database filename of ATTACH [DATABASE]
-// 'file' AS schema (Issue 11): the attached file is the write target. The
-// statement form requires an AS clause, so a benign identifier or column named
-// `attach` (without one) is not reported as a dynamic attachment.
-func sqlite3AttachTarget(sql string) (Arg, bool) {
+// sqlite3Attach is one parsed ATTACH [DATABASE] <file> AS <schema> statement:
+// the attached file is a write target, and the attached schema name lets the
+// SQL mutation channel tell a write to the attached schema from a write to the
+// opened database.
+type sqlite3Attach struct {
+	target Arg
+	schema string // lower-cased schema identifier; "" when unparsable
+}
+
+// sqlite3AttachStatements parses every ATTACH [DATABASE] <file> AS <schema>
+// statement in sql (outside quoted literals). The statement form requires an
+// AS clause, so a benign identifier or column named `attach` (without one) is
+// not reported as an attachment.
+func sqlite3AttachStatements(sql string) []sqlite3Attach {
+	var out []sqlite3Attach
 	search := 0
 	for search < len(sql) {
 		rel := sqlite3FindUnquotedWord(sql[search:], "attach")
 		if rel < 0 {
-			return Arg{}, false
+			break
 		}
 		pos := search + rel
 		i := pos + len("attach")
@@ -2645,7 +2655,9 @@ func sqlite3AttachTarget(sql string) (Arg, bool) {
 		if i < len(sql) && (sql[i] == '\'' || sql[i] == '"') {
 			lit, next, ok := parseSQLLiteralAt(sql, i)
 			if !ok {
-				return Arg{Literal: false}, true
+				out = append(out, sqlite3Attach{target: Arg{Literal: false}})
+				search = pos + len("attach")
+				continue
 			}
 			if lit != "" {
 				target = Arg{Value: lit, Literal: true}
@@ -2668,12 +2680,129 @@ func sqlite3AttachTarget(sql string) (Arg, bool) {
 		if i+2 <= len(sql) && strings.EqualFold(sql[i:i+2], "as") {
 			end := i + 2
 			if end >= len(sql) || !isSQLIdentByte(sql[end]) {
-				return target, true
+				i = end
+				for i < len(sql) && isSQLSpace(sql[i]) {
+					i++
+				}
+				start := i
+				for i < len(sql) && isSQLIdentByte(sql[i]) {
+					i++
+				}
+				schema := ""
+				if i > start {
+					schema = strings.ToLower(sql[start:i])
+				}
+				out = append(out, sqlite3Attach{target: target, schema: schema})
+				search = i
+				continue
 			}
 		}
 		search = pos + len("attach")
 	}
+	return out
+}
+
+// sqlite3AttachTarget extracts the database filename of ATTACH [DATABASE]
+// 'file' AS schema (Issue 11): the attached file is the write target.
+func sqlite3AttachTarget(sql string) (Arg, bool) {
+	for _, a := range sqlite3AttachStatements(sql) {
+		return a.target, true
+	}
 	return Arg{}, false
+}
+
+// sqlite3AttachSchemaSet returns the lower-cased schema names attached by sql.
+func sqlite3AttachSchemaSet(sql string) map[string]bool {
+	var set map[string]bool
+	for _, a := range sqlite3AttachStatements(sql) {
+		if a.schema == "" {
+			continue
+		}
+		if set == nil {
+			set = map[string]bool{}
+		}
+		set[a.schema] = true
+	}
+	return set
+}
+
+// sqlite3MutationWritesMain reports whether any mutating SQL statement writes
+// the opened database rather than an attached schema. `ATTACH ... AS s`
+// followed by `CREATE TABLE s.t` / `CREATE INDEX s.i ON t` leaves the opened
+// database file untouched, so attributing the mutation to it would manufacture
+// an FSWrite the command never performs. A mutation the analysis cannot prove
+// targets an attached schema counts as a main-database write (fail-closed).
+func sqlite3MutationWritesMain(stripped string, attached map[string]bool) bool {
+	var mutated bool
+	for _, stmt := range strings.Split(stripped, ";") {
+		if !sqlite3MutationRE.MatchString(stmt) {
+			continue
+		}
+		mutated = true
+		if !sqlite3StatementTargetsAttached(stmt, attached) {
+			return true
+		}
+	}
+	return !mutated
+}
+
+var (
+	sqlite3CreateTableRE  = regexp.MustCompile(`(?i)^\s*create\s+(temp(?:orary)?\s+)?table\s+(?:if\s+not\s+exists\s+)?(?:([a-z_][a-z0-9_]*)\s*\.\s*)?`)
+	sqlite3CreateIndexRE  = regexp.MustCompile(`(?i)^\s*create\s+(?:unique\s+)?index\s+(?:if\s+not\s+exists\s+)?(?:([a-z_][a-z0-9_]*)\s*\.\s*)?`)
+	sqlite3CreateIndexOn  = regexp.MustCompile(`(?i)\bon\s+(?:([a-z_][a-z0-9_]*)\s*\.\s*)?[a-z_]`)
+	sqlite3CreateObjectRE = regexp.MustCompile(`(?i)^\s*create\s+(?:temp(?:orary)?\s+)?(?:view|trigger)\s+(?:if\s+not\s+exists\s+)?(?:([a-z_][a-z0-9_]*)\s*\.\s*)?`)
+)
+
+// sqlite3MutationStatementREs matches the remaining mutation statements that
+// name their target table/index schema-qualified; group 1 is the schema when
+// present.
+var sqlite3MutationStatementREs = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)^\s*(?:insert|replace)\b.*?\binto\s+(?:([a-z_][a-z0-9_]*)\s*\.\s*)?`),
+	regexp.MustCompile(`(?i)^\s*update\s+(?:or\s+[a-z]+\s+)?(?:([a-z_][a-z0-9_]*)\s*\.\s*)?`),
+	regexp.MustCompile(`(?i)^\s*delete\s+from\s+(?:([a-z_][a-z0-9_]*)\s*\.\s*)?`),
+	regexp.MustCompile(`(?i)^\s*drop\s+(?:table|index|view|trigger)\s+(?:if\s+exists\s+)?(?:([a-z_][a-z0-9_]*)\s*\.\s*)?`),
+	regexp.MustCompile(`(?i)^\s*alter\s+table\s+(?:([a-z_][a-z0-9_]*)\s*\.\s*)?`),
+	regexp.MustCompile(`(?i)^\s*reindex\s+(?:([a-z_][a-z0-9_]*)\s*\.\s*)?`),
+}
+
+// sqlite3StatementTargetsAttached reports whether a mutating statement is
+// provably scoped to an attached schema (or TEMP storage). Anything it does
+// not positively classify stays a main-database write.
+func sqlite3StatementTargetsAttached(stmt string, attached map[string]bool) bool {
+	s := strings.TrimSpace(stmt)
+	if s == "" {
+		return true
+	}
+	isAttached := func(schema string) bool {
+		return schema != "" && attached[strings.ToLower(schema)]
+	}
+	if m := sqlite3CreateTableRE.FindStringSubmatch(s); m != nil {
+		if m[2] != "" {
+			return isAttached(m[2])
+		}
+		// An unqualified CREATE TEMP TABLE lives in the temp database, not the
+		// opened database file.
+		return m[1] != ""
+	}
+	if m := sqlite3CreateIndexRE.FindStringSubmatch(s); m != nil {
+		if m[1] != "" {
+			return isAttached(m[1])
+		}
+		// An unqualified index is created in the database of its table.
+		if on := sqlite3CreateIndexOn.FindStringSubmatch(s); on != nil {
+			return isAttached(on[1])
+		}
+		return false
+	}
+	if m := sqlite3CreateObjectRE.FindStringSubmatch(s); m != nil {
+		return isAttached(m[1])
+	}
+	for _, re := range sqlite3MutationStatementREs {
+		if m := re.FindStringSubmatch(s); m != nil {
+			return isAttached(m[1])
+		}
+	}
+	return false
 }
 
 // sqlite3FindUnquotedWord returns the index of word outside single-quoted SQL

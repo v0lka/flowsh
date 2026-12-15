@@ -1242,3 +1242,37 @@ func TestExecLocalPathHashPrecision(t *testing.T) {
 		t.Errorf("hash -p shadowed the hash builtin: %v notes=%v", effectKeys(res), res.Notes)
 	}
 }
+
+// TestExecBackgroundJobConservative pins the detached-execution signal: a
+// background/coprocess job's own effects are still reported, but launching it
+// detaches the job from the analysed command's lifecycle, so the report stays
+// conservative with a ⊤ CodeExec and a note naming the construct.
+func TestExecBackgroundJobConservative(t *testing.T) {
+	r := newResolver(t)
+	for _, tc := range []struct {
+		src  string
+		want string
+	}{
+		{`echo hi &`, "background job"},
+		{`coproc echo hi`, "coprocess job"},
+	} {
+		res := bash.ExecBash(tc.src, r)
+		if !res.Conservative || !hasTopKind(res, engine.KindCodeExec) {
+			t.Errorf("%q: detached job must stay conservative with ⊤ CodeExec: %v notes=%v", tc.src, effectKeys(res), res.Notes)
+		}
+		found := false
+		for _, n := range res.Notes {
+			if strings.Contains(n, tc.want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("%q: notes %v missing %q", tc.src, res.Notes, tc.want)
+		}
+	}
+	res := bash.ExecBash(`echo hi`, r)
+	if res.Conservative || hasTopKind(res, engine.KindCodeExec) {
+		t.Errorf("foreground command became conservative: %v notes=%v", effectKeys(res), res.Notes)
+	}
+}

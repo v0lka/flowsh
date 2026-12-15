@@ -1088,6 +1088,19 @@ func (it *interp) execStmt(s *syntax.Stmt) {
 		it.scopeDepth++
 		it.pushLocalScope()
 		it.execCommand(s.Cmd)
+		// Launching a background (or coprocess) job detaches it from the
+		// analysed command's lifecycle: its own effects were walked above, but
+		// its execution and completion are no longer bounded by the command's
+		// supervision (a job outlives the shell statement that started it).
+		// Record the detachment as a conservative ⊤ CodeExec so the report
+		// does not claim the command is bounded; nested background jobs merge
+		// with this effect during normalization.
+		detachReason, detachText := "background job runs detached from the command's completion", "&"
+		if s.Coprocess {
+			detachReason, detachText = "coprocess job runs detached from the command's completion", "coproc"
+		}
+		detach := it.markTopEffect(detachReason)
+		it.derive(detach, engine.Atom{Kind: engine.AtomCommand, Text: detachText, Loc: sourceLoc(fromMvdanPos(s.Pos()), it.prog.File)})
 		it.popLocalScope()
 		it.scopeDepth--
 		it.state = saved
@@ -1182,6 +1195,10 @@ func (it *interp) execCommand(c syntax.Command) {
 			coproc = v
 		}
 		it.recordCoproc(coproc, effStart)
+		// A coprocess runs detached from the analysed command's lifecycle; keep
+		// the report conservative with a ⊤ CodeExec beside the body's effects.
+		coprocDetach := it.markTopEffect("coprocess job runs detached from the command's completion")
+		it.derive(coprocDetach, engine.Atom{Kind: engine.AtomCommand, Text: "coproc", Loc: sourceLoc(fromMvdanPos(c.Pos()), it.prog.File)})
 		it.state = saved
 		it.ctl = savedCtl
 		it.scopeDepth--

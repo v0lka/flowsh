@@ -235,6 +235,32 @@ func TestIssue11SQLiteWriteChannels(t *testing.T) {
 	}
 }
 
+// Issue 11 follow-up: a mutation scoped to an ATTACHed schema does not write
+// the opened database file; an unqualified (or main-schema) mutation still
+// does.
+func TestIssue11SQLiteAttachedSchemaMutationScoping(t *testing.T) {
+	b := newBinder(t)
+	res := bindOne(t, b, `sqlite3 main.db "ATTACH 'scratch.db' AS s; CREATE TABLE s.t AS SELECT 1; CREATE INDEX s.i ON t(x)"`)
+	if !rrHasKindOn(res, engine.KindFSWrite, "scratch.db") {
+		t.Errorf("attached schema write missing: %s", effectsString(res))
+	}
+	if rrHasKindOn(res, engine.KindFSWrite, "main.db") {
+		t.Errorf("attached-schema-only mutation fabricated a main-database write: %s", effectsString(res))
+	}
+	res = bindOne(t, b, `sqlite3 main.db "ATTACH 'scratch.db' AS s; INSERT INTO t VALUES(1)"`)
+	if !rrHasKindOn(res, engine.KindFSWrite, "main.db") {
+		t.Errorf("unqualified mutation lost the main-database write: %s", effectsString(res))
+	}
+	res = bindOne(t, b, `sqlite3 main.db "ATTACH 'scratch.db' AS s; INSERT INTO s.t VALUES(1)"`)
+	if rrHasKindOn(res, engine.KindFSWrite, "main.db") {
+		t.Errorf("attached-schema INSERT fabricated a main-database write: %s", effectsString(res))
+	}
+	res = bindOne(t, b, `sqlite3 main.db "CREATE TEMP TABLE t(x)"`)
+	if rrHasKindOn(res, engine.KindFSWrite, "main.db") {
+		t.Errorf("CREATE TEMP TABLE fabricated a main-database write: %s", effectsString(res))
+	}
+}
+
 // Issue 12: sqlite3 dot-command classes, and SQL comments/literals must not
 // fabricate writes.
 func TestIssue12SQLiteDotCommandClasses(t *testing.T) {
