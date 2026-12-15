@@ -106,14 +106,14 @@ The interpreter's budget bounds are:
   `trap` ⊤-fires only when it registers a non-empty ACTION (`trapHasAction`):
   the listing/query forms (`trap`, `trap -p`, `trap -l`) and the reset form
   (`trap - INT`) carry no action and execute no code.
-- **Background and coprocess jobs.** A statement that launches a job with `&`
-  or `coproc` is detached from the analysed command's lifecycle: the job's own
-  effects are walked and reported (in a cloned Σ), and `recordDetachedJob`
-  emits an additive ⊤ `CodeExec` with a note naming the construct
-  (`background job runs detached from the command's completion` /
-  `coprocess job runs detached from the command's completion`), so the report
-  does not claim the command is bounded. A redirection-only background
-  statement (`> f &`) carries the same signal (`front/bash/exec.go`).
+- **Detached child-shell program.** A statement that launches a job with `&`
+  or `coproc` is walked in a cloned Σ and its own concrete effects are
+  reported — a plain `sleep 5 &` stays bounded and grades Low. A *shell
+  program* launched detached (a `bash -c CMD` payload or a statically-known
+  stdin body, tracked by `it.detached`) is the narrow exception: the child
+  program is not walked, so the code-execution sink keeps its ⊤
+  (`execShellCommandString` / `execKnownStdinBody`, `front/bash/exec.go`).
+  The same payload in the foreground is still walked.
 - **Dynamically-named command.** When `nameOK` is false, `dispatch` calls
   `markTopEffectFlow("dynamically-named command", sinkFlowRole(cmd))` (`front/bash/exec.go`).
 - **Function recursion limit.** `callFunc` calls `markTopEffect("function
