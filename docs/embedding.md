@@ -193,8 +193,11 @@ func inspect(src string) error {
 
 - **Segments** are one per simple command in source order, including commands
   nested in pipelines, control structures, function bodies and command/process
-  substitutions. `Text` is the raw source slice; `Name` is the command after the
-  frontend's wrapper peel (`sudo rm …` → `rm`), `Binary` its basename.
+  substitutions — also inside `[[ … ]]`, `(( … ))`, `let`, case subjects and
+  patterns, `for`/`select` in-lists and C-style headers, parameter-expansion
+  values, assignment subscripts and array literals, and redirection targets.
+  `Text` is the raw source slice; `Name` is the command after the frontend's
+  wrapper peel (`sudo rm …` → `rm`), `Binary` its basename.
 - **Fields** carry quote provenance: `Quote` is `none`, `single`, `double`,
   `ansi` or `mixed`, `Quoted` also covers a word quoted only by backslash
   escapes, and `LiteralDollar` marks a `$` the shell does not expand (a
@@ -202,10 +205,15 @@ func inspect(src string) error {
   applied, but expansions stay in their written form (`$v`, `$(cmd)`).
 - **Redirects** report the operator (`>`, `>>`, `>|`, `&>`, `<<`, `<<<`, …), the
   fd prefix, the quote-removed target, and — for `<<`/`<<-` — the here-document
-  body (terminator excluded).
+  body (terminator excluded). A redirection on a compound statement (`{ …; } >
+  file`, a subshell, a loop) is reported as its own redirect-only segment after
+  the commands inside it.
 - **Payloads** are the statically known nested-shell strings: a shell's `-c`
-  operand, a command-string wrapper's `-c`/`--command` value (`su`, `runuser`,
-  `script`, `flock`), and `eval`'s joined arguments, nested to eight levels.
+  operand (the first operand after its option words; `sh`, `bash`, `dash`,
+  `ash`, `zsh`, `ksh`, `ksh93`), a command-string wrapper's
+  `-c`/`--command`/`--session-command` value scanned only in the wrapper's own
+  option prefix (`su`, `runuser`, `script`, `flock` — `su postgres psql -c …`
+  is not a payload), and `eval`'s joined arguments, nested to eight levels.
 - **`api.QuoteStepper`** is the byte-level quote state machine for text the AST
   does not retain verbatim (comments, heredoc bodies, unparsed fragments).
 

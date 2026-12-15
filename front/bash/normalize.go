@@ -196,8 +196,21 @@ type CaseItem struct {
 // the command, in source order, each tagged with the wrapper (if any) that
 // introduced it.
 type Command struct {
-	Pos  Pos    `json:"pos"`
-	Name string `json:"name"`
+	Pos Pos `json:"pos"`
+	// Source is the program file name this command's positions are relative
+	// to (the top-level source, "<shell -c>", "<stdin>", …). It disambiguates
+	// coincident line/column positions from different payload sources.
+	Source string `json:"-"`
+	// FailureBranch is true when the command executes on the right-hand side
+	// of a `||` operator (including inside a nested shell payload walked by
+	// the abstract interpreter).
+	FailureBranch bool `json:"-"`
+	// Origin is the source position of the outermost command that launched the
+	// nested shell payload this command was parsed from (zero for a command in
+	// the top-level program). The facade needs it to align a child program's
+	// offsets with the parent source's branch ranges.
+	Origin Pos    `json:"-"`
+	Name   string `json:"name"`
 	// NameWord is the raw word for the program name — present even when the
 	// name is not statically known (then Name is empty and Literal is false).
 	NameWord *Word      `json:"nameWord,omitempty"`
@@ -622,14 +635,14 @@ func (n *normalizer) funcDecl(c *syntax.FuncDecl, out *Stmt) {
 func (n *normalizer) call(c *syntax.CallExpr, out *Stmt) {
 	out.Kind = KindSimple
 
-	wrappers, wEnv, start := n.unwrap(c.Args)
+	wrappers, wEnv, effWords, start := n.unwrap(c.Args)
 
 	cmd := &Command{Wrappers: wrappers}
 	for _, a := range c.Assigns {
 		cmd.Assigns = append(cmd.Assigns, n.assign(a, ""))
 	}
 
-	rest := c.Args[start:]
+	rest := effWords[start:]
 	if len(rest) > 0 {
 		nameWord := n.word(rest[0])
 		cmd.NameWord = nameWord
@@ -837,6 +850,12 @@ type wrapperSpec struct {
 	// widen an inert line to ⊤. With no payload the wrapper word stays the
 	// command and its own row binds it.
 	requirePayload bool
+	// requireArchOpt makes the peel conditional on an architecture option
+	// having been consumed: macOS/BSD `arch` runs a command only under a
+	// selected architecture (`arch -arm64 cmd`, `arch -arch x86_64 cmd`), and
+	// Linux coreutils `arch` never runs a command at all, so a bare
+	// `arch rm …` is not the payload command it looks like.
+	requireArchOpt bool
 	// defaultCmd is the command implied when nothing follows (xargs -> echo).
 	defaultCmd string
 }
@@ -1069,12 +1088,16 @@ var wrapperSpecs = map[string]*wrapperSpec{
 	// consuming the program word as ARCH (`setarch -R rm -rf /x`) would bind
 	// `-rf` as the payload command and fabricate the report.
 	// arch (the macOS/BSD sibling of setarch) runs the command that follows
-	// under a selected architecture: `arch -arm64 cmd`. The architecture word
-	// arrives flag-shaped, so the option run consumes it like any other
-	// unknown flag; a command-less `arch` prints the current architecture and
-	// stays on its own knowledge-base row (Stdio), hence requirePayload.
+	// under a selected architecture: `arch -arm64 cmd`, `arch -arch x86_64
+	// cmd`. The architecture name arrives flag-shaped (`-arm64`) or as the
+	// value of `-arch`, and the peel requires one of those options: bare
+	// `arch` (and `arch --help`) is a query and `arch rm …` on coreutils
+	// never executes rm, so without an architecture option the word stays the
+	// command and its own knowledge-base row (Stdio) binds it.
 	"arch": {
+		valueOpts:      optSet("-arch"),
 		requirePayload: true,
+		requireArchOpt: true,
 	},
 	WrapSetarch: {
 		fixedArgs:      1,
@@ -1160,9 +1183,9 @@ func (s *wrapperSpec) takesValue(opt string) bool {
 		}
 		return s.valueOpts[opt]
 	}
-	if len(opt) > 2 {
-		return false // value attached: -uroot
-	}
+	// A short option with an attached value (-uroot) is not an exact key; a
+	// declared multi-character value option (`arch -arch NAME`) still matches
+	// verbatim.
 	return s.valueOpts[opt]
 }
 
@@ -1218,10 +1241,6 @@ func (s *wrapperSpec) dynamicValueOption(prefix string) ([]string, bool) {
 	return append(specs, last), true
 }
 
-// unwrap peels recognized wrappers off the front of a simple command's words.
-// It returns the wrapper chain (outermost first), the environment assignments
-// the wrappers contributed, and the index of the first word that is part of the
-// effective command (== len(words) when nothing remains).
 // plainLitWord reports whether the word is a single unquoted literal part, so
 // its text is subject to brace expansion; a quoted word (`'{rm,}'`) is not.
 func plainLitWord(w *syntax.Word) bool {
@@ -1247,7 +1266,13 @@ func braceAlternatives(raw string) []string {
 	return strings.Split(inner, ",")
 }
 
-func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, int) {
+// unwrap peels recognized wrappers off the front of a simple command's words.
+// It returns the wrapper chain (outermost first), the environment assignments
+// the wrappers contributed, the effective word slice (which may differ from
+// the input when a leading brace-alternative head was expanded) and the index
+// in that slice of the first word that is part of the effective command
+// (== len(effective) when nothing remains).
+func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, []*syntax.Word, int) {
 	var (
 		wrappers []*Wrapper
 		env      []*Assign
@@ -1260,20 +1285,25 @@ func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, int) {
 		}
 		// An unquoted brace-alternative head (`{env,} rm …`, `{nice,} rm …`)
 		// expands to its alternatives as separate words; the empty alternative
-		// vanishes in word splitting. Splice the non-empty alternatives in and
-		// restart the peel so the expanded head binds as the wrapper it names;
-		// a quoted head is a plain literal word with no expansion (dx18).
+		// vanishes in word splitting. Splice the non-empty alternatives in place
+		// and continue the peel at the same position so the expanded head binds
+		// as the wrapper it names; a quoted head is a plain literal word with no
+		// expansion (dx18). The effective word slice is returned to the caller
+		// so its `start` index addresses the same slice the peel saw.
 		if plainLitWord(words[i]) {
 			if alts := braceAlternatives(raw); alts != nil {
-				expanded := make([]*syntax.Word, 0, len(alts)+len(words)-i-1)
+				expanded := make([]*syntax.Word, 0, len(alts))
 				for _, alt := range alts {
 					if alt == "" {
 						continue
 					}
 					expanded = append(expanded, &syntax.Word{Parts: []syntax.WordPart{&syntax.Lit{Value: alt}}})
 				}
-				words = append(expanded, words[i+1:]...)
-				i = 0
+				next := make([]*syntax.Word, 0, i+len(expanded)+len(words)-i-1)
+				next = append(next, words[:i]...)
+				next = append(next, expanded...)
+				next = append(next, words[i+1:]...)
+				words = next
 				continue
 			}
 		}
@@ -1441,12 +1471,68 @@ func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, int) {
 		if spec.requirePayload && j >= len(words) {
 			break
 		}
+		// arch runs a payload only under a selected architecture: without an
+		// architecture option (`-arm64`, `-x86_64`, `-arch NAME`) the word is
+		// the `arch` command itself, whose own row binds it.
+		if spec.requireArchOpt && !hasArchOption(w.Options) {
+			break
+		}
 
 		wrappers = append(wrappers, w)
 		i = j
 	}
 
-	return wrappers, env, i
+	return wrappers, env, words, i
+}
+
+// hasArchOption reports whether arch's recorded option words select an
+// architecture: a flag-shaped architecture name (`-arm64`, `-arm64e`,
+// `-x86_64`, `-i386`, …) or the value-taking `-arch NAME`/`--arch=NAME`
+// spelling. `arch` delegates its vocabulary to the host, so the set of valid
+// names is open (macOS accepts `-arm64e`; Linux accepts its own machine list);
+// treating an unknown `-<name>` as "no architecture selected" would silently
+// drop the payload command that follows it. Always peel the wrapper when an
+// option is present.
+func hasArchOption(opts []string) bool {
+	for i := 0; i < len(opts); i++ {
+		o := opts[i]
+		if o == "--" {
+			return false
+		}
+		if o == "-h" || o == "-v" || o == "--help" || o == "--version" || o == "--list" {
+			// Help/version/list options are informational; arch runs no payload.
+			continue
+		}
+		if o == "-arch" {
+			if i+1 < len(opts) && opts[i+1] != "" {
+				return true
+			}
+			i++
+			continue
+		}
+		if v, ok := strings.CutPrefix(o, "-arch="); ok && v != "" {
+			return true
+		}
+		if v, ok := strings.CutPrefix(o, "--arch="); ok && v != "" {
+			return true
+		}
+		if o == "--arch" {
+			if i+1 < len(opts) && opts[i+1] != "" {
+				return true
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(o, "--") && len(o) > 2 {
+			// macOS arch spells an architecture option with either one or two
+			// hyphens (`--arm64`, `--arm64e`); the vocabulary is host-defined.
+			return true
+		}
+		if strings.HasPrefix(o, "-") && o != "-" && !strings.HasPrefix(o, "--") && len(o) > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // ipValueOpts are ip(8)'s value-taking global options, which may sit between
@@ -1512,12 +1598,13 @@ func (n *normalizer) envAssignWord(w *syntax.Word, lit, via string) (*Assign, bo
 	}
 	p := fromMvdanPos(w.Pos())
 	out := &Assign{Pos: p, Name: name, Via: via}
-	if value != "" {
-		out.Value = &Word{
-			Pos:     shiftPos(p, len(name)+1),
-			Value:   value,
-			Literal: true,
-		}
+	// An empty value (`env BASH_CMDS= cmd`) is a known empty literal, not an
+	// absent one: the difference decides whether the compiler treats the
+	// donation as clearing the variable rather than as an unknown value.
+	out.Value = &Word{
+		Pos:     shiftPos(p, len(name)+1),
+		Value:   value,
+		Literal: true,
 	}
 	return out, true
 }
@@ -1872,9 +1959,9 @@ func (n *normalizer) findPayload(words []*syntax.Word, roots []string, rootOK bo
 		substituted = append(substituted, litWord(strings.ReplaceAll(lit, "{}", rootText), w.Pos()))
 	}
 
-	wrappers, wEnv, start := n.unwrap(substituted)
+	wrappers, wEnv, effWords, start := n.unwrap(substituted)
 	cmd := &Command{Wrappers: wrappers}
-	rest := substituted[start:]
+	rest := effWords[start:]
 	if len(rest) == 0 {
 		if len(wrappers) > 0 {
 			last := wrappers[len(wrappers)-1]

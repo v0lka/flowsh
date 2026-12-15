@@ -96,6 +96,12 @@ func TestSSHRemoteCommandTextIsNotALocalPath(t *testing.T) {
 			if rep == nil {
 				t.Fatal("nil report")
 			}
+			// Issue 20 parity: a multi-word remote command escalates to ⊤
+			// whether it was quoted as one word or written unquoted; quoting
+			// must not change the verdict.
+			if !rep.Conservative {
+				t.Errorf("%q: multi-word remote command must stay conservative: %v", c.src, effectKinds(rep))
+			}
 			for _, e := range rep.Effects {
 				if e.Kind == engine.KindFSRead {
 					t.Errorf("the remote command text is not a local path, but the report reads %v locally: %+v",

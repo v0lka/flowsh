@@ -209,26 +209,12 @@ commands:
       - spec: "-readonly"
         kind: flag
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
-      # Archive mode (-A/--archive, --create, --file/-f) writes the archive
-      # file --file names (dx-A3/sqlite3 archive forms).
-      - spec: "-A"
-        kind: flag
-        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
-      - spec: "--archive"
-        kind: flag
-        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
-      - spec: "-c"
-        kind: flag
-        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
-      - spec: "--create"
-        kind: flag
-        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
-      - spec: "-f"
-        kind: option
-        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
-      - spec: "--file"
-        kind: option
-        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      # Issue 27: `.archive`'s own options (-c/--create, -f/--file, ...) are
+      # arguments to the dot-command / the top-level `-A ARGS...` spelling, not
+      # sqlite3 CLI options. sqlite3 rejects `-c`, `--create`, `-f`, `--file`
+      # and `--archive` at the top level; the binder parses the `-A` tail (and
+      # `.archive` in SQL text) in sqlite3TextEffects instead of declaring
+      # fake top-level options here.
       - spec: "-csv"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}

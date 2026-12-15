@@ -495,10 +495,13 @@ type expandedWord struct {
 const maxExpandedFields = 4096
 
 // escapedBraceLiteralFields reports a word made of a single unquoted literal
-// whose text escapes brace characters (`\{rm,\}`): bash keeps it one literal
-// field — `{rm,}` — with no expansion. The vendored expander unescapes before
-// its brace pass and would expand the shape, so the word is handled here by
-// hand (dx18).
+// whose brace characters are all backslash-escaped (`\{rm,\}`, `foo\{a,b\}`):
+// bash keeps it one literal field — `{rm,}`, `foo{a,b}` — with no brace
+// expansion. Only when no unescaped brace pair remains is the word literal; a
+// word with both an unescaped opener and closer (`\{{a,b}\}`, `\a{b,c}`) still
+// has a brace group bash expands, so it is left to the vendored expander. The
+// scan tracks escapes so `\\{a,b}` is an escaped backslash followed by a real
+// brace group, and unescapes each `\x` pair (so `\\` yields one backslash).
 func escapedBraceLiteralFields(w *syntax.Word) ([]string, bool) {
 	if w == nil || len(w.Parts) != 1 {
 		return nil, false
@@ -510,7 +513,47 @@ func escapedBraceLiteralFields(w *syntax.Word) ([]string, bool) {
 	if !strings.ContainsAny(lit.Value, "{}") {
 		return nil, false
 	}
-	return []string{strings.ReplaceAll(lit.Value, "\\", "")}, true
+	raw := lit.Value
+	hasOpen, hasClose := false, false
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '\\':
+			if i+1 < len(raw) {
+				i++ // the escaped character is literal
+			}
+		case '{':
+			hasOpen = true
+		case '}':
+			hasClose = true
+		}
+	}
+	// A brace group bash expands needs both an unescaped opener and an
+	// unescaped closer; with either escaped (`{a,b\}`) the word is literal.
+	if hasOpen && hasClose {
+		return nil, false
+	}
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			i++
+		}
+		b.WriteByte(raw[i])
+	}
+	return []string{b.String()}, true
+}
+
+// braceAlternativesNeedTilde reports whether any brace alternative starts with
+// a tilde. Bash expands braces first and then tildes; the brace-alternative
+// fast path in expandFields only splits the alternatives, so a word carrying a
+// tilde alternative is left to the vendored expander, which performs both in
+// the shell's order (`{~/a,/tmp}` → `$HOME/a`, `/tmp`).
+func braceAlternativesNeedTilde(alts []string) bool {
+	for _, a := range alts {
+		if strings.HasPrefix(a, "~") {
+			return true
+		}
+	}
+	return false
 }
 
 // expandFields expands one word into its fields (field splitting and — were it
@@ -545,7 +588,7 @@ func (it *interp) expandFields(w *syntax.Word) expandedWord {
 	// ({1..5}, no comma) stays with the expander.
 	if w != nil && len(w.Parts) == 1 {
 		if lit, isLit := w.Parts[0].(*syntax.Lit); isLit && !strings.Contains(lit.Value, "\\") {
-			if alts := braceAlternatives(lit.Value); alts != nil {
+			if alts := braceAlternatives(lit.Value); alts != nil && !braceAlternativesNeedTilde(alts) {
 				fields := make([]string, 0, len(alts))
 				for _, a := range alts {
 					if a != "" {
@@ -708,7 +751,7 @@ func (it *interp) prescanParts(parts []syntax.WordPart) {
 				// text before evaluating it, so the substitution still runs
 				// (verified live: bash executes `$(touch …)` inside
 				// $(( … )) even single-quoted).
-				if it.arithmSpanHasSubstText(fromMvdanPos(p.X.Pos()), fromMvdanPos(p.X.End())) {
+				if it.arithmSpanHasSubstText(p.X) {
 					e := it.markTopEffect("command substitution in arithmetic context executes during expansion")
 					it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: it.src, Loc: sourceLoc(fromMvdanPos(p.Pos()), it.prog.File)})
 				}

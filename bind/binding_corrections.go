@@ -1483,13 +1483,28 @@ func paramDeclaresEgress(p kb.Param) bool {
 	return false
 }
 
+// pkgArchiveLabels are the final labels that name a local package archive, not
+// a registry coordinate: `pip install requests.whl`, `dpkg -i x.deb`,
+// `nuget add pkg.nupkg`. They are the only extensions that suppress a package
+// manager's registry egress; an ordinary code/document extension
+// (`Newtonsoft.Json`, `chart.js`) is part of a bare package name and stays
+// remote (Issue 24).
+var pkgArchiveLabels = map[string]bool{
+	"whl": true, "deb": true, "rpm": true, "apk": true, "jar": true,
+	"gem": true, "nupkg": true, "crate": true, "egg": true, "msi": true,
+	"dmg": true, "pkg": true, "iso": true, "img": true, "war": true,
+	"ear": true, "aar": true, "wasm": true, "o": true, "a": true,
+	"tgz": true, "tar": true, "gz": true, "bz2": true, "xz": true,
+	"zip": true,
+}
+
 // namesRemote reports whether an egress target names something that can be a
 // remote: a host/URL the grammar accepted, an unresolved (top) destination, or
 // a bare remote/package name. It rejects the two shapes that make a secondary
 // egress a fabrication — no target at all (bottom), and a target that is a
 // local artefact (`pip install requests.whl`, `pip install ./pkg`), which a
 // package-manager row's *primary* write already reports.
-func namesRemote(s engine.Scope) bool {
+func namesRemote(cmd *kb.Command, s engine.Scope) bool {
 	if s.IsTop() {
 		return true
 	}
@@ -1498,7 +1513,7 @@ func namesRemote(s engine.Scope) bool {
 		return false
 	}
 	for _, t := range ts {
-		if remoteCoordinateShaped(t) {
+		if remoteCoordinateShaped(cmd, t) {
 			return true
 		}
 	}
@@ -1508,9 +1523,11 @@ func namesRemote(s engine.Scope) bool {
 // remoteCoordinateShaped reports whether a token can name a registry
 // coordinate: a package name, a scoped name (`@scope/pkg`) or a composer-style
 // `vendor/package`. It rejects the shapes that can only name a local path — a
-// leading separator, `./`, `../`, `~` or a drive letter, and a final label that
-// names a local artefact (`requests.whl`, `x.deb`, `repo.git`).
-func remoteCoordinateShaped(s string) bool {
+// leading separator, `./`, `../`, `~` or a drive letter — plus a final label
+// that names a local artefact. A package-manager row only treats archive
+// extensions as local artefacts (a dotted package id is remote); other
+// dialects keep the wider local-file label set (`git clone repo.git`).
+func remoteCoordinateShaped(cmd *kb.Command, s string) bool {
 	if s == "" || s == "." || s == ".." {
 		return false
 	}
@@ -1522,6 +1539,25 @@ func remoteCoordinateShaped(s string) bool {
 	}
 	if len(s) > 1 && s[1] == ':' {
 		return false // a Windows drive letter
+	}
+	pkgmgr := cmd != nil && cmd.Dialect == kb.DialectPkgmgr
+	if pkgmgr {
+		// A URL is a remote coordinate even though it carries a scheme colon;
+		// a local file: URL is not.
+		if strings.Contains(s, "://") {
+			return !strings.HasPrefix(strings.ToLower(s), "file://")
+		}
+		if strings.HasPrefix(s, "git@") {
+			return true
+		}
+		// npm/yarn/bun/nuget version specs: `name@version` names the package
+		// before the version, including `@scope/pkg@1.2.3`.
+		if at := strings.LastIndexByte(s, '@'); at > 0 {
+			if strings.Contains(s[:at], ":") {
+				return true // scp-style git@host:repo
+			}
+			s = s[:at]
+		}
 	}
 	// A colon can only introduce an scp-style remote or a drive/URL, both of
 	// which the host grammar either accepts as a destination or rejects for a
@@ -1535,20 +1571,27 @@ func remoteCoordinateShaped(s string) bool {
 	if strings.IndexByte(s, '@') > 0 {
 		return false
 	}
-	if i := strings.LastIndexByte(s, '.'); i > 0 && localPathLabels[strings.ToLower(s[i+1:])] {
-		return false
+	if i := strings.LastIndexByte(s, '.'); i > 0 {
+		label := strings.ToLower(s[i+1:])
+		if pkgmgr {
+			if pkgArchiveLabels[label] {
+				return false
+			}
+		} else if localPathLabels[label] {
+			return false
+		}
 	}
 	return true
 }
 
 // firstRemoteOperand returns the group's first operand that names a remote
 // (host-shaped, or a bare remote/package name), in command-line order.
-func firstRemoteOperand(g []Arg) string {
+func firstRemoteOperand(cmd *kb.Command, g []Arg) string {
 	for _, a := range g {
 		if !a.Literal || a.Value == "" {
 			continue
 		}
-		if remoteCoordinateShaped(a.Value) {
+		if remoteCoordinateShaped(cmd, a.Value) {
 			return a.Value
 		}
 	}
@@ -1784,7 +1827,7 @@ func tarCreateBundle(spec string) bool {
 // filter drivers carry `clean`/`smudge`, and `include.path` pulls in a file
 // whose own values apply. The returned text is the value, i.e. the command the
 // key runs.
-func gitConfigExecKey(cmd *kb.Command, spec string, value Arg) (string, bool) {
+func gitConfigExecKey(cmd *kb.Command, spec string, value Arg, rest []Arg) (string, bool) {
 	if cmd == nil || cmd.Name != "git" || spec != "-c" || !value.Literal {
 		return "", false
 	}
@@ -1792,7 +1835,20 @@ func gitConfigExecKey(cmd *kb.Command, spec string, value Arg) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if !execBearingConfigKey(strings.ToLower(strings.TrimSpace(key))) {
+	trimmed := strings.TrimSpace(key)
+	lowerKey := strings.ToLower(trimmed)
+	if strings.HasPrefix(lowerKey, "alias.") {
+		// An alias body runs only when the alias itself is the invoked
+		// subcommand (git's config keys are case-insensitive; Issue 9).
+		// Assigning an alias, or naming it in a later operand, runs nothing.
+		name := trimmed[len("alias."):]
+		if len(rest) == 0 || !rest[0].Literal || rest[0].Value == "" {
+			return "", false
+		}
+		if !strings.EqualFold(rest[0].Value, name) {
+			return "", false
+		}
+	} else if !execBearingConfigKey(lowerKey) {
 		return "", false
 	}
 	return val, true
@@ -1952,6 +2008,9 @@ var gitCommandSpecs = map[string]bool{
 	"-x": true, "--extcmd": true, "--exec": true,
 	"--tree-filter": true, "--index-filter": true, "--env-filter": true,
 	"--commit-filter": true, "--msg-filter": true, "--tag-name-filter": true,
+	// Issue 29: filter-branch's --parent-filter runs its value through the
+	// shell exactly like the sibling filters.
+	"--parent-filter": true,
 }
 
 // gitOptionCommand recovers the command text of a git exec-bearing option:
@@ -1959,9 +2018,12 @@ var gitCommandSpecs = map[string]bool{
 // assignment — git(1) CONFIGURATION: "If the alias expansion is prefixed
 // with an exclamation point, it will be treated as a shell command", so the
 // body after the "!" is a command line the invocation runs. The body runs
-// only when the alias's own name is the subcommand invoked (operands): a
-// `-c alias.pwn='!touch /x' status` defines the alias and runs status, so
-// the body never executes and must not be analysed.
+// only when the alias's own name is the subcommand invoked: the first
+// positional word after git's global options, compared case-insensitively as
+// git's config keys are (Issue 9). A `-c alias.pwn='!touch /x' status`
+// defines the alias and runs status, so the body never executes and must not
+// be analysed; a later operand named like the alias (`log pwn`) does not
+// invoke it either.
 func gitOptionCommand(cmd *kb.Command, spec string, value Arg, rest []Arg) (string, bool) {
 	if cmd == nil || cmd.Name != "git" || !value.Literal {
 		return "", false
@@ -1974,15 +2036,17 @@ func gitOptionCommand(cmd *kb.Command, spec string, value Arg, rest []Arg) (stri
 		if !ok {
 			return "", false
 		}
-		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "alias.") ||
+		trimmed := strings.TrimSpace(key)
+		if !strings.HasPrefix(strings.ToLower(trimmed), "alias.") ||
 			!strings.HasPrefix(body, "!") {
 			return "", false
 		}
-		name := strings.TrimSpace(key)[len("alias."):]
-		for _, a := range rest {
-			if a.Literal && a.Value == name {
-				return body[1:], len(body) > 1
-			}
+		name := trimmed[len("alias."):]
+		if len(rest) == 0 || !rest[0].Literal || rest[0].Value == "" {
+			return "", false
+		}
+		if strings.EqualFold(rest[0].Value, name) {
+			return body[1:], len(body) > 1
 		}
 	}
 	return "", false
@@ -2081,40 +2145,26 @@ func codeTextEffect(text string) engine.Effect {
 // sqlite3's SQL text: mutation statements, write dot-commands, writefile()
 // ---------------------------------------------------------------------------
 
-// sqlite3MutationRE matches the SQL statements that write the database (or,
-// for writefile(), a file of their choosing): sqlite3(1) executes the text of
-// its trailing operands and of every -cmd value as statements, so a mutation
-// in that text is a write the row's bounded CodeExec never reports.
+// sqlite3MutationRE matches the SQL statements that write the database: the
+// CLI executes the text of its trailing operands and of every -cmd value as
+// statements, so a mutation in that text is a write the row's bounded CodeExec
+// never reports. REPLACE and ATTACH are included (Issue 11); writefile() is
+// lowered separately because its target is its own argument, and ATTACH's
+// target is the attached file rather than the open database.
 var sqlite3MutationRE = regexp.MustCompile(
-	`(?i)\b(insert|update|delete|drop|create|alter|truncate|vacuum|reindex|writefile)\b`)
+	`(?i)\b(insert|update|delete|drop|create|alter|truncate|vacuum|reindex)\b|\breplace\s+into\b`)
 
-// sqlite3DotWriteRE matches the sqlite3(1) dot-commands that write files or
-// run programs. The CLI executes dot-commands at the start of each line of
-// its input — argv SQL and -cmd values included — and tolerates whitespace
-// between the dot and the command (`.  backup f`, `.\tbackup f`).
-var sqlite3DotWriteRE = regexp.MustCompile(
-	`(?m)^[^\S\n]*\.[^\S\n]*(backup|save|output|once|import|restore|archive|shell|system|clone)\b`)
-
-// sqlite3StdinPseudoReadRE matches a `.read` directive whose target is the
-// invocation's own standard input (/dev/stdin, /dev/fd/0,
-// /proc/self/fd/0): the directive executes whatever stdin carries, so the
-// channel is unbounded even when trailing argv SQL otherwise closes it.
-var sqlite3StdinPseudoReadRE = regexp.MustCompile(
-	`(?m)^[^\S\n]*\.[^\S\n]*read[^\S\n]+(/dev/stdin|/dev/fd/0|/proc/self/fd/0)\b`)
-
-// sqlite3TextEffects lowers sqlite3's SQL-text write channels: the trailing
-// operand SQL and every -cmd value are executed as statements, and their
-// text can itself write — a mutating statement (INSERT, DROP, …), the
-// writefile() SQL function, or a write-file dot-command (`.backup`,
-// `.output`, …) — while the row's SQL parameter only names the bounded
-// CodeExec. The archive mode (-A/--archive, sqlite3(1): "Create or update
-// an archive file") writes its archive file regardless of the SQL text; a
-// `.read` of the stdin pseudo-file re-opens the (unbounded) stdin channel.
-// Single-quoted SQL string literals are stripped before matching, so a
-// literal *containing* a dot-command shape (SELECT 'a\n.output b') stays a
-// read. The write's target is the dot-command's operand when it names one,
-// the archive/database operand otherwise.
-func sqlite3TextEffects(cmd *kb.Command, matches []match, rest []Arg, cmdAtom engine.Atom, file string) ([]engine.Effect, []engine.Derivation) {
+// sqlite3TextEffects lowers sqlite3's SQL-text file channels: the trailing
+// operand SQL and every -cmd value are executed as statements/dot-commands and
+// can write files of their own — a mutating statement, the writefile()
+// function, a dot-command. Dot-commands are classified by what they do
+// (Issue 12): execution commands (.shell/.system/.load) and .read of a script
+// widen to ⊤ CodeExec; read commands (.import/.restore) emit FSRead of their
+// operand; write commands (.backup/.save/.output/.once/.archive/.clone) emit
+// the targeted FSWrite. SQL comments and string literals are stripped before
+// matching, so a keyword inside a comment or literal never fabricates a write.
+// -A ARGS... runs `.archive ARGS` and its tail is parsed the same way.
+func sqlite3TextEffects(cmd *kb.Command, matches []match, rest []Arg, archiveTail []Arg, cmdAtom engine.Atom, file string) ([]engine.Effect, []engine.Derivation) {
 	if cmd == nil || cmd.Name != "sqlite3" {
 		return nil, nil
 	}
@@ -2122,24 +2172,17 @@ func sqlite3TextEffects(cmd *kb.Command, matches []match, rest []Arg, cmdAtom en
 		out  []engine.Effect
 		ders []engine.Derivation
 	)
+	add := func(e engine.Effect, d engine.Derivation) {
+		out = append(out, e)
+		ders = append(ders, d)
+	}
 	var texts []Arg
 	db := Arg{}
 	for _, m := range matches {
-		switch m.param.Spec {
-		case "-A", "--archive":
-			// The archive is the database operand this mode writes.
-			if len(rest) > 0 {
-				v := rest[0]
-				v.Pos = withFile(v.Pos, file)
-				e, d := sqlite3WriteEffect(cmdAtom, v, "sqlite3 archive mode")
-				out, ders = append(out, e), append(ders, d)
-			}
-		case "-cmd":
-			if m.hasVal && m.value.Literal {
-				v := m.value
-				v.Pos = withFile(v.Pos, file)
-				texts = append(texts, v)
-			}
+		if m.param.Spec == "-cmd" && m.hasVal && m.value.Literal {
+			v := m.value
+			v.Pos = withFile(v.Pos, file)
+			texts = append(texts, v)
 		}
 	}
 	if len(rest) > 0 {
@@ -2153,55 +2196,726 @@ func sqlite3TextEffects(cmd *kb.Command, matches []match, rest []Arg, cmdAtom en
 			}
 		}
 	}
+	if len(archiveTail) > 0 {
+		tokens := make([]Arg, 0, len(archiveTail))
+		for _, a := range archiveTail {
+			a.Pos = withFile(a.Pos, file)
+			tokens = append(tokens, a)
+		}
+		if effs, ds := sqlite3ArchiveEffects(tokens, db, cmdAtom, "sqlite3 archive mode"); len(effs) > 0 {
+			out = append(out, effs...)
+			ders = append(ders, ds...)
+		}
+	}
 	for _, t := range texts {
-		if sqlite3StdinPseudoReadRE.MatchString(t.Value) {
-			e, d := sqlite3TopEffect(cmdAtom, t, "sqlite3 .read of the stdin pseudo-file")
-			out, ders = append(out, e), append(ders, d)
-			continue
+		noComments := stripSQLComments(t.Value)
+		for _, dot := range sqlite3DotCommands(noComments) {
+			switch dot.name {
+			case "shell", "system":
+				e, d := sqlite3TopEffect(cmdAtom, Arg{Value: dot.args, Literal: true, Pos: t.Pos}, "sqlite3 ."+dot.name+" dot-command")
+				add(e, d)
+			case "load":
+				fields := strings.Fields(dot.args)
+				e, d := sqlite3TopEffect(cmdAtom, Arg{Value: dot.args, Literal: true, Pos: t.Pos}, "sqlite3 .load dot-command")
+				add(e, d)
+				if len(fields) > 0 {
+					re, rd := sqlite3ReadFileEffect(cmdAtom, Arg{Value: fields[0], Literal: true, Pos: t.Pos})
+					add(re, rd)
+				}
+			case "read":
+				fields := strings.Fields(dot.args)
+				if len(fields) == 0 {
+					continue
+				}
+				if sqlite3StdinTarget(fields[0]) {
+					e, d := sqlite3TopEffect(cmdAtom, Arg{Value: fields[0], Literal: true, Pos: t.Pos}, "sqlite3 .read of the stdin pseudo-file")
+					add(e, d)
+					continue
+				}
+				e, d := sqlite3TopEffect(cmdAtom, Arg{Value: fields[0], Literal: true, Pos: t.Pos}, "sqlite3 .read of an unseen script file")
+				add(e, d)
+				re, rd := sqlite3ReadFileEffect(cmdAtom, Arg{Value: fields[0], Literal: true, Pos: t.Pos})
+				add(re, rd)
+			case "import":
+				if target, ok := sqlite3DotFirstOperand(dot.args); ok {
+					target.Pos = t.Pos
+					re, rd := sqlite3ReadFileEffect(cmdAtom, target)
+					add(re, rd)
+				}
+			case "restore":
+				// .restore ?DB? FILE — the last operand is the backup file; an
+				// optional database name precedes it.
+				if target, ok := sqlite3DotLastOperand(dot.args); ok {
+					target.Pos = t.Pos
+					re, rd := sqlite3ReadFileEffect(cmdAtom, target)
+					add(re, rd)
+				}
+			case "backup", "save":
+				// .backup ?DB? FILE / .save ?OPTIONS? FILE — skip options and
+				// an optional database operand; FILE is the last operand.
+				if target, ok := sqlite3DotLastOperand(dot.args); ok {
+					target.Pos = t.Pos
+					e, d := sqlite3WriteTargetEffect(cmdAtom, target, "sqlite3 ."+dot.name+" dot-command")
+					add(e, d)
+				}
+			case "output", "once":
+				target, top, ok := sqlite3DotOutputTarget(dot.args)
+				if top {
+					e, d := sqlite3TopEffect(cmdAtom, Arg{Value: dot.args, Literal: true, Pos: t.Pos}, "sqlite3 ."+dot.name+" pipe/editor")
+					add(e, d)
+					continue
+				}
+				if !ok {
+					continue
+				}
+				target.Pos = t.Pos
+				e, d := sqlite3WriteTargetEffect(cmdAtom, target, "sqlite3 ."+dot.name+" dot-command")
+				add(e, d)
+			case "clone":
+				if target, ok := sqlite3DotFirstOperand(dot.args); ok {
+					target.Pos = t.Pos
+					e, d := sqlite3WriteTargetEffect(cmdAtom, target, "sqlite3 .clone dot-command")
+					add(e, d)
+				}
+			case "archive":
+				fields := strings.Fields(dot.args)
+				tokens := make([]Arg, 0, len(fields))
+				for _, f := range fields {
+					tokens = append(tokens, Arg{Value: f, Literal: true, Pos: t.Pos})
+				}
+				if effs, ds := sqlite3ArchiveEffects(tokens, db, cmdAtom, "sqlite3 .archive dot-command"); len(effs) > 0 {
+					out = append(out, effs...)
+					ders = append(ders, ds...)
+				}
+			}
 		}
-		stripped := stripSQLLiterals(t.Value)
-		if !sqlite3MutationRE.MatchString(stripped) && !sqlite3DotWriteRE.MatchString(stripped) {
-			continue
+		// writefile() writes a path of its own choosing, never the database.
+		if target, found := sqlite3WritefileTarget(noComments); found {
+			target.Pos = t.Pos
+			e, d := sqlite3WriteTargetEffect(cmdAtom, target, "sqlite3 writefile() channel")
+			add(e, d)
 		}
-		e, d := sqlite3WriteEffect(cmdAtom, sqlite3WriteTarget(t.Value, db), "sqlite3 SQL write channel")
-		out, ders = append(out, e), append(ders, d)
+		stripped := stripSQLLiterals(noComments)
+		if sqlite3MutationRE.MatchString(stripped) {
+			e, d := sqlite3WriteTargetEffect(cmdAtom, db, "sqlite3 SQL write channel")
+			add(e, d)
+		}
+		if target, found := sqlite3AttachTarget(noComments); found {
+			target.Pos = t.Pos
+			e, d := sqlite3WriteTargetEffect(cmdAtom, target, "sqlite3 ATTACH DATABASE channel")
+			add(e, d)
+		}
 	}
 	return out, ders
 }
 
-// stripSQLLiterals removes single-quoted SQL string literals (doubling the
-// quote as its own escape) so text a literal *contains* never looks like a
-// statement or a dot-command.
+// splitSQLiteArchiveArgs splits a `-A ARGS...` invocation (Issue 27): the tail
+// after -A is `.archive`'s argument grammar, not sqlite3's own options and
+// operands. -cmd/-init/-separator values are skipped so their contents do not
+// look like an option.
+func splitSQLiteArchiveArgs(argv []Arg) ([]Arg, []Arg) {
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if !a.Literal {
+			continue
+		}
+		switch a.Value {
+		case "--":
+			return argv, nil
+		case "-A":
+			return argv[:i], argv[i+1:]
+		case "-cmd", "-init", "-separator":
+			i++
+		}
+	}
+	return argv, nil
+}
+
+// stripSQLComments removes -- line comments and /* */ block comments outside
+// SQL string/identifier literals (single- or double-quoted, with the doubled
+// quote as the escape in either style), preserving newlines so dot-command line
+// structure is unchanged.
+func stripSQLComments(sql string) string {
+	var b strings.Builder
+	var quote byte
+	lineStart := true
+	for i := 0; i < len(sql); i++ {
+		c := sql[i]
+		if quote != 0 {
+			b.WriteByte(c)
+			if c == quote {
+				if i+1 < len(sql) && sql[i+1] == quote {
+					i++
+					b.WriteByte(sql[i])
+				} else {
+					quote = 0
+				}
+			}
+			if c == '\n' {
+				lineStart = false
+			}
+			continue
+		}
+		// Dot-command lines are not SQL: options such as `.output --bom FILE`
+		// or `.backup --append FILE` contain `--` that is an option prefix, not
+		// a SQL comment. Copy the whole line verbatim when it starts outside a
+		// comment/string literal.
+		if lineStart && c == '.' {
+			for i < len(sql) && sql[i] != '\n' {
+				b.WriteByte(sql[i])
+				i++
+			}
+			if i < len(sql) {
+				b.WriteByte('\n')
+			}
+			lineStart = true
+			continue
+		}
+		if c == '\n' {
+			b.WriteByte(c)
+			lineStart = true
+			continue
+		}
+		if lineStart && (c == ' ' || c == '\t' || c == '\r') {
+			b.WriteByte(c)
+			continue
+		}
+		lineStart = false
+		if c == '\'' || c == '"' {
+			quote = c
+			b.WriteByte(c)
+			continue
+		}
+		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+			if i < len(sql) {
+				b.WriteByte('\n')
+				lineStart = true
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			i += 2
+			for i+1 < len(sql) && !(sql[i] == '*' && sql[i+1] == '/') {
+				if sql[i] == '\n' {
+					b.WriteByte('\n')
+					lineStart = true
+				}
+				i++
+			}
+			i++
+			lineStart = false
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// stripSQLLiterals removes single- and double-quoted SQL string/identifier
+// literals (doubling the quote as its own escape) so text a literal *contains*
+// never looks like a statement or a dot-command.
 func stripSQLLiterals(sql string) string {
 	var b strings.Builder
-	inLit := false
+	var quote byte
 	for i := 0; i < len(sql); i++ {
+		c := sql[i]
 		switch {
-		case sql[i] == '\'' && inLit && i+1 < len(sql) && sql[i+1] == '\'':
-			i++ // '' is an escaped quote inside the literal
-		case sql[i] == '\'':
-			inLit = !inLit
-		case !inLit:
-			b.WriteByte(sql[i])
+		case quote != 0 && c == quote && i+1 < len(sql) && sql[i+1] == quote:
+			i++ // '' / "" is an escaped quote inside the literal
+		case quote != 0 && c == quote:
+			quote = 0
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+		case quote == 0:
+			b.WriteByte(c)
 		}
 	}
 	return b.String()
 }
 
-// sqlite3WriteTarget resolves the target of a write-shaped SQL text: the
-// operand after a write dot-command (`.backup copy.db`), the database operand
-// otherwise (a mutating statement writes the open database).
-func sqlite3WriteTarget(text string, db Arg) Arg {
-	if loc := sqlite3DotWriteRE.FindStringIndex(text); loc != nil {
-		tail := strings.TrimSpace(text[loc[1]:])
-		if op, _, ok := strings.Cut(tail, " "); ok && op != "" {
-			return Arg{Value: op, Literal: true, Pos: db.Pos}
+// sqlite3Dot is one parsed dot-command line.
+type sqlite3Dot struct {
+	name string
+	args string
+}
+
+// sqlite3DotCommands returns the dot-commands at the start of the text's lines.
+// sqlite3(1) tolerates whitespace between the dot and the command
+// (`.  backup f`, `.\tbackup f`).
+func sqlite3DotCommands(text string) []sqlite3Dot {
+	var out []sqlite3Dot
+	for _, line := range strings.Split(text, "\n") {
+		s := strings.TrimLeft(line, " \t\r")
+		if !strings.HasPrefix(s, ".") {
+			continue
 		}
-		if tail != "" {
-			return Arg{Value: tail, Literal: true, Pos: db.Pos}
+		rest := strings.TrimLeft(s[1:], " \t\r")
+		j := 0
+		for j < len(rest) && ((rest[j] >= 'a' && rest[j] <= 'z') || (rest[j] >= 'A' && rest[j] <= 'Z')) {
+			j++
+		}
+		if j == 0 {
+			continue
+		}
+		out = append(out, sqlite3Dot{
+			name: strings.ToLower(rest[:j]),
+			args: strings.TrimSpace(rest[j:]),
+		})
+	}
+	return out
+}
+
+// sqlite3DotFields splits a dot-command argument string into words, honouring
+// single- and double-quoted runs (the sqlite3 shell's own quoting) so a quoted
+// path with spaces stays one operand.
+func sqlite3DotFields(s string) []string {
+	var out []string
+	var b strings.Builder
+	var quote byte
+	started := false
+	flush := func() {
+		if started {
+			out = append(out, b.String())
+			b.Reset()
+			started = false
 		}
 	}
-	return db
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				continue
+			}
+			b.WriteByte(c)
+			started = true
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+			started = true
+		case ' ', '\t', '\r', '\n':
+			flush()
+		default:
+			b.WriteByte(c)
+			started = true
+		}
+	}
+	flush()
+	return out
+}
+
+// sqlite3DotFirstOperand returns the first non-option argument of a dot
+// command, skipping its documented option words.
+func sqlite3DotFirstOperand(args string) (Arg, bool) {
+	for _, f := range sqlite3DotFields(args) {
+		if strings.HasPrefix(f, "-") {
+			continue
+		}
+		return Arg{Value: f, Literal: true}, true
+	}
+	return Arg{}, false
+}
+
+// sqlite3DotLastOperand returns the last non-option argument of a dot command,
+// skipping option words; for `.backup ?DB? FILE` and `.restore ?DB? FILE` that
+// is the FILE operand whether or not the optional DB is present.
+func sqlite3DotLastOperand(args string) (Arg, bool) {
+	var last Arg
+	found := false
+	for _, f := range sqlite3DotFields(args) {
+		if strings.HasPrefix(f, "-") {
+			continue
+		}
+		last = Arg{Value: f, Literal: true}
+		found = true
+	}
+	return last, found
+}
+
+// sqlite3DotOutputTarget parses `.output`/`.once`'s argument grammar. Both
+// accept options (including the value-taking --error-prefix), a FILE that may
+// start with '|' to pipe output into a shell command, and the -e/-w/-x options
+// that launch an editor, browser or spreadsheet. Pipe and launcher forms run
+// another program, so they degrade to ⊤ CodeExec (top=true); "off" and "memory"
+// name no filesystem write.
+func sqlite3DotOutputTarget(args string) (Arg, bool, bool) {
+	fields := sqlite3DotFields(args)
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		if f == "--error-prefix" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(f, "--error-prefix=") {
+			continue
+		}
+		switch f {
+		case "--bom", "--keep", "--plain", "--show":
+			continue
+		case "-e", "-w", "-x":
+			return Arg{}, true, true
+		}
+		if strings.HasPrefix(f, "-") {
+			continue
+		}
+		if strings.HasPrefix(f, "|") {
+			return Arg{}, true, true
+		}
+		if f == "off" || f == "memory" || f == "" {
+			return Arg{}, false, false
+		}
+		return Arg{Value: f, Literal: true}, false, true
+	}
+	return Arg{}, false, false
+}
+
+// sqlite3StdinTarget reports whether a .read target names the invocation's
+// own standard input.
+func sqlite3StdinTarget(s string) bool {
+	switch s {
+	case "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0":
+		return true
+	}
+	return false
+}
+
+// sqlite3WritefileTarget extracts the first argument of a writefile(...) call
+// found outside SQL string literals (Issue 11). A quoted literal is a concrete
+// path; an expression or unterminated literal is dynamic (found=true, Literal
+// false → ⊤).
+func sqlite3WritefileTarget(sql string) (Arg, bool) {
+	search := 0
+	for search < len(sql) {
+		rel := sqlite3FindUnquotedWord(sql[search:], "writefile")
+		if rel < 0 {
+			return Arg{}, false
+		}
+		pos := search + rel
+		i := pos + len("writefile")
+		for i < len(sql) && isSQLSpace(sql[i]) {
+			i++
+		}
+		if i < len(sql) && sql[i] == '(' {
+			i++
+			for i < len(sql) && isSQLSpace(sql[i]) {
+				i++
+			}
+			if i < len(sql) && (sql[i] == '\'' || sql[i] == '"') {
+				if lit, _, ok := parseSQLLiteralAt(sql, i); ok && lit != "" {
+					return Arg{Value: lit, Literal: true}, true
+				}
+			}
+			return Arg{Literal: false}, true
+		}
+		search = pos + len("writefile")
+	}
+	return Arg{}, false
+}
+
+// sqlite3AttachTarget extracts the database filename of ATTACH [DATABASE]
+// 'file' AS schema (Issue 11): the attached file is the write target. The
+// statement form requires an AS clause, so a benign identifier or column named
+// `attach` (without one) is not reported as a dynamic attachment.
+func sqlite3AttachTarget(sql string) (Arg, bool) {
+	search := 0
+	for search < len(sql) {
+		rel := sqlite3FindUnquotedWord(sql[search:], "attach")
+		if rel < 0 {
+			return Arg{}, false
+		}
+		pos := search + rel
+		i := pos + len("attach")
+		for i < len(sql) && isSQLSpace(sql[i]) {
+			i++
+		}
+		if i+len("database") <= len(sql) && strings.EqualFold(sql[i:i+len("database")], "database") {
+			end := i + len("database")
+			if end >= len(sql) || !isSQLIdentByte(sql[end]) {
+				i = end
+				for i < len(sql) && isSQLSpace(sql[i]) {
+					i++
+				}
+			}
+		}
+		target := Arg{Literal: false}
+		if i < len(sql) && (sql[i] == '\'' || sql[i] == '"') {
+			lit, next, ok := parseSQLLiteralAt(sql, i)
+			if !ok {
+				return Arg{Literal: false}, true
+			}
+			if lit != "" {
+				target = Arg{Value: lit, Literal: true}
+			}
+			i = next
+		} else {
+			// An unquoted expression/parameter as the filename.
+			start := i
+			for i < len(sql) && !isSQLSpace(sql[i]) && sql[i] != ';' && sql[i] != ')' {
+				i++
+			}
+			if i == start {
+				search = pos + len("attach")
+				continue
+			}
+		}
+		for i < len(sql) && isSQLSpace(sql[i]) {
+			i++
+		}
+		if i+2 <= len(sql) && strings.EqualFold(sql[i:i+2], "as") {
+			end := i + 2
+			if end >= len(sql) || !isSQLIdentByte(sql[end]) {
+				return target, true
+			}
+		}
+		search = pos + len("attach")
+	}
+	return Arg{}, false
+}
+
+// sqlite3FindUnquotedWord returns the index of word outside single-quoted SQL
+// string literals, or -1.
+func sqlite3FindUnquotedWord(s, word string) int {
+	inLit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' {
+			if inLit && i+1 < len(s) && s[i+1] == '\'' {
+				i++
+				continue
+			}
+			inLit = !inLit
+			continue
+		}
+		if inLit {
+			continue
+		}
+		if i+len(word) <= len(s) && strings.EqualFold(s[i:i+len(word)], word) &&
+			(i == 0 || !isSQLIdentByte(s[i-1])) &&
+			(i+len(word) >= len(s) || !isSQLIdentByte(s[i+len(word)])) {
+			return i
+		}
+	}
+	return -1
+}
+
+// parseSQLLiteralAt parses a single- or double-quoted SQL literal starting at
+// s[i], unquoting the doubled-quote escape.
+func parseSQLLiteralAt(s string, i int) (string, int, bool) {
+	if i >= len(s) || (s[i] != '\'' && s[i] != '"') {
+		return "", i, false
+	}
+	q := s[i]
+	i++
+	var b strings.Builder
+	for i < len(s) {
+		if s[i] == q {
+			if i+1 < len(s) && s[i+1] == q {
+				b.WriteByte(q)
+				i += 2
+				continue
+			}
+			return b.String(), i + 1, true
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return "", i, false
+}
+
+// isSQLSpace reports whether b is SQL whitespace.
+func isSQLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// isSQLIdentByte reports whether b can continue an SQL identifier.
+func isSQLIdentByte(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 0x80
+}
+
+// sqlite3ArchiveEffects lowers `.archive`'s argument grammar (also the tail of
+// -A): the archive write target is -f/--file's FILE (or the default open
+// database when absent), a listing reads it, and -n/--dryrun performs neither.
+func sqlite3ArchiveEffects(tokens []Arg, db Arg, cmdAtom engine.Atom, rule string) ([]engine.Effect, []engine.Derivation) {
+	var (
+		create, update, insert, remove, list, extract, dryrun bool
+		fileArg, dirArg                                       Arg
+		hasFile, hasDir                                       bool
+	)
+	takeVal := func(i *int) Arg {
+		if *i+1 < len(tokens) {
+			*i = *i + 1
+			return tokens[*i]
+		}
+		// A missing value is unknown, not a concrete database path.
+		return Arg{}
+	}
+	for i := 0; i < len(tokens); i++ {
+		a := tokens[i]
+		if !a.Literal {
+			// An unknown archive-mode word may select any of the modes below:
+			// degrade to ⊤ rather than dropping or guessing the operation.
+			e, d := sqlite3TopEffect(cmdAtom, a, rule)
+			return []engine.Effect{e}, []engine.Derivation{d}
+		}
+		v := a.Value
+		if v == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(v, "--"):
+			name, val, hasVal := v, "", false
+			if k := strings.IndexByte(v, '='); k >= 0 {
+				name, val, hasVal = v[:k], v[k+1:], true
+			}
+			switch name {
+			case "--create":
+				create = true
+			case "--update":
+				update = true
+			case "--insert":
+				insert = true
+			case "--remove":
+				remove = true
+			case "--list":
+				list = true
+			case "--extract":
+				extract = true
+			case "--dryrun":
+				dryrun = true
+			case "--verbose", "--glob":
+			case "--file", "--append":
+				if hasVal {
+					fileArg = Arg{Value: val, Literal: true, Pos: a.Pos}
+				} else {
+					fileArg = takeVal(&i)
+					if fileArg.Pos == (engine.SourceLoc{}) {
+						fileArg.Pos = a.Pos
+					}
+				}
+				hasFile = true
+			case "--directory":
+				if hasVal {
+					dirArg = Arg{Value: val, Literal: true, Pos: a.Pos}
+				} else {
+					dirArg = takeVal(&i)
+					if dirArg.Pos == (engine.SourceLoc{}) {
+						dirArg.Pos = a.Pos
+					}
+				}
+				hasDir = true
+			}
+		case strings.HasPrefix(v, "-") && len(v) > 1:
+			cluster := v[1:]
+			for k := 0; k < len(cluster); k++ {
+				switch cluster[k] {
+				case 'c':
+					create = true
+				case 'u':
+					update = true
+				case 'i':
+					insert = true
+				case 'r':
+					remove = true
+				case 't':
+					list = true
+				case 'x':
+					extract = true
+				case 'n':
+					dryrun = true
+				case 'v', 'g':
+				case 'f', 'a':
+					if attached := cluster[k+1:]; attached != "" {
+						fileArg = Arg{Value: attached, Literal: true, Pos: a.Pos}
+					} else {
+						fileArg = takeVal(&i)
+						if fileArg.Pos == (engine.SourceLoc{}) {
+							fileArg.Pos = a.Pos
+						}
+					}
+					hasFile = true
+					k = len(cluster)
+				case 'C':
+					if attached := cluster[k+1:]; attached != "" {
+						dirArg = Arg{Value: attached, Literal: true, Pos: a.Pos}
+					} else {
+						dirArg = takeVal(&i)
+						if dirArg.Pos == (engine.SourceLoc{}) {
+							dirArg.Pos = a.Pos
+						}
+					}
+					hasDir = true
+					k = len(cluster)
+				}
+			}
+		}
+	}
+	if dryrun {
+		return nil, nil
+	}
+	writes := create || update || insert || remove || extract
+	target := db
+	if extract {
+		switch {
+		case hasDir:
+			target = dirArg
+		case hasFile:
+			target = fileArg
+		default:
+			target = Arg{Value: ".", Literal: true, Pos: db.Pos}
+		}
+	} else if hasFile {
+		target = fileArg
+	}
+	if writes {
+		e, d := sqlite3WriteTargetEffect(cmdAtom, target, rule)
+		return []engine.Effect{e}, []engine.Derivation{d}
+	}
+	if list {
+		if target.Literal && target.Value == "" {
+			return nil, nil
+		}
+		e, d := sqlite3FileEffect(cmdAtom, engine.KindFSRead, target, rule)
+		return []engine.Effect{e}, []engine.Derivation{d}
+	}
+	return nil, nil
+}
+
+func sqlite3WriteTargetEffect(cmdAtom engine.Atom, target Arg, rule string) (engine.Effect, engine.Derivation) {
+	if !target.Literal || target.Value == "" {
+		return sqlite3TopEffect(cmdAtom, target, rule)
+	}
+	return sqlite3WriteEffect(cmdAtom, target, rule)
+}
+
+// sqlite3ReadFileEffect lowers a read of a dot-command's operand.
+func sqlite3ReadFileEffect(cmdAtom engine.Atom, target Arg) (engine.Effect, engine.Derivation) {
+	return sqlite3FileEffect(cmdAtom, engine.KindFSRead, target, "sqlite3 dot-command read")
+}
+
+// sqlite3FileEffect lowers one file effect of the given kind over a target.
+func sqlite3FileEffect(cmdAtom engine.Atom, kind engine.EffectKind, target Arg, rule string) (engine.Effect, engine.Derivation) {
+	scope := engine.ScopeOf(target.Value)
+	if !target.Literal {
+		scope = engine.ScopeTop()
+	}
+	e := engine.Effect{
+		Kind:       kind,
+		Target:     scope,
+		Mode:       engine.ModeDirect,
+		Certainty:  engine.CertaintyCertain,
+		Taint:      engine.TaintBottom(),
+		Reversible: kb.DefaultReversible(kind),
+	}
+	atoms := []engine.Atom{cmdAtom}
+	if target.Value != "" {
+		atoms = append(atoms, operandAtom(target.Value, target.Pos))
+	}
+	return e, derive(e, atoms, rule)
 }
 
 // sqlite3WriteEffect lowers one write with a concrete operand.
@@ -2219,10 +2933,212 @@ func sqlite3WriteEffect(cmdAtom engine.Atom, target Arg, rule string) (engine.Ef
 // sqlite3TopEffect widens one unbounded SQL channel to ⊤.
 func sqlite3TopEffect(cmdAtom engine.Atom, source Arg, rule string) (engine.Effect, engine.Derivation) {
 	e := topEffect(engine.ModeDirect)
-	atoms := []engine.Atom{cmdAtom, operandAtom(source.Value, source.Pos)}
+	atoms := []engine.Atom{cmdAtom}
+	if source.Value != "" {
+		atoms = append(atoms, operandAtom(source.Value, source.Pos))
+	}
 	return e, derive(e, atoms, rule)
 }
 
+// nugetValueOptions are nuget CLI options that consume a following value word
+// in the locals/sources grammar.
+var nugetValueOptions = map[string]bool{
+	"-configfile": true, "-source": true, "-name": true, "-username": true,
+	"-password": true, "-outputdirectory": true, "-packagesdirectory": true,
+	"-version": true, "-verbosity": true, "-format": true, "-msbuildpath": true,
+	"-fallbacksource": true, "-symbolsource": true, "-symbolpackageformat": true,
+	"-apikey": true, "-timeout": true,
+}
+
+// nugetSpecialEffects lowers nuget's two-word `locals` and `sources`
+// subcommands (Issue 46), whose effects depend on the verb/options rather
+// than a single flat positional row: `locals ... -clear` clears caches,
+// `-list` reads them; `sources add|remove|enable|disable|update` rewrites
+// NuGet.Config, while `sources list` reads it. handled is false for every
+// other nuget invocation, so normal binding applies.
+func nugetSpecialEffects(cmd *kb.Command, argv []Arg, cmdAtom engine.Atom, callLoc engine.SourceLoc) ([]engine.Effect, []engine.Derivation, []string, bool) {
+	if cmd == nil || cmd.Name != "nuget" {
+		return nil, nil, nil, false
+	}
+	subIdx := -1
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if !a.Literal {
+			continue
+		}
+		v := a.Value
+		name, hasVal := v, false
+		if k := strings.IndexByte(v, '='); k >= 0 {
+			name, hasVal = v[:k], true
+		}
+		if nugetValueOptions[strings.ToLower(name)] && !hasVal {
+			i++ // skip the option's value
+			continue
+		}
+		if strings.HasPrefix(v, "-") {
+			continue
+		}
+		subIdx = i
+		break
+	}
+	if subIdx < 0 {
+		return nil, nil, nil, false
+	}
+	switch argv[subIdx].Value {
+	case "locals":
+		effs, ds, specs := nugetLocalsEffects(argv[subIdx+1:], cmdAtom, callLoc)
+		return effs, ds, specs, true
+	case "sources":
+		effs, ds, specs := nugetSourcesEffects(cmd, argv[subIdx+1:], cmdAtom, callLoc)
+		return effs, ds, specs, true
+	}
+	return nil, nil, nil, false
+}
+
+// nugetLocalsEffects lowers `nuget locals <cache…> -clear|-list`: -clear is a
+// cache write/delete, otherwise the form is a read.
+func nugetLocalsEffects(rest []Arg, cmdAtom engine.Atom, callLoc engine.SourceLoc) ([]engine.Effect, []engine.Derivation, []string) {
+	clear := false
+	var caches []Arg
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		if !a.Literal {
+			caches = append(caches, a)
+			continue
+		}
+		name := a.Value
+		hasVal := false
+		if k := strings.IndexByte(name, '='); k >= 0 {
+			name, hasVal = name[:k], true
+		}
+		if strings.EqualFold(name, "-clear") || strings.EqualFold(name, "--clear") {
+			clear = true
+			continue
+		}
+		if nugetValueOptions[strings.ToLower(name)] && !hasVal {
+			i++
+			continue
+		}
+		if strings.HasPrefix(name, "-") {
+			continue
+		}
+		caches = append(caches, a)
+	}
+	scope := argsScope(caches, false)
+	if len(caches) == 0 {
+		scope = engine.ScopeTop()
+	}
+	kind, rule := engine.KindFSRead, "fs.read"
+	if clear {
+		kind, rule = engine.KindFSWrite, "fs.write"
+	}
+	e, d := nugetEffect(cmdAtom, kind, scope, caches, rule)
+	return []engine.Effect{e}, []engine.Derivation{d}, []string{"locals"}
+}
+
+// nugetSourcesEffects lowers `nuget sources <verb>`: add/remove/enable/disable/
+// update write NuGet.Config (or -ConfigFile's path); list reads it. A -Source
+// value is a network destination when it passes the host grammar.
+func nugetSourcesEffects(cmd *kb.Command, rest []Arg, cmdAtom engine.Atom, callLoc engine.SourceLoc) ([]engine.Effect, []engine.Derivation, []string) {
+	verb := ""
+	configFile := Arg{Value: "NuGet.Config", Literal: true, Pos: callLoc}
+	var sources []Arg
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		if !a.Literal {
+			if verb == "" {
+				verb = a.Value
+			}
+			continue
+		}
+		name, val, hasVal := a.Value, "", false
+		if k := strings.IndexByte(a.Value, '='); k >= 0 {
+			name, val, hasVal = a.Value[:k], a.Value[k+1:], true
+		}
+		lower := strings.ToLower(name)
+		switch {
+		case lower == "-configfile" || lower == "--configfile":
+			if hasVal {
+				configFile = Arg{Value: val, Literal: true, Pos: a.Pos}
+			} else if i+1 < len(rest) {
+				i++
+				configFile = rest[i]
+				configFile.Pos = withFile(configFile.Pos, callLoc.File)
+			}
+		case lower == "-source" || lower == "--source":
+			if hasVal {
+				sources = append(sources, Arg{Value: val, Literal: true, Pos: a.Pos})
+			} else if i+1 < len(rest) {
+				i++
+				sources = append(sources, rest[i])
+			}
+		case nugetValueOptions[lower] && !hasVal:
+			i++
+		case strings.HasPrefix(name, "-"):
+			// a flag (e.g. -NonInteractive, -ForceEnglishOutput)
+		default:
+			if verb == "" {
+				verb = a.Value
+			}
+		}
+	}
+	write := true
+	switch strings.ToLower(verb) {
+	case "list", "":
+		write = false
+	}
+	var out []engine.Effect
+	var ders []engine.Derivation
+	scope := engine.ScopeOf(configFile.Value)
+	if !configFile.Literal || configFile.Value == "" {
+		scope = engine.ScopeTop()
+	}
+	kind, rule := engine.KindFSRead, "fs.read"
+	if write {
+		kind, rule = engine.KindFSWrite, "fs.write"
+	}
+	e, d := nugetEffect(cmdAtom, kind, scope, []Arg{configFile}, rule)
+	out, ders = append(out, e), append(ders, d)
+	for _, s := range sources {
+		if !s.Literal {
+			// A non-literal -Source still names the destination the command
+			// contacts; only its identity is unknown, so report an arbitrary
+			// egress rather than dropping the network effect.
+			ne, nd := nugetEffect(cmdAtom, engine.KindNetEgress, engine.ScopeTop(), []Arg{s}, "net.egress")
+			out, ders = append(out, ne), append(ders, nd)
+			continue
+		}
+		if s.Value == "" {
+			continue
+		}
+		eg, keep := engine.FilterEgressTargets(engine.ScopeOf(s.Value), lenientHostDialect(cmd))
+		if !keep {
+			continue
+		}
+		ne, nd := nugetEffect(cmdAtom, engine.KindNetEgress, eg, []Arg{s}, "net.egress")
+		out, ders = append(out, ne), append(ders, nd)
+	}
+	return out, ders, []string{"sources"}
+}
+
+// nugetEffect builds one nuget subcommand effect plus its derivation.
+func nugetEffect(cmdAtom engine.Atom, kind engine.EffectKind, target engine.Scope, operands []Arg, rule string) (engine.Effect, engine.Derivation) {
+	e := engine.Effect{
+		Kind:       kind,
+		Target:     target,
+		Mode:       engine.ModeDirect,
+		Certainty:  engine.CertaintyCertain,
+		Taint:      engine.TaintBottom(),
+		Reversible: kb.DefaultReversible(kind),
+	}
+	atoms := []engine.Atom{cmdAtom}
+	for _, op := range operands {
+		if op.Value != "" {
+			atoms = append(atoms, operandAtom(op.Value, op.Pos))
+		}
+	}
+	return e, derive(e, atoms, rule)
+}
 
 // unknownHas reports whether the unrecognized-token list carries a bare
 // option spelling.

@@ -78,11 +78,49 @@ var bunOperationValueFlags = map[string]bool{
 func PackageManagerForm(name string, argv []string) bool {
 	switch commandBase(name) {
 	case "bun":
+		// `bun -e CODE` / `bun --eval CODE` runs CODE: the eval option makes
+		// the invocation the runtime's unbounded execution even when a
+		// package-operation word follows it (`bun -e add`), so the form is
+		// refused before the subcommand operand is read.
+		if bunEvalForm(argv) {
+			return false
+		}
 		sub, ok := firstOperand(argv, bunOperationValueFlags)
 		return ok && bunPackageOperations[sub]
 	case "python", "python2", "python3":
-		_, _, ok := PackageManagerModule(name, argv)
+		_, ok := parsePythonModuleForm(argv)
 		return ok
+	}
+	return false
+}
+
+// bunEvalForm reports whether bun's argv carries the runtime eval option
+// (`-e`/`--eval`, separated or attached, or inside a short-option cluster).
+// The eval code runs instead of any subcommand, so the invocation is never a
+// package-manager operation.
+func bunEvalForm(argv []string) bool {
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			return false
+		}
+		if strings.HasPrefix(a, "--") {
+			if a == "--eval" || strings.HasPrefix(a, "--eval=") {
+				return true
+			}
+			if flag, attached := sinkFlag(a); bunOperationValueFlags[flag] && !attached {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			if strings.ContainsRune(a[1:], 'e') {
+				return true
+			}
+			if flag, attached := sinkFlag(a); bunOperationValueFlags[flag] && !attached {
+				i++
+			}
+		}
 	}
 	return false
 }
@@ -96,39 +134,375 @@ func PackageManagerForm(name string, argv []string) bool {
 // so the frontend's sink rule and the binder's resolution read the same
 // pinned grammar. Only pip is mapped: an arbitrary module's effects are the
 // interpreter's unbounded execution, which the frontend keeps as ⊤.
+//
+// The scan fails closed on every spelling CPython would use to run code from
+// somewhere else: `-c` (inline code takes precedence over `-m`), a bare `-`
+// operand (program read from standard input), the `--` option terminator (the
+// following words are operands, not options), a script operand, and any option
+// outside the small whitelist of value-less/value-taking interpreter flags.
 func PackageManagerModule(name string, argv []string) (string, int, bool) {
 	switch commandBase(name) {
 	case "python", "python2", "python3":
-		for i := 0; i < len(argv); i++ {
-			a := argv[i]
-			if a == "-m" {
-				if i+1 < len(argv) && isPipModule(argv[i+1]) {
-					return argv[i+1], i + 2, true
-				}
-				return "", 0, false
-			}
-			if strings.HasPrefix(a, "-m") && len(a) > 2 {
-				if isPipModule(a[2:]) {
-					return a[2:], i + 1, true
-				}
-				return "", 0, false
-			}
-			if !strings.HasPrefix(a, "-") {
-				return "", 0, false
-			}
-			// Options that take a separate value: step over it so the scan
-			// still reaches `-m`.
-			switch a {
-			case "-c", "-W", "-X":
-				i++
-			}
+		spec, ok := parsePythonModuleForm(argv)
+		if !ok {
+			return "", 0, false
 		}
+		return spec.module, spec.consumed, true
 	}
 	return "", 0, false
 }
 
+// pythonModuleSpec is the parsed module-run form of a Python invocation: the
+// pip module it names, the number of leading argv words consumed by the
+// interpreter's options and module operand, and the isolation flags that decide
+// whether CPython's startup/module-resolution channels can run code before the
+// module does.
+type pythonModuleSpec struct {
+	module   string
+	consumed int
+	// ignoreEnv records -E (ignore PYTHON* environment variables); -I implies it.
+	ignoreEnv bool
+	// safePath records -P (do not prepend the working directory to sys.path);
+	// -I implies it.
+	safePath bool
+}
+
+// parsePythonModuleForm scans the leading options of a Python invocation for a
+// `-m pip` module form. It fails closed (ok=false) on `-c`, a bare `-`, `--`,
+// a script operand, and every option not in the whitelist below: any of those
+// spellings can run program text the module analysis does not see.
+func parsePythonModuleForm(argv []string) (pythonModuleSpec, bool) {
+	var spec pythonModuleSpec
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		switch {
+		case a == "--" || a == "-":
+			// End of options, or the operand that reads the program from stdin.
+			return spec, false
+		case strings.HasPrefix(a, "--"):
+			// No long option is a module-run spelling; --check-hash-based-pycs
+			// takes a value and is the one long option admitted.
+			if a == "--check-hash-based-pycs" {
+				i++
+				continue
+			}
+			return spec, false
+		case !strings.HasPrefix(a, "-"):
+			// A script operand: the interpreter runs that file, not -m.
+			return spec, false
+		}
+		body := a[1:]
+		if body == "" {
+			return spec, false
+		}
+		for j := 0; j < len(body); j++ {
+			c := body[j]
+			switch {
+			case c == 'c':
+				// Inline code takes precedence over `-m`: fail closed.
+				return spec, false
+			case c == 'm':
+				rest := body[j+1:]
+				if rest == "" {
+					if i+1 >= len(argv) || !isPipModule(argv[i+1]) {
+						return spec, false
+					}
+					spec.module = argv[i+1]
+					spec.consumed = i + 2
+					return spec, true
+				}
+				if !isPipModule(rest) {
+					return spec, false
+				}
+				spec.module = rest
+				spec.consumed = i + 1
+				return spec, true
+			case c == 'W' || c == 'X':
+				// Options that take a value (-W warning, -X opt): skip an
+				// attached value, or consume the next word.
+				if j+1 >= len(body) {
+					if i+1 >= len(argv) {
+						return spec, false
+					}
+					i++
+				}
+				j = len(body)
+			case c == 'E':
+				spec.ignoreEnv = true
+			case c == 'I':
+				spec.ignoreEnv, spec.safePath = true, true
+			case c == 'P':
+				spec.safePath = true
+			case c == 'b' || c == 'B' || c == 'd' || c == 'O' || c == 'q' ||
+				c == 's' || c == 'S' || c == 'u' || c == 'v':
+				// Value-less flags with no effect on the module-run form.
+			default:
+				// -i (interactive REPL after the module runs) and any unknown
+				// option can run code the module analysis does not bound.
+				return spec, false
+			}
+		}
+	}
+	return spec, false
+}
+
 // isPipModule reports whether module names the pip package manager.
 func isPipModule(module string) bool { return module == "pip" || module == "pip3" }
+
+// packageManagerStartupBounded reports whether a package-manager sink form is
+// safe to bind without CPython's startup or module-resolution running attacker
+// code first. Only the Python module form has those channels: CPython imports
+// sitecustomize from PYTHONPATH/site-packages before running the module and
+// resolves `-m pip` from sys.path with the working directory first. The
+// exception is therefore refused when a PYTHON* startup variable is in scope
+// (unless the invocation isolates the environment with -E/-I), and when the
+// tracked working directory is unknown or the program itself wrote a
+// module-shadowing file into it (unless -P/-I keeps the cwd off sys.path).
+func (it *interp) packageManagerStartupBounded(name string, argv []string) bool {
+	switch commandBase(name) {
+	case "python", "python2", "python3":
+	default:
+		return true
+	}
+	spec, ok := parsePythonModuleForm(argv)
+	if !ok {
+		return true
+	}
+	if !spec.ignoreEnv && it.pythonStartupEnvSet() {
+		return false
+	}
+	if spec.safePath {
+		return true
+	}
+	if it.state.PWD == "" || len(it.state.CwdAlt) > 0 {
+		return false
+	}
+	return !it.pythonModuleShadowed(spec.module)
+}
+
+// pythonStartupEnvSet reports whether any PYTHON* variable is set in Σ: CPython
+// reads PYTHONPATH/PYTHONHOME (and the other PYTHON* names) at startup, so an
+// in-scope assignment is code the module-run analysis does not model. A known
+// empty PYTHONPATH clears the search path and is not a risk; every other set
+// value — including an unknown one — is.
+func (it *interp) pythonStartupEnvSet() bool {
+	for name, v := range it.state.Vars {
+		if v == nil || !v.Set || !strings.HasPrefix(name, "PYTHON") {
+			continue
+		}
+		if name == "PYTHONPATH" && v.Known && v.Value == "" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// pythonModuleShadowed reports whether an earlier filesystem write of this
+// program could have placed a module-shadowing file where CPython's -m
+// resolution looks first (the tracked working directory): pip.py, a pip
+// package, sitecustomize/usercustomize. A write to an unknown path could be
+// such a file, so it counts too.
+func (it *interp) pythonModuleShadowed(module string) bool {
+	shadow := map[string]bool{
+		module: true, module + ".py": true, module + "/__init__.py": true,
+		"sitecustomize": true, "sitecustomize.py": true,
+		"usercustomize": true, "usercustomize.py": true,
+	}
+	cwd := path.Clean(it.state.PWD)
+	for _, e := range it.effs {
+		// A module shadow can also be created without a content write: `ln -s
+		// /tmp/evil.py pip.py` is an FSMeta effect, and a symlink or directory
+		// creation at the shadow path is enough for CPython's -m resolution.
+		if e.Kind != engine.KindFSWrite && e.Kind != engine.KindFSMeta {
+			continue
+		}
+		if e.Target.IsTop() {
+			// The write target is unknown: it may name the shadowing module.
+			return true
+		}
+		for _, t := range e.Target.Targets() {
+			if t == "" {
+				continue
+			}
+			abs := t
+			if !strings.HasPrefix(abs, "/") {
+				abs = path.Join(cwd, abs)
+			}
+			abs = path.Clean(abs)
+			// A write to the working directory itself creates an entry in the
+			// directory CPython searches first (`cp /tmp/pip.py .`, `install …
+			// .`, `cp -t . …`, extraction into the cwd): the entry can be one of
+			// the shadowing modules, even though the effect names only the
+			// directory scope. FSMeta is not enough (chmod . creates no entry),
+			// so this directory rule is for content writes.
+			if e.Kind == engine.KindFSWrite && abs == cwd {
+				return true
+			}
+			if cwd == "/" {
+				if shadow[strings.TrimPrefix(abs, "/")] {
+					return true
+				}
+				continue
+			}
+			if strings.HasPrefix(abs, cwd+"/") && shadow[strings.TrimPrefix(abs, cwd+"/")] {
+				return true
+			}
+		}
+	}
+	if it.archiveExtractsIntoPWD(cwd) {
+		return true
+	}
+	return false
+}
+
+// archiveExtractsIntoPWD reports whether an earlier tar/unzip invocation in
+// this execution extracts member files into the tracked working directory
+// without naming a different destination. The archive members' names are not
+// visible to the analysis, so one of them may be pip.py or sitecustomize.py;
+// treating the extraction as a possible cwd entry write is the fail-closed
+// reading of the same directory-scope rule as `cp ... .`.
+func (it *interp) archiveExtractsIntoPWD(cwd string) bool {
+	for _, c := range it.cmds {
+		if c == nil {
+			continue
+		}
+		switch commandBase(c.Name) {
+		case "tar":
+			extract, dest := tarExtractionDest(c.Args)
+			if extract && sameOrUnknownDest(cwd, dest) {
+				return true
+			}
+		case "unzip":
+			extract, dest := unzipExtractionDest(c.Args)
+			if extract && sameOrUnknownDest(cwd, dest) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sameOrUnknownDest reports whether a command's extraction destination is the
+// tracked working directory: an omitted destination defaults to the cwd, and a
+// relative destination is resolved against it.
+func sameOrUnknownDest(cwd, dest string) bool {
+	if dest == "" {
+		return true
+	}
+	if !strings.HasPrefix(dest, "/") {
+		dest = path.Join(cwd, dest)
+	}
+	return path.Clean(dest) == cwd
+}
+
+// tarExtractionDest parses tar's extraction mode and -C/--directory value from
+// its normalized arguments.
+func tarExtractionDest(args []*Word) (bool, string) {
+	extract, dest := false, ""
+	oldStyle := true
+	for i := 0; i < len(args); i++ {
+		if args[i] == nil || !args[i].Literal {
+			oldStyle = false
+			continue
+		}
+		a := args[i].Value
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "--") {
+			oldStyle = false
+			name, val, hasVal := a, "", false
+			if k := strings.IndexByte(a, '='); k >= 0 {
+				name, val, hasVal = a[:k], a[k+1:], true
+			}
+			if name == "--extract" || name == "--get" {
+				extract = true
+			}
+			if name == "--directory" {
+				if hasVal {
+					dest = val
+				} else if i+1 < len(args) && args[i+1] != nil {
+					i++
+					dest = args[i].Value
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			oldStyle = false
+			body := a[1:]
+			for j := 0; j < len(body); j++ {
+				if body[j] == 'x' {
+					extract = true
+				}
+				if body[j] == 'C' {
+					if j+1 < len(body) {
+						dest = body[j+1:]
+					} else if i+1 < len(args) && args[i+1] != nil {
+						i++
+						dest = args[i].Value
+					}
+					break
+				}
+			}
+			continue
+		}
+		if oldStyle && i == 0 {
+			for _, r := range a {
+				if r == 'x' {
+					extract = true
+				}
+			}
+		}
+		oldStyle = false
+	}
+	return extract, dest
+}
+
+// unzipExtractionDest parses unzip's extract/list modes and -d destination.
+func unzipExtractionDest(args []*Word) (bool, string) {
+	extract, suppress, dest := false, false, ""
+	seenArchive := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == nil || !args[i].Literal {
+			continue
+		}
+		a := args[i].Value
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			body := strings.TrimPrefix(a, "-")
+			if strings.HasPrefix(a, "--") {
+				body = strings.TrimPrefix(a, "--")
+			}
+			for j := 0; j < len(body); j++ {
+				switch body[j] {
+				case 'l', 't', 'v', 'Z', 'p', 'c':
+					suppress = true
+				case 'd':
+					if j+1 < len(body) {
+						dest = body[j+1:]
+					} else if i+1 < len(args) && args[i+1] != nil {
+						i++
+						dest = args[i].Value
+					}
+					j = len(body)
+				}
+			}
+			continue
+		}
+		if !seenArchive {
+			seenArchive = true
+			extract = true
+		}
+	}
+	if suppress {
+		return false, dest
+	}
+	return extract, dest
+}
 
 // firstOperand returns the first non-flag word of argv, stepping over the
 // values of the given value-taking options. It returns false for a `--`
@@ -464,6 +838,13 @@ var shellOnlyBuiltins = map[string]bool{
 
 // isShellOnlyBuiltin reports whether name is a pure shell-state builtin.
 func isShellOnlyBuiltin(name string) bool { return shellOnlyBuiltins[name] }
+
+// isShellBuiltinName reports whether name is a shell builtin (pure-state or
+// no-external-effect). Bash resolves builtins before PATH and the command-hash
+// table, so a PATH plant or `hash -p` binding does not shadow a builtin.
+func isShellBuiltinName(name string) bool {
+	return shellOnlyBuiltins[name] || shellNoEffectBuiltins[name]
+}
 
 // ===========================================================================
 // stdout folding

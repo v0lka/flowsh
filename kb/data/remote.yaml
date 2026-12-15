@@ -133,12 +133,12 @@ commands:
       - spec: "--tag-name-filter"
         kind: option
         effect: {kind: CodeExec, mode: Direct, valueFrom: flagValue}
-      # The output-to-file family (Finding 16): `--output=<file>` is documented
-      # on git diff/log/show/status as "output to a specific file instead of
-      # stdout", i.e. an arbitrary-path file write. git-archive(1) spells it
-      # `-o <file>` too; without an output option archive streams the archive
-      # to standard output, so the write belongs to the option, not the
-      # subcommand.
+      # The output-to-file family (Finding 16). The row is shared across
+      # subcommands, so the binder scopes these by subcommand (Issues 8/47):
+      # `--output` is an output file for diff/log/show/archive/format-patch,
+      # `-o` is an output path only for archive/format-patch (clone's `-o` is
+      # the origin name; grep/ls-files' `-o` is a boolean flag), and
+      # `--output-directory` belongs to archive/format-patch only.
       - spec: "--output"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
@@ -184,6 +184,8 @@ commands:
       - spec: archive
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
+      # Scoped by the binder to archive/format-patch (Issues 47/8); other
+      # subcommands (status, log, ...) reject it and must not gain a write.
       - spec: "--output-directory"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}

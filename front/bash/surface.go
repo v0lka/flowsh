@@ -421,8 +421,10 @@ func (b *surfaceBuilder) stmt(s *syntax.Stmt) {
 	switch c := s.Cmd.(type) {
 	case *syntax.CallExpr:
 		b.call(c, s.Redirs)
+		return
 	case *syntax.DeclClause:
 		b.decl(c, s.Redirs)
+		return
 	case *syntax.BinaryCmd:
 		b.stmt(c.X)
 		b.stmt(c.Y)
@@ -436,17 +438,34 @@ func (b *surfaceBuilder) stmt(s *syntax.Stmt) {
 		b.stmts(c.Cond)
 		b.stmts(c.Do)
 	case *syntax.ForClause:
-		b.stmts(c.Do)
+		b.forClause(c)
 	case *syntax.CaseClause:
-		for _, it := range c.Items {
-			b.stmts(it.Stmts)
-		}
+		b.caseClause(c)
 	case *syntax.FuncDecl:
 		b.stmt(c.Body)
 	case *syntax.TimeClause:
 		b.stmt(c.Stmt)
 	case *syntax.CoprocClause:
 		b.stmt(c.Stmt)
+	case *syntax.TestClause:
+		b.scanTestExpr(c.X)
+	case *syntax.TestDecl:
+		if c.Description != nil {
+			b.scanParts(c.Description.Parts)
+		}
+		b.stmt(c.Body)
+	case *syntax.ArithmCmd:
+		b.scanArithm(c.X)
+	case *syntax.LetClause:
+		for _, e := range c.Exprs {
+			b.scanArithm(e)
+		}
+	}
+	// A compound statement carries redirections of its own; the shell performs
+	// them when the statement runs, so emit them as a redirect-only segment
+	// after the statements inside it.
+	if len(s.Redirs) > 0 {
+		b.redirectOnly(s.Redirs)
 	}
 }
 
@@ -455,6 +474,43 @@ func (b *surfaceBuilder) ifClause(c *syntax.IfClause) {
 		b.stmts(c.Cond)
 		b.stmts(c.Then)
 		c = c.Else
+	}
+}
+
+// forClause walks a for/select loop: its in-list words (or the C-style header
+// arithmetic), then its body.
+func (b *surfaceBuilder) forClause(c *syntax.ForClause) {
+	switch loop := c.Loop.(type) {
+	case *syntax.WordIter:
+		for _, w := range loop.Items {
+			if w != nil {
+				b.scanParts(w.Parts)
+			}
+		}
+	case *syntax.CStyleLoop:
+		b.scanArithm(loop.Init)
+		b.scanArithm(loop.Cond)
+		b.scanArithm(loop.Post)
+	}
+	b.stmts(c.Do)
+}
+
+// caseClause walks a case clause: the subject word, every item's patterns, then
+// the item bodies.
+func (b *surfaceBuilder) caseClause(c *syntax.CaseClause) {
+	if c.Word != nil {
+		b.scanParts(c.Word.Parts)
+	}
+	for _, it := range c.Items {
+		if it == nil {
+			continue
+		}
+		for _, w := range it.Patterns {
+			if w != nil {
+				b.scanParts(w.Parts)
+			}
+		}
+		b.stmts(it.Stmts)
 	}
 }
 
@@ -494,26 +550,14 @@ func (b *surfaceBuilder) call(c *syntax.CallExpr, redirs []*syntax.Redirect) {
 	// Command substitutions and process substitutions execute too: emit their
 	// own segments after the enclosing command.
 	for _, a := range c.Assigns {
-		if a.Value != nil {
-			b.scanParts(a.Value.Parts)
-		}
+		b.scanAssign(a)
 	}
 	for _, w := range c.Args {
 		if w != nil {
 			b.scanParts(w.Parts)
 		}
 	}
-	for _, r := range redirs {
-		if r == nil {
-			continue
-		}
-		if r.Word != nil {
-			b.scanParts(r.Word.Parts)
-		}
-		if r.Hdoc != nil {
-			b.scanParts(r.Hdoc.Parts)
-		}
-	}
+	b.scanRedirs(redirs)
 }
 
 func (b *surfaceBuilder) decl(c *syntax.DeclClause, redirs []*syntax.Redirect) {
@@ -542,10 +586,9 @@ func (b *surfaceBuilder) decl(c *syntax.DeclClause, redirs []*syntax.Redirect) {
 	seg.Text = strings.TrimSpace(b.slice(seg.Pos, seg.End))
 	b.segs = append(b.segs, seg)
 	for _, a := range c.Args {
-		if a.Value != nil {
-			b.scanParts(a.Value.Parts)
-		}
+		b.scanAssign(a)
 	}
+	b.scanRedirs(redirs)
 }
 
 // scanParts emits the segments of command and process substitutions nested in
@@ -560,11 +603,88 @@ func (b *surfaceBuilder) scanParts(parts []syntax.WordPart) {
 		case *syntax.DblQuoted:
 			b.scanParts(v.Parts)
 		case *syntax.ParamExp:
-			// ${x:-$(cmd)} and friends: recurse into the arithmetic/index
-			// parts only where they can hold a command substitution.
+			// ${x:-$(cmd)}, ${x/pat/$(cmd)}, ${x:$(cmd):1}: the value words and
+			// arithmetic operands can hold a command substitution.
 			b.scanArithm(v.Index)
+			if v.Slice != nil {
+				b.scanArithm(v.Slice.Offset)
+				b.scanArithm(v.Slice.Length)
+			}
+			if v.Repl != nil {
+				if v.Repl.Orig != nil {
+					b.scanParts(v.Repl.Orig.Parts)
+				}
+				if v.Repl.With != nil {
+					b.scanParts(v.Repl.With.Parts)
+				}
+			}
+			if v.Exp != nil && v.Exp.Word != nil {
+				b.scanParts(v.Exp.Word.Parts)
+			}
 		case *syntax.ArithmExp:
 			b.scanArithm(v.X)
+		}
+	}
+}
+
+// scanTestExpr walks a `[[ … ]]` test expression for command and process
+// substitutions in its operand words.
+func (b *surfaceBuilder) scanTestExpr(x syntax.TestExpr) {
+	switch v := x.(type) {
+	case nil:
+		return
+	case *syntax.Word:
+		b.scanParts(v.Parts)
+	case *syntax.BinaryTest:
+		b.scanTestExpr(v.X)
+		b.scanTestExpr(v.Y)
+	case *syntax.UnaryTest:
+		b.scanTestExpr(v.X)
+	case *syntax.ParenTest:
+		b.scanTestExpr(v.X)
+	}
+}
+
+// scanAssign walks an assignment for substitutions in its subscript, value and
+// array elements.
+func (b *surfaceBuilder) scanAssign(a *syntax.Assign) {
+	if a == nil {
+		return
+	}
+	b.scanArithm(a.Index)
+	if a.Value != nil {
+		b.scanParts(a.Value.Parts)
+	}
+	b.scanArray(a.Array)
+}
+
+func (b *surfaceBuilder) scanArray(arr *syntax.ArrayExpr) {
+	if arr == nil {
+		return
+	}
+	for _, e := range arr.Elems {
+		if e == nil {
+			continue
+		}
+		b.scanArithm(e.Index)
+		if e.Value != nil {
+			b.scanParts(e.Value.Parts)
+		}
+	}
+}
+
+// scanRedirs walks redirection words and here-document bodies for command and
+// process substitutions.
+func (b *surfaceBuilder) scanRedirs(redirs []*syntax.Redirect) {
+	for _, r := range redirs {
+		if r == nil {
+			continue
+		}
+		if r.Word != nil {
+			b.scanParts(r.Word.Parts)
+		}
+		if r.Hdoc != nil {
+			b.scanParts(r.Hdoc.Parts)
 		}
 	}
 }
@@ -697,17 +817,7 @@ func (b *surfaceBuilder) redirectOnly(redirs []*syntax.Redirect) {
 	seg.Pos, seg.End = b.span(syntax.Pos{}, syntax.Pos{}, redirs)
 	seg.Text = strings.TrimSpace(b.slice(seg.Pos, seg.End))
 	b.segs = append(b.segs, seg)
-	for _, r := range redirs {
-		if r == nil {
-			continue
-		}
-		if r.Word != nil {
-			b.scanParts(r.Word.Parts)
-		}
-		if r.Hdoc != nil {
-			b.scanParts(r.Hdoc.Parts)
-		}
-	}
+	b.scanRedirs(redirs)
 }
 
 // span returns the source extent of a command: from the earlier of the
@@ -749,11 +859,13 @@ func (b *surfaceBuilder) peeledName(args []*syntax.Word) (string, string) {
 	if len(args) == 0 {
 		return "", ""
 	}
+	effArgs := args
 	idx := 0
-	if _, _, i := newNormalizer(b.src).unwrap(args); i >= 0 && i < len(args) {
+	if _, _, eff, i := newNormalizer(b.src).unwrap(args); i >= 0 && i < len(eff) && len(eff) > 0 {
 		idx = i
+		effArgs = eff
 	}
-	name, ok := staticWord(b.src, args[idx])
+	name, ok := staticWord(b.src, effArgs[idx])
 	if !ok {
 		return "", ""
 	}
@@ -764,17 +876,17 @@ func (b *surfaceBuilder) peeledName(args []*syntax.Word) (string, string) {
 // Shell payloads
 // ===========================================================================
 
-// shellNames are the shells whose -c operand is code for a nested shell.
+// shellNames are the shells whose -c operand is code for a nested shell. The
+// set mirrors the exec-side shellProgramShells so the surface and the analysis
+// agree on which invocations carry sh-compatible code.
 var shellNames = map[string]bool{
 	"sh":    true,
 	"bash":  true,
 	"dash":  true,
+	"ash":   true,
 	"zsh":   true,
 	"ksh":   true,
 	"ksh93": true,
-	"mksh":  true,
-	"ash":   true,
-	"yash":  true,
 }
 
 // payloadTexts returns the nested-shell payload strings a command hands on: a
@@ -786,34 +898,34 @@ func (b *surfaceBuilder) payloadTexts(args []*syntax.Word) []string {
 	if len(args) == 0 {
 		return nil
 	}
-	wrappers, _, idx := newNormalizer(b.src).unwrap(args)
+	wrappers, _, effArgs, idx := newNormalizer(b.src).unwrap(args)
 	for _, w := range wrappers {
 		if text, literal, present := wrapperOptionsCommandString(w.Name, w.Options); present && literal && text != "" {
 			return []string{text}
 		}
 	}
-	if text, ok := b.commandStringPayloadAt(args, 0); ok {
+	if text, ok := b.commandStringPayloadAt(effArgs, 0); ok {
 		return []string{text}
 	}
-	if idx < 0 || idx >= len(args) {
+	if idx < 0 || idx >= len(effArgs) {
 		return nil
 	}
-	if text, ok := b.commandStringPayloadAt(args, idx); ok {
+	if text, ok := b.commandStringPayloadAt(effArgs, idx); ok {
 		return []string{text}
 	}
-	name, ok := staticWord(b.src, args[idx])
+	name, ok := staticWord(b.src, effArgs[idx])
 	if !ok {
 		return nil
 	}
 	base := path.Base(name)
 	if shellNames[base] {
-		if text, ok := b.shellDashCPayload(args[idx+1:]); ok {
+		if text, ok := b.shellDashCPayload(effArgs[idx+1:]); ok {
 			return []string{text}
 		}
 		return nil
 	}
 	if base == "eval" {
-		if text, ok := b.evalPayload(args[idx+1:]); ok {
+		if text, ok := b.evalPayload(effArgs[idx+1:]); ok {
 			return []string{text}
 		}
 	}
@@ -821,7 +933,11 @@ func (b *surfaceBuilder) payloadTexts(args []*syntax.Word) []string {
 }
 
 // commandStringPayloadAt extracts the -c/--command value of a command-string
-// wrapper (su, runuser, script, flock) starting at args[start].
+// wrapper (su, runuser, script, flock) starting at args[start]. Only the
+// wrapper's own option prefix is scanned: the first positional operand that is
+// not one of the wrapper's fixed positional words (su's user, script's file,
+// flock's file) ends the scan, so an inner command's options (`su postgres psql
+// -c …`) are never mistaken for the wrapper's.
 func (b *surfaceBuilder) commandStringPayloadAt(args []*syntax.Word, start int) (string, bool) {
 	if start < 0 || start >= len(args) {
 		return "", false
@@ -830,80 +946,133 @@ func (b *surfaceBuilder) commandStringPayloadAt(args []*syntax.Word, start int) 
 	if !ok {
 		return "", false
 	}
-	opts := wrapperCommandStringOpts[path.Base(name)]
+	base := path.Base(name)
+	opts := wrapperCommandStringOpts[base]
 	if opts == nil {
 		return "", false
 	}
-	for i := start + 1; i < len(args); i++ {
-		v, ok := staticWord(b.src, args[i])
-		if !ok {
-			continue
-		}
-		spec, val, attached := splitOptionWord(v)
-		if !opts[spec] {
-			continue
-		}
-		if attached {
-			if val == "" {
-				return "", false
-			}
-			return val, true
-		}
-		if i+1 >= len(args) {
-			return "", false
-		}
-		return staticWord(b.src, args[i+1])
+	var (
+		valueOpts   map[string]bool
+		fixedLeft   int
+		fixedUnless map[string]bool
+	)
+	if spec, ok := wrapperPositionalPayload[base]; ok {
+		valueOpts, fixedLeft, fixedUnless = spec.valueOpts, spec.fixed, spec.fixedUnless
+	} else if spec := wrapperSpecs[base]; spec != nil {
+		valueOpts, fixedLeft, fixedUnless = spec.valueOpts, spec.fixedArgs, spec.fixedUnless
 	}
-	return "", false
-}
-
-// shellDashCPayload extracts a shell's -c operand from its option words. It
-// understands -c CMD, -cCMD (attached) and combined short flags such as -ec
-// CMD, and stops at the first non-option word (the script operand).
-func (b *surfaceBuilder) shellDashCPayload(args []*syntax.Word) (string, bool) {
-	i := 0
-	for i < len(args) {
+	fixedSupplied := false
+	for i := start + 1; i < len(args); i++ {
 		v, ok := staticWord(b.src, args[i])
 		if !ok {
 			return "", false
 		}
 		if v == "--" {
+			// The wrapper's option prefix ends at `--`; an option after it
+			// belongs to the positional command, not the wrapper.
+			return "", false
+		}
+		if v == "-" {
+			// su's login flag (a bare dash) is not a positional operand.
+			continue
+		}
+		if !strings.HasPrefix(v, "-") {
+			if !fixedSupplied && fixedLeft > 0 {
+				fixedLeft--
+				continue
+			}
+			return "", false
+		}
+		spec, val, _ := splitOptionWord(v)
+		if spec != v {
+			// Attached option value (`--command=id`, `-cid`, `--shell=/bin/sh`).
+			if opts[spec] {
+				if val == "" {
+					return "", false
+				}
+				return val, true
+			}
+			if fixedUnless[spec] {
+				fixedSupplied = true
+			}
+			continue
+		}
+		if opts[v] {
+			if i+1 >= len(args) {
+				return "", false
+			}
+			return staticWord(b.src, args[i+1])
+		}
+		// A non-payload option: skip its value when it takes one.
+		optName, optAttached := v, false
+		if strings.HasPrefix(v, "--") {
+			if k := strings.IndexByte(v, '='); k > 0 {
+				optName, optAttached = v[:k], true
+			}
+		} else if len(v) > 2 && valueOpts[v[:2]] {
+			optName, optAttached = v[:2], true
+		}
+		if fixedUnless[optName] {
+			fixedSupplied = true
+		}
+		if valueOpts[optName] && !optAttached {
+			i++
+		}
+	}
+	return "", false
+}
+
+// shellDashCPayload extracts a shell's -c operand from its option words,
+// mirroring the exec-side shellCommandString grammar: cluster letters are
+// processed one by one (letters after `c` are more flags, never an attached
+// command string), `-o`/`-O` and `--rcfile`/`--init-file` consume a value,
+// `--` ends the options, `+`-prefixed words are options too, and the command
+// string is the first operand after all option words when `-c` was seen.
+func (b *surfaceBuilder) shellDashCPayload(args []*syntax.Word) (string, bool) {
+	cSeen := false
+	for i := 0; i < len(args); i++ {
+		v, ok := staticWord(b.src, args[i])
+		if !ok {
+			return "", false
+		}
+		if v == "--" {
+			if cSeen && i+1 < len(args) {
+				return staticWord(b.src, args[i+1])
+			}
+			return "", false
+		}
+		if v == "-" || len(v) == 0 || (v[0] != '-' && v[0] != '+') {
+			// The first operand: the command string when `-c` was given,
+			// otherwise a script operand (and there is no -c to find).
+			if cSeen {
+				return v, true
+			}
 			return "", false
 		}
 		if strings.HasPrefix(v, "--") {
-			if strings.ContainsRune(v, '=') {
-				i++
-				continue
-			}
-			// --rcfile/--init-file take a value and name no payload.
 			if v == "--rcfile" || v == "--init-file" {
-				i += 2
-			} else {
 				i++
 			}
 			continue
 		}
-		if len(v) > 1 && v[0] == '-' {
-			if k := strings.IndexByte(v[1:], 'c'); k >= 0 {
-				if rest := v[1+k+1:]; rest != "" {
-					return rest, true
+		body, consumesNext := v[1:], false
+		for j := 0; j < len(body); j++ {
+			switch body[j] {
+			case 'c':
+				cSeen = true
+			case 'o', 'O':
+				// A value-taking option (`-o errexit`, `-O extglob`,
+				// `-opipefail`): the rest of the word is the value, or the
+				// next word when none is attached.
+				if j+1 >= len(body) {
+					consumesNext = true
 				}
-				if i+1 >= len(args) {
-					return "", false
-				}
-				return staticWord(b.src, args[i+1])
+				j = len(body)
 			}
-			// -o and -O take a value, so their value is not an option word.
-			if strings.ContainsAny(v[1:], "oO") {
-				i += 2
-			} else {
-				i++
-			}
-			continue
 		}
-		// The first non-option word is the script operand: option parsing is
-		// over and no -c payload can follow.
-		return "", false
+		if consumesNext {
+			i++
+		}
 	}
 	return "", false
 }

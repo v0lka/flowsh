@@ -89,11 +89,19 @@ depending on the parser.
 
 **Segments.** One `Segment` per simple command — `syntax.CallExpr` and
 `syntax.DeclClause` — in source order, including commands nested in pipelines,
-`&&`/`||`, blocks, subshells, `if`/`while`/`for`/`case`, function bodies and
-command/process substitutions. A redirection-only command (`> file`) is a
-segment with no fields. Control keywords and the `[[ … ]]` / `(( … ))`
-constructs are traversed, not emitted: they invoke no program. `Segment.Text`
-is the raw source slice of the command (wrappers and redirections included).
+`&&`/`||`, blocks, subshells, `if`/`while`/`for`/`select`/`case`, function
+bodies and command/process substitutions. Substitutions are walked wherever a
+word can appear: the condition words of `[[ … ]]`, the expression of `(( … ))`
+and `let`, the `case` subject and item patterns, the `for`/`select` in-list
+words and C-style `for` header arithmetic, parameter-expansion index, slice and
+value words (`${x:-$(cmd)}`, `${x/pat/$(cmd)}`, `${x:$(cmd):1}`), assignment
+subscripts and array literals (`a[$(cmd)]=v`, `arr=($(cmd))`), and redirection
+targets and here-document bodies. A redirection-only command (`> file`) is a
+segment with no fields; a compound statement that carries redirections emits
+such a redirect-only segment after the commands inside it (see RedirectOps).
+Control keywords and the `[[ … ]]` / `(( … ))` / `let` constructs are
+traversed, not emitted: they invoke no program. `Segment.Text` is the raw
+source slice of the command (wrappers and redirections included).
 
 **Fields.** The words the command receives, in source order: leading
 environment assignments first, then the argv words. Redirect targets are not
@@ -112,16 +120,29 @@ terminator **excluding the terminator line**, exactly as written (`<<-` keeps
 its leading tabs; the operator signals the strip). `Body` is empty for every
 other operator. A segment carries the redirections of the statement whose
 command it is; a redirection attached to a compound statement (`{ …; } > file`,
-a subshell, a loop) is not attributed to the commands inside it.
+a subshell, a loop, an `if`/`case`, a function definition) is not attributed to
+the commands inside it, but the surface emits it as its own redirect-only
+`Segment` (no `Fields`, empty `Invoked`/`Name`/`Binary`) after those commands.
 
 **ShellPayloads.** `Surface.Payloads` lists every payload, outermost first,
 with nested payloads included and bounded to eight levels of recursion. A
 payload is surfaced only from a statically known operand:
 
-- a shell's `-c`/`-cCMD`/combined-flag operand (`sh`, `bash`, `dash`, `zsh`,
-  `ksh`, `ksh93`, `mksh`, `ash`, `yash`);
+- a shell's `-c` operand (`sh`, `bash`, `dash`, `ash`, `zsh`, `ksh`, `ksh93` —
+  the same set the analysis walks as shell programs). Option words are parsed
+  with the exec-side shell grammar: cluster letters are processed one by one
+  with `c` a plain flag (so `-ce`/`-ec` work, but a shell never attaches the
+  command string to the option — `bash -c'ls'` is the single word `-cls` and
+  yields no payload), `-o`/`-O` consume an attached remainder or the next word,
+  `--rcfile`/`--init-file` consume the next word, `+`-prefixed words are shell
+  options too, `--` ends the options, and the payload is the first operand
+  after all option words (`bash -c -- CMD`, `bash -c -e CMD`);
 - the `-c`/`--command`/`--session-command` value of a command-string wrapper
-  the frontend already models (`su`, `runuser`, `script`, `flock`);
+  the frontend already models (`su`, `runuser`, `script`, `flock`), scanned
+  only in the wrapper's own option prefix: the wrapper's fixed positional
+  operands (user/file) may precede the option, but the scan stops at the first
+  positional command operand or `--`, so `su postgres psql -c 'SELECT 1'`
+  surfaces no payload while `su root -c 'id'` surfaces `id`;
 - `eval`'s argument list, joined with single spaces.
 
 Leading wrappers are peeled with the frontend's own wrapper model, so

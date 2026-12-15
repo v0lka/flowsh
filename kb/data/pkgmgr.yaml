@@ -781,9 +781,17 @@ commands:
       - spec: delete
         kind: positional
         effect: {kind: NetEgress, mode: Direct, valueFrom: args}
+      # Issue 28: `nuget list` queries the configured feed(s) (default
+      # nuget.org), so it contacts the network as well as reading local state.
       - spec: list
         kind: positional
-        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+        effect: {kind: NetEgress, mode: Direct, valueFrom: args}
+        also:
+          - kind: FSRead
+            mode: Direct
+            valueFrom: args
+      # Bound by the binder's nugetSpecialEffects (Issue 46): `locals ... -clear`
+      # is a cache write/delete, otherwise read; `sources` write/read NuGet.Config.
       - spec: locals
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
@@ -792,7 +800,7 @@ commands:
       # traffic (the credential-bearing file is still a write).
       - spec: sources
         kind: positional
-        effect: {kind: FSMeta, mode: Direct, valueFrom: args}
+        effect: {kind: FSWrite, mode: Direct, valueFrom: args}
       - spec: config
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}

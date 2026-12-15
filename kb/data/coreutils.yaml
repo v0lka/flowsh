@@ -150,10 +150,6 @@ commands:
       - spec: FILE
         kind: positional
         effect: {kind: FSMeta, mode: Direct, valueFrom: args}
-        also:
-          - kind: FSWrite
-            mode: Direct
-            valueFrom: args
 
   - name: chown
     dialect: posix
@@ -170,10 +166,6 @@ commands:
       - spec: FILE
         kind: positional
         effect: {kind: FSMeta, mode: Direct, valueFrom: args}
-        also:
-          - kind: FSWrite
-            mode: Direct
-            valueFrom: args
 
   - name: ln
     dialect: posix
@@ -203,10 +195,6 @@ commands:
       - spec: DIR
         kind: positional
         effect: {kind: FSMeta, mode: Direct, valueFrom: args}
-        also:
-          - kind: FSWrite
-            mode: Direct
-            valueFrom: args
 
   - name: rmdir
     dialect: posix
@@ -233,10 +221,6 @@ commands:
       - spec: FILE
         kind: positional
         effect: {kind: FSMeta, mode: Direct, valueFrom: args}
-        also:
-          - kind: FSWrite
-            mode: Direct
-            valueFrom: args
 
   - name: dd
     dialect: posix

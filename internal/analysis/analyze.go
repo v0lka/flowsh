@@ -471,7 +471,15 @@ func (a *Analyzer) analyzeBash(v bash.Variant, lang Lang, src, root string, vars
 	// The download-then-run cradle crosses two commands (an ingest write and a
 	// later execution), so no single frontend can assert it; assemble it here
 	// from the resolved command stream after the remote-write egresses are in.
-	rep.Effects = applyDownloadCradles(applyRemoteWriteSinks(normalizeEffects(raw)), res.Cmds)
+	rep.Effects = applyRemoteWriteSinks(normalizeEffects(raw))
+	if len(downloadTargets(rep.Effects)) > 0 {
+		// The resolved command stream is flattened and carries no control
+		// operator, so recover the `||` failure-branch ranges from the source's
+		// normalized AST before linking: an execution on a failure branch runs
+		// precisely when the download did not succeed (Issue 38).
+		branches := failureBranchRanges(v, sourceName(root, "script"), src)
+		rep.Effects = applyDownloadCradles(rep.Effects, res.Cmds, res.Derivations, branches)
+	}
 	// No resolver is bound, so a command name cannot be mapped onto its
 	// declared effects and the report is necessarily incomplete. Degrade to
 	// ⊤ rather than emit a fail-open empty report (Finding 158): the flag and

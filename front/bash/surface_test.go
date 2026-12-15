@@ -162,6 +162,39 @@ func TestSurfaceSegments(t *testing.T) {
 		{`echo $(date)`, []string{"echo $(date)", "date"}},
 		{`echo <(ls)`, []string{"echo <(ls)", "ls"}},
 		{`> only.txt`, []string{"> only.txt"}},
+
+		// Compound-statement redirections are emitted as redirect-only
+		// segments after the enclosed commands.
+		{`{ cat /etc/passwd; } > /tmp/leak`, []string{"cat /etc/passwd", "> /tmp/leak"}},
+		{`( echo hi ) > /tmp/sub`, []string{"echo hi", "> /tmp/sub"}},
+		{`while :; do x; done > /tmp/loop`, []string{":", "x", "> /tmp/loop"}},
+		{`if p; then t; fi > /tmp/f`, []string{"p", "t", "> /tmp/f"}},
+		{`for f in a; do c; done > /tmp/f`, []string{"c", "> /tmp/f"}},
+		{`case x in a) c;; esac > /tmp/f`, []string{"c", "> /tmp/f"}},
+		{`f() { g; } > /tmp/f`, []string{"g", "> /tmp/f"}},
+
+		// Substitutions in `[[ ]]`, `(( ))`, `let`, case subject/patterns and
+		// for/select in-lists are walked too.
+		{`[[ -n "$(secret_cmd)" ]] && echo hi`, []string{"secret_cmd", "echo hi"}},
+		{`(( $(arith_cmd2) ))`, []string{"arith_cmd2"}},
+		{`let "x=$(let_cmd)"`, []string{"let_cmd"}},
+		{`case $(case_cmd) in a) echo b;; esac`, []string{"case_cmd", "echo b"}},
+		{`case x in $(pat)) echo b;; esac`, []string{"pat", "echo b"}},
+		{`for f in $(for_cmd); do :; done`, []string{"for_cmd", ":"}},
+		{`select f in $(select_cmd); do :; done`, []string{"select_cmd", ":"}},
+		{`for ((i=$(cmd_e); i<3; i++)); do echo hi; done`, []string{"cmd_e", "echo hi"}},
+
+		// Substitutions in parameter-expansion values, array literals and
+		// assignment subscripts.
+		{`echo ${x:-$(cmd_a)}`, []string{"echo ${x:-$(cmd_a)}", "cmd_a"}},
+		{`echo ${x/pat/$(cmd_c)}`, []string{"echo ${x/pat/$(cmd_c)}", "cmd_c"}},
+		{`echo ${x:$(cmd_s):1}`, []string{"echo ${x:$(cmd_s):1}", "cmd_s"}},
+		{`arr=($(cmd_z))`, []string{"arr=($(cmd_z))", "cmd_z"}},
+		{`declare -a arr=($(cmd_g))`, []string{"declare -a arr=($(cmd_g))", "cmd_g"}},
+		{`a[$(echo idx)]=v`, []string{"a[$(echo idx)]=v", "echo idx"}},
+		{`declare arr[$(echo i)]=v`, []string{"declare arr[$(echo i)]=v", "echo i"}},
+		{`local x=$(echo a)`, []string{"local x=$(echo a)", "echo a"}},
+		{`declare x=$(echo a) >$(echo b)`, []string{"declare x=$(echo a) >$(echo b)", "echo a", "echo b"}},
 	}
 	for _, tc := range cases {
 		s := surfaceOK(t, Bash, tc.src)
@@ -189,6 +222,60 @@ func TestSurfaceWrapperPeel(t *testing.T) {
 	}
 }
 
+func TestSurfaceBraceAlternativePeel(t *testing.T) {
+	for _, src := range []string{
+		`{sudo,nice} rm -rf /tmp/x`,
+		`{nice,} rm -rf /tmp/x`,
+		`{env,nice} rm -rf /tmp/x`,
+		`sudo {env,} rm -rf /tmp/x`,
+	} {
+		s := surfaceOK(t, Bash, src)
+		if len(s.Segments) != 1 {
+			t.Fatalf("%q: segments: %+v", src, s.Segments)
+		}
+		seg := s.Segments[0]
+		if seg.Name != "rm" || seg.Binary != "rm" {
+			t.Errorf("%q: peel: invoked=%q name=%q binary=%q", src, seg.Invoked, seg.Name, seg.Binary)
+		}
+	}
+}
+
+func TestSurfaceCompoundRedirectSegment(t *testing.T) {
+	s := surfaceOK(t, Bash, `{ cat /etc/passwd; } > /tmp/leak`)
+	if len(s.Segments) != 2 {
+		t.Fatalf("segments: %+v", s.Segments)
+	}
+	seg := s.Segments[1]
+	if len(seg.Fields) != 0 || seg.Invoked != "" || seg.Name != "" || len(seg.Redirects) != 1 {
+		t.Fatalf("redirect-only compound segment: %+v", seg)
+	}
+	r := seg.Redirects[0]
+	if r.Op != ">" || r.Target != "/tmp/leak" {
+		t.Fatalf("redirect: %+v", r)
+	}
+
+	s = surfaceOK(t, Bash, `{ cat; } > $(mkfile)`)
+	if len(s.Segments) != 3 || strings.TrimSpace(s.Segments[2].Text) != "mkfile" {
+		t.Fatalf("compound redirect substitution segments: %+v", s.Segments)
+	}
+}
+
+func TestSurfaceDeclRedirectSubstitution(t *testing.T) {
+	// A here-document body on a declaration clause is scanned for command
+	// substitutions like a call's redirections.
+	s := surfaceOK(t, Bash, "declare x=1 <<EOF\n$(cmd_h)\nEOF\n")
+	found := false
+	for _, seg := range s.Segments {
+		if strings.TrimSpace(seg.Text) == "cmd_h" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("here-document substitution segment missing: %+v", s.Segments)
+	}
+}
+
 func TestSurfacePayloads(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -206,8 +293,72 @@ func TestSurfacePayloads(t *testing.T) {
 			[]string{"ls -la"}, []string{"bash"}, []int{0},
 		},
 		{
-			"attached payload", `bash -c'ls'`,
-			[]string{"ls"}, []string{"bash"}, []int{0},
+			"cluster after c", `bash -ce 'rm -rf /home'`,
+			[]string{"rm -rf /home"}, []string{"bash"}, []int{0},
+		},
+		{
+			"option after c", `bash -c -e 'rm -rf /tmp/x'`,
+			[]string{"rm -rf /tmp/x"}, []string{"bash"}, []int{0},
+		},
+		{
+			"attached spelling is rejected", `bash -c'ls'`,
+			nil, nil, nil,
+		},
+		{
+			"cluster c then value option", `bash -co 'echo hi'`,
+			nil, nil, nil,
+		},
+		{
+			"cluster value option then c", `bash -oc 'echo hi'`,
+			nil, nil, nil,
+		},
+		{
+			"dash terminator", `bash -c -- 'echo hi'`,
+			[]string{"echo hi"}, []string{"bash"}, []int{0},
+		},
+		{
+			"sh dash terminator", `sh -c -- 'rm -rf /tmp/x'`,
+			[]string{"rm -rf /tmp/x"}, []string{"sh"}, []int{0},
+		},
+		{
+			"nested dash terminator", `bash -c 'bash -c -- "echo deep"'`,
+			[]string{`bash -c -- "echo deep"`, "echo deep"}, []string{"bash", "bash"}, []int{0, 1},
+		},
+		{
+			"o separate value", `bash -o errexit -c 'echo hi'`,
+			[]string{"echo hi"}, []string{"bash"}, []int{0},
+		},
+		{
+			"O separate value", `bash -O extglob -c 'echo hi'`,
+			[]string{"echo hi"}, []string{"bash"}, []int{0},
+		},
+		{
+			"o attached value", `zsh -opipefail -c 'echo hi'`,
+			[]string{"echo hi"}, []string{"zsh"}, []int{0},
+		},
+		{
+			"plus prefixed option", `bash +e -c 'echo hi'`,
+			[]string{"echo hi"}, []string{"bash"}, []int{0},
+		},
+		{
+			"rcfile", `bash --rcfile /tmp/r -c 'echo hi'`,
+			[]string{"echo hi"}, []string{"bash"}, []int{0},
+		},
+		{
+			"init-file", `bash --init-file /tmp/r -c 'echo hi'`,
+			[]string{"echo hi"}, []string{"bash"}, []int{0},
+		},
+		{
+			"rcfile attached", `bash --rcfile=/tmp/r -c 'echo hi'`,
+			[]string{"echo hi"}, []string{"bash"}, []int{0},
+		},
+		{
+			"mksh is not an exec-side shell", `mksh -c 'rm -rf /x'`,
+			nil, nil, nil,
+		},
+		{
+			"yash is not an exec-side shell", `yash -c 'rm -rf /x'`,
+			nil, nil, nil,
 		},
 		{
 			"wrapped shell", `timeout 5 env FOO=1 bash -c 'rm -rf /x'`,
@@ -216,6 +367,26 @@ func TestSurfacePayloads(t *testing.T) {
 		{
 			"su -c", `sudo su -c 'id'`,
 			[]string{"id"}, []string{"su"}, []int{0},
+		},
+		{
+			"su user then -c", `su root -c 'id'`,
+			[]string{"id"}, []string{"su"}, []int{0},
+		},
+		{
+			"su attached --command", `su --command='id'`,
+			[]string{"id"}, []string{"su"}, []int{0},
+		},
+		{
+			"su positional command is not a payload", `su postgres psql -c 'SELECT 1'`,
+			nil, nil, nil,
+		},
+		{
+			"runuser positional command is not a payload", `runuser postgres psql -c 'SELECT 1'`,
+			nil, nil, nil,
+		},
+		{
+			"runuser user then -c", `runuser root -c 'id'`,
+			[]string{"id"}, []string{"runuser"}, []int{0},
 		},
 		{
 			"flock -c", `flock -c 'echo locked' /tmp/l`,

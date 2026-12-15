@@ -164,6 +164,12 @@ type interp struct {
 	// inside one dies with it, so the leading-plant degradation (dx24/dx25)
 	// applies only at depth 0.
 	scopeDepth int
+	// persistentCmdBase is the len(it.cmds) at which the current persistent
+	// root scope started. It is 0 for the top-level program and set to the
+	// child's starting command count by execChildShellProgram: the child shell's
+	// opening state is a persistent root of its own, even when the parent ran
+	// commands before invoking it.
+	persistentCmdBase int
 
 	// stdout/stdin fold the value flowing out of, and into, the command
 	// currently being interpreted; they are what threads a pipeline. The
@@ -272,6 +278,25 @@ type interp struct {
 	// so the ⊤ effect's reason names the real cause (a `hash -p`, a `PATH`
 	// assignment, a write to `BASH_CMDS`).
 	hashOpaqueWhy string
+	// localVars is the stack of active lexical local-name sets (one frame per
+	// function call or isolated scope). Local declarations take effect in
+	// execution order: a `local`/`declare`/`typeset` executed in a function adds
+	// its names to the innermost frame, and localSaved holds the caller bindings
+	// snapshotted when each name first became local.
+	localVars []map[string]bool
+	// localSaved is aligned with localVars: the bindings shadowed by the local
+	// declarations executed in that frame, restored when the frame ends.
+	localSaved [][]savedVar
+	// nonLocalResMutations counts resolution-state mutations that survive the
+	// enclosing function call. callFunc saves the resolution state on entry and
+	// restores it on return only while this count is unchanged: a persistent
+	// mutation (a plain `PATH=` or a `hash -p`) keeps the state it produced,
+	// while a `local PATH=` does not leak out.
+	nonLocalResMutations int
+	// nonLocalOpaque counts opaque-resolution markers set by persistent (not
+	// function-local) mutations. callFunc uses it to undo a local-only opacity
+	// marker while keeping the persistent hash-table entries of the same call.
+	nonLocalOpaque int
 	// aliasOpaque records an `alias`/`unalias` whose operand is not statically
 	// known: the alias table may then differ from the analysed one in a way the
 	// analysis cannot reconstruct, so an alias-body expansion is not bounded.
@@ -283,6 +308,13 @@ type interp struct {
 	staged map[string]bool
 	// findDepth bounds the nesting of find(1) exec payloads.
 	findDepth int
+	// payloadOrigin is the position of the outermost command that launched the
+	// nested shell program being walked (zero at top level); commands added
+	// during that walk carry it as Command.Origin.
+	payloadOrigin Pos
+	// failureBranch is true while abstract execution walks the right-hand
+	// side of a `||`; each command created there records it.
+	failureBranch bool
 }
 
 // newInterpVars builds an interpreter whose abstract state is additionally
@@ -1046,18 +1078,21 @@ func (it *interp) execStmt(s *syntax.Stmt) {
 	if s.Background || s.Coprocess {
 		saved := it.state
 		savedCtl := it.ctl
-		savedOpaque, savedWhy := it.hashOpaque, it.hashOpaqueWhy
+		savedResolution := it.saveResolutionScope()
 		it.state = it.state.Clone()
 		// A background job (or coprocess) runs in its own subshell: a
 		// control-flow signal it raises must not escape to the enclosing
-		// statement list, and the job's resolution state dies with it.
+		// statement list, and the job's resolution state (the hash table and
+		// its opaque marker) dies with it.
 		it.ctl = ctlNone
 		it.scopeDepth++
+		it.pushLocalScope()
 		it.execCommand(s.Cmd)
+		it.popLocalScope()
 		it.scopeDepth--
 		it.state = saved
 		it.ctl = savedCtl
-		it.hashOpaque, it.hashOpaqueWhy = savedOpaque, savedWhy
+		it.restoreResolutionScope(savedResolution)
 		// Launching a job succeeds regardless of the job's own exit status.
 		it.status, it.statusKnown = 0, true
 		it.applyEgressTaint()
@@ -1096,20 +1131,22 @@ func (it *interp) execCommand(c syntax.Command) {
 	case *syntax.Subshell:
 		saved := it.state
 		savedCtl := it.ctl
-		savedOpaque, savedWhy := it.hashOpaque, it.hashOpaqueWhy
+		savedResolution := it.saveResolutionScope()
 		it.state = it.state.Clone()
 		// A subshell runs in its own shell: a control-flow signal it raises must
 		// be confined to it, never abort the enclosing statement list. Its
 		// resolution state dies with it too — a PATH or BASH_CMDS plant inside a
 		// subshell cannot shadow a later command (dx24/dx25) — so the opaque-
-		// resolution flag is restored together with Σ.
+		// resolution flag and the command-hash table are restored together with Σ.
 		it.ctl = ctlNone
 		it.scopeDepth++
+		it.pushLocalScope()
 		it.execStmts(c.Stmts)
+		it.popLocalScope()
 		it.scopeDepth--
 		it.state = saved
 		it.ctl = savedCtl
-		it.hashOpaque, it.hashOpaqueWhy = savedOpaque, savedWhy
+		it.restoreResolutionScope(savedResolution)
 	case *syntax.IfClause:
 		it.execIf(c)
 	case *syntax.WhileClause:
@@ -1129,7 +1166,7 @@ func (it *interp) execCommand(c syntax.Command) {
 	case *syntax.CoprocClause:
 		saved := it.state
 		savedCtl := it.ctl
-		savedOpaque, savedWhy := it.hashOpaque, it.hashOpaqueWhy
+		savedResolution := it.saveResolutionScope()
 		it.state = it.state.Clone()
 		it.ctl = ctlNone
 		it.scopeDepth++
@@ -1148,7 +1185,7 @@ func (it *interp) execCommand(c syntax.Command) {
 		it.state = saved
 		it.ctl = savedCtl
 		it.scopeDepth--
-		it.hashOpaque, it.hashOpaqueWhy = savedOpaque, savedWhy
+		it.restoreResolutionScope(savedResolution)
 	case *syntax.ArithmCmd:
 		// Walk the expression so any command/process substitution inside it is
 		// executed (its effects recorded); the command's own status is unknown.
@@ -1157,7 +1194,7 @@ func (it *interp) execCommand(c syntax.Command) {
 		// the parser, but the shell expands the expression text before
 		// evaluating it, so the substitution still runs (verified live: bash
 		// executes `$(touch …)` inside $(( … )) even when single-quoted).
-		if it.arithmSpanHasSubstText(fromMvdanPos(c.Pos()), fromMvdanPos(c.End())) {
+		if it.arithmSpanHasSubstText(c) {
 			e := it.markTopEffect("command substitution in arithmetic context executes during expansion")
 			it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: it.src, Loc: sourceLoc(fromMvdanPos(c.Pos()), it.prog.File)})
 		}
@@ -1179,11 +1216,11 @@ func (it *interp) execCommand(c syntax.Command) {
 		it.status, it.statusKnown = 0, false
 	case *syntax.LetClause:
 		it.expandSubstsIn(c)
+		if it.arithmSpanHasSubstText(c) {
+			te := it.markTopEffect("command substitution in arithmetic context executes during expansion")
+			it.derive(te, engine.Atom{Kind: engine.AtomCommand, Text: it.src, Loc: sourceLoc(fromMvdanPos(c.Pos()), it.prog.File)})
+		}
 		for _, e := range c.Exprs {
-			if it.arithmSpanHasSubstText(fromMvdanPos(c.Pos()), fromMvdanPos(c.End())) {
-				te := it.markTopEffect("command substitution in arithmetic context executes during expansion")
-				it.derive(te, engine.Atom{Kind: engine.AtomCommand, Text: it.src, Loc: sourceLoc(fromMvdanPos(c.Pos()), it.prog.File)})
-			}
 			it.arithmAssignTaint(e)
 		}
 		it.status, it.statusKnown = 0, false
@@ -1271,7 +1308,7 @@ func (it *interp) execPipeline(b *syntax.BinaryCmd) {
 		// (mapfile/read) persist after the pipeline (Finding 122). Every other
 		// stage keeps its own copy of Σ and the enclosing state is restored.
 		lastInShell := it.state.Lastpipe && len(stages) > 1 && i == len(stages)-1
-		savedOpaque, savedWhy := it.hashOpaque, it.hashOpaqueWhy
+		savedResolution := it.saveResolutionScope()
 		if !lastInShell {
 			it.state = it.state.Clone()
 			// A non-last stage's resolution state dies with the stage: a PATH
@@ -1279,6 +1316,7 @@ func (it *interp) execPipeline(b *syntax.BinaryCmd) {
 			// `shopt -s lastpipe` the last stage runs in the current shell, so
 			// its plants persist (Finding 122).
 			it.scopeDepth++
+			it.pushLocalScope()
 		}
 		// Each pipeline stage runs in its own subshell; confine any control-flow
 		// signal it raises so it cannot abort the enclosing statement list.
@@ -1288,9 +1326,10 @@ func (it *interp) execPipeline(b *syntax.BinaryCmd) {
 		it.execStmt(st)
 		out, ok, outTaint := it.stdout, it.stdoutKnown, it.stdoutTaint
 		if !lastInShell {
+			it.popLocalScope()
 			it.state = savedState
 			it.scopeDepth--
-			it.hashOpaque, it.hashOpaqueWhy = savedOpaque, savedWhy
+			it.restoreResolutionScope(savedResolution)
 		}
 		it.ctl = savedCtl
 		in, inKnown, inTaint = out, ok, outTaint
@@ -1352,6 +1391,10 @@ func (it *interp) execAndOr(b *syntax.BinaryCmd) {
 		}
 	}
 	if run {
+		wasFailure := it.failureBranch
+		if b.Op == syntax.OrStmt {
+			it.failureBranch = true
+		}
 		if !known {
 			// The RHS is executed only speculatively (the LHS status is
 			// unknown): a terminal control-flow signal it raises must not escape
@@ -1361,9 +1404,11 @@ func (it *interp) execAndOr(b *syntax.BinaryCmd) {
 			it.execStmt(b.Y)
 			it.ctl = savedCtl
 			it.statusKnown = false
+			it.failureBranch = wasFailure
 			return
 		}
 		it.execStmt(b.Y)
+		it.failureBranch = wasFailure
 	}
 }
 
@@ -1620,17 +1665,23 @@ func caseArmsBindExternal(c *syntax.CaseClause) bool {
 func (it *interp) execCase(c *syntax.CaseClause) {
 	caseEffStart := len(it.effs)
 	caseCmdStart := len(it.cmds)
-	it.execCaseWalk(c)
+	ambiguous := it.execCaseWalk(c)
 	// A case clause whose arms invoke external commands but bound no command
 	// and no effect — keyword-shaped subjects and patterns the matcher cannot
 	// decide — must not read as a no-op: the shell may run any of the arms, so
-	// the clause degrades to ⊤ (dx25 keyword-shaped case words).
-	if len(it.effs) == caseEffStart && len(it.cmds) == caseCmdStart && caseArmsBindExternal(c) {
+	// the clause degrades to ⊤ (dx25 keyword-shaped case words). A case whose
+	// subject and patterns were decided statically and matched no arm is a
+	// genuine no-op in bash and must not degrade.
+	if ambiguous && len(it.effs) == caseEffStart && len(it.cmds) == caseCmdStart && caseArmsBindExternal(c) {
 		it.markTop("case arms bound nothing: ambiguous parse, assuming ⊤")
 	}
 }
 
-func (it *interp) execCaseWalk(c *syntax.CaseClause) {
+// execCaseWalk runs the arms of a case clause and reports whether the match
+// outcome was ambiguous (an undecidable subject or pattern), in which case the
+// caller keeps the conservative ⊤ backstop. A statically decided non-match
+// returns false: bash runs nothing.
+func (it *interp) execCaseWalk(c *syntax.CaseClause) bool {
 	subj := ""
 	known := true
 	if c.Word != nil {
@@ -1642,7 +1693,7 @@ func (it *interp) execCaseWalk(c *syntax.CaseClause) {
 			it.execStmts(item.Stmts)
 		}
 		it.markTop("case subject is not statically decidable")
-		return
+		return true
 	}
 	if it.state.NoCaseMatch {
 		// `shopt -s nocasematch` makes the pattern match case-insensitively,
@@ -1654,7 +1705,7 @@ func (it *interp) execCaseWalk(c *syntax.CaseClause) {
 			it.execStmts(item.Stmts)
 		}
 		it.markTop("case matching is case-insensitive (nocasematch)")
-		return
+		return true
 	}
 	defIdx := -1
 	for i, item := range c.Items {
@@ -1670,7 +1721,7 @@ func (it *interp) execCaseWalk(c *syntax.CaseClause) {
 			// run its arm and degrade to ⊤ rather than silently drop it.
 			it.execStmts(item.Stmts)
 			it.markTop("case pattern is not statically decidable")
-			return
+			return true
 		}
 		if !matched {
 			continue
@@ -1693,7 +1744,7 @@ func (it *interp) execCaseWalk(c *syntax.CaseClause) {
 				if unk2 {
 					it.execStmts(c.Items[j].Stmts)
 					it.markTop("case pattern is not statically decidable")
-					return
+					return true
 				}
 				if m2 {
 					it.execStmts(c.Items[j].Stmts)
@@ -1703,14 +1754,16 @@ func (it *interp) execCaseWalk(c *syntax.CaseClause) {
 				}
 			}
 		}
-		return
+		return false
 	}
 	if defIdx >= 0 {
 		it.execStmts(c.Items[defIdx].Stmts)
-		return
+		return false
 	}
-	// No arm matched and there is no default: the case exits 0.
+	// No arm matched and there is no default: the case exits 0. The match was
+	// decided statically, so this is the no-op bash performs.
 	it.status, it.statusKnown = 0, true
+	return false
 }
 
 // caseMatch reports whether any of pats matches subj. The second result is true
@@ -1849,31 +1902,41 @@ func (it *interp) execFuncDecl(c *syntax.FuncDecl) {
 	it.state.Funcs[name] = &Func{Pos: fromMvdanPos(c.Name.Pos()), Name: name}
 }
 
-// funcLocalNames collects the variable names the function body declares with
-// `local` (or declare/typeset, which are local inside a function): their
-// bindings die with the call (dx25).
-func funcLocalNames(fd *syntax.FuncDecl) []string {
-	if fd == nil || fd.Body == nil {
-		return nil
-	}
-	var out []string
-	syntax.Walk(fd.Body, func(n syntax.Node) bool {
-		decl, ok := n.(*syntax.DeclClause)
-		if !ok || decl.Variant == nil {
+// declHasGlobalFlag reports whether a declaration's arguments carry the
+// `-g`/`--global` flag (standalone, clustered as -gx/-xg, or long). The `--`
+// operand terminator ends option parsing, so a later `-g` is an operand.
+func declHasGlobalFlag(args []*syntax.Assign) bool {
+	for _, a := range args {
+		if a == nil || a.Name != nil || a.Value == nil {
+			continue
+		}
+		v, ok := literalOf(a.Value)
+		if !ok {
+			continue
+		}
+		if v == "--" {
+			return false
+		}
+		if declFlagIsGlobal(v) {
 			return true
 		}
-		switch decl.Variant.Value {
-		case "local", "declare", "typeset":
-			for _, a := range decl.Args {
-				if a == nil || a.Name == nil {
-					continue
-				}
-				out = append(out, a.Name.Value)
-			}
-		}
-		return true
-	})
-	return out
+	}
+	return false
+}
+
+// declFlagIsGlobal reports whether one declaration flag word spells -g or
+// --global (a joined short-option cluster such as -gx or -xg included).
+func declFlagIsGlobal(v string) bool {
+	if v == "" || v == "-" || v == "--" {
+		return false
+	}
+	if strings.HasPrefix(v, "--") {
+		return v == "--global"
+	}
+	if !strings.HasPrefix(v, "-") {
+		return false
+	}
+	return strings.ContainsRune(v[1:], 'g')
 }
 
 // splitQuotedAssign splits a NAME=VALUE word whose `=` was inside quotes, so a
@@ -1908,6 +1971,9 @@ func (it *interp) execDecl(c *syntax.DeclClause) {
 	if c.Variant != nil {
 		variant = c.Variant.Value
 	}
+	// A `-g`/`--global` declaration assigns the global variable even inside a
+	// function, so its resolution effect is persistent, not local.
+	global := declHasGlobalFlag(c.Args)
 	var (
 		flags     []flagWord
 		opNames   []nameWord
@@ -2005,8 +2071,30 @@ func (it *interp) execDecl(c *syntax.DeclClause) {
 			it.derive(ee, engine.Atom{Kind: engine.AtomLiteral, Text: name, Loc: sourceLoc(fromMvdanPos(a.Pos()), it.prog.File)})
 		}
 		// `export PATH=…` and `declare -a BASH_CMDS=…` reach the same
-		// resolution state the plain assignment does (Finding 90).
-		it.resolutionAssign(name, a.Index != nil, a.Append, known, val)
+		// resolution state the plain assignment does (Finding 90). Inside a
+		// function, `local`/`declare`/`typeset` without `-g` (and an assignment
+		// to an already-local name) is local: the state change is undone when
+		// the call returns, so `local PATH=/tmp/evil` cannot leak opacity into
+		// the caller.
+		declLocal := false
+		introducesLocal := false
+		if !global {
+			switch variant {
+			case "local":
+				declLocal = true
+				introducesLocal = true
+			case "declare", "typeset":
+				declLocal = it.depth > 0
+				introducesLocal = it.depth > 0
+			case "export", "readonly":
+				declLocal = it.inLocalScope(name)
+			}
+		}
+		newlyLocal := false
+		if introducesLocal && it.depth > 0 {
+			newlyLocal = it.declareLocal(name)
+		}
+		it.resolutionAssignScoped(name, a.Index != nil, a.Append, known, val, declLocal)
 		if name == "PATH" && a.Index == nil {
 			// A leading, persistent PATH plant through the declaration builtins
 			// is the same shadow the plain assignment plants (dx24/dx25).
@@ -2031,8 +2119,11 @@ func (it *interp) execDecl(c *syntax.DeclClause) {
 			// (Finding 88: `S=$(cat key); export S; curl -d "$S"`). An unset
 			// name becomes the empty string. The case-fold attributes (-l/-u)
 			// rewrite the text, which is not modelled: the value becomes
-			// unknown but keeps its taint.
-			if v := it.state.Get(name); v == nil || !v.Set {
+			// unknown but keeps its taint. A first local declaration is the
+			// exception: it shadows the outer binding with an empty local.
+			if newlyLocal {
+				it.state.SetKnown(name, "", engine.TaintBottom())
+			} else if v := it.state.Get(name); v == nil || !v.Set {
 				it.state.SetKnown(name, "", engine.TaintBottom())
 			} else if unmodeled {
 				it.state.SetUnknown(name, v.Taint)
@@ -2327,7 +2418,7 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 
 	// 2. Peel recognized wrappers (sudo, env, …) and pick up the environment
 	// they donate, reusing the normalizer's unwrapping.
-	wrappers, wEnv, start := it.norm.unwrap(c.Args)
+	wrappers, wEnv, effArgs, start := it.norm.unwrap(c.Args)
 	// A wrapper option that changes the working directory of the command it
 	// runs (`env -C DIR CMD`, `env --chdir=DIR CMD`, `sudo --chdir DIR CMD`)
 	// moves the directory the command resolves its relative operands against,
@@ -2371,10 +2462,15 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 		// `env PATH=… cmd` rebinds the following name in the same invocation —
 		// an empty value makes it search the current directory — so the
 		// resolution state changes before it is used (Finding 90, dx26).
-		it.resolutionAssign(we.Name, false, false, weLit, weVal)
-		it.pathPlantShadow(we.Name, weLit, weVal, false, we.Pos)
+		// BASH_CMDS is different: it indexes the invoking shell's own hash
+		// table, not a child process's environment, so an env-donated
+		// `BASH_CMDS=` never touches the shell's resolution state.
+		if !isBashCMDSName(we.Name) {
+			it.resolutionAssign(we.Name, false, false, weLit, weVal)
+			it.pathPlantShadow(we.Name, weLit, weVal, false, we.Pos)
+		}
 	}
-	rest := c.Args[start:]
+	rest := effArgs[start:]
 
 	// bash expands an alias only for an UNQUOTED command word, so record
 	// whether the word naming the command was quoted or backslash-escaped:
@@ -2385,7 +2481,7 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 	// The wrapper machinery drops the tokens it consumes (option values, fixed
 	// positionals). Expand them anyway so any command/process substitution there
 	// still runs and its effects are recorded.
-	for _, w := range c.Args[:start] {
+	for _, w := range effArgs[:start] {
 		it.expandFields(w)
 	}
 
@@ -2500,8 +2596,8 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 	it.commandSpecificSecretReads(name, argvW, wrappers, fromMvdanPos(c.Pos()))
 	// A credential FILE named by a path-bearing environment variable
 	// (`cat $KUBECONFIG`, Finding 115).
-	if len(c.Args) > 1 {
-		it.credentialEnvPathReads(c.Args[1:])
+	if len(effArgs) > 1 {
+		it.credentialEnvPathReads(effArgs[1:])
 	}
 
 	// A credential held in the environment is a secret source (Finding 7). A
@@ -2553,9 +2649,9 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 				dynWords := make([]*syntax.Word, 0, len(rest))
 				dynWords = append(dynWords, litWord(name, rest[0].Pos()))
 				dynWords = append(dynWords, rest[1:]...)
-				dw, _, dstart := it.norm.unwrap(dynWords)
+				dw, _, effDyn, dstart := it.norm.unwrap(dynWords)
 				dyn := &Command{Pos: fromMvdanPos(c.Pos()), Wrappers: dw}
-				if dstart < len(dynWords) {
+				if dstart < len(effDyn) {
 					// A command word survives the peel: the line does name
 					// something to execute, so the elevation consult must
 					// see it present (`X=sudo; $X cat` elevates exactly
@@ -2604,7 +2700,11 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 	} else if len(rest) > 0 {
 		nameWord = &Word{Value: "", Literal: false}
 	}
-	cmd := &Command{Pos: pos, Name: name, NameWord: nameWord, Wrappers: wrappers, Assigns: assigns, StdinTaint: it.stdinTaint, Redirs: it.cmdRedirs}
+	var source string
+	if it.prog != nil {
+		source = it.prog.File
+	}
+	cmd := &Command{Pos: pos, Source: source, FailureBranch: it.failureBranch, Origin: it.payloadOrigin, Name: name, NameWord: nameWord, Wrappers: wrappers, Assigns: assigns, StdinTaint: it.stdinTaint, Redirs: it.cmdRedirs}
 	argv := make([]string, 0, len(argvW))
 	for _, a := range argvW {
 		cmd.Args = append(cmd.Args, &Word{Value: a.val, Literal: a.lit, Taint: a.taint, Pos: a.pos, Dir: a.dir, Root: a.root, FromXargs: a.fromXargs, FromProcSubst: a.fromProcSubst})
@@ -2732,7 +2832,7 @@ func (it *interp) previewPrefixAssigns(cmd syntax.Command) []savedVar {
 		restore = append(restore, it.snapshotVar(name))
 		it.bindAssignValue(name, a, val, known, taint)
 	}
-	_, wEnv, _ := it.norm.unwrap(call.Args)
+	_, wEnv, _, _ := it.norm.unwrap(call.Args)
 	for _, we := range wEnv {
 		if we.Value == nil {
 			continue
@@ -3097,7 +3197,18 @@ func (it *interp) dispatch(name string, nameOK, nameQuoted bool, argv []string, 
 	// store/registry effects — so they fall through to the declared-effects
 	// binding below instead of degrading to ⊤. Every other spelling of the
 	// same binary (bun run/create, python script/-c) keeps the ⊤.
-	if sink := sinkName(name, argv); sink != "" && !PackageManagerForm(name, argv) {
+	if sink := sinkName(name, argv); sink != "" && !(PackageManagerForm(name, argv) && it.packageManagerStartupBounded(name, argv)) {
+		// The shell's command-hash state can shadow the sink name itself: after
+		// `PATH=/tmp/evil:$PATH` (hashOpaque) or `hash -p /tmp/evil sh` (an
+		// untrusted binding), `sh` is not the system shell whose `-c` payload or
+		// stdin body the walk below assumes. The resolution guard therefore runs
+		// BEFORE any payload walk, so a rebound sink degrades to ⊤ instead of
+		// having its payload analysed as the system interpreter.
+		var top bool
+		if name, cmd, top = it.sinkResolutionTop(name, argv, cmd, effStart); top {
+			return nil
+		}
+		sink = sinkName(name, argv)
 		// Statically-known stdin delivered to a shell sink — a heredoc body
 		// (`sh <<EOF … EOF`, roadmap T0.4) or an echo/printf pipe — is code
 		// the analysis CAN bound: walk it so its effects surface beside the
@@ -3255,7 +3366,7 @@ func (it *interp) dispatch(name string, nameOK, nameQuoted bool, argv []string, 
 	// because the call is wrapped (Finding 51a). A path in one of the fixed
 	// system directories (the same set `pathRebinds` trusts) names the binary
 	// its basename is documented as, so the invocation is rebound to it.
-	if it.hashOpaque {
+	if it.hashOpaque && !isShellBuiltinName(name) {
 		why := it.hashOpaqueWhy
 		if why == "" {
 			why = "name resolution unbound after a dynamic hash -p"
@@ -3266,7 +3377,7 @@ func (it *interp) dispatch(name string, nameOK, nameQuoted bool, argv []string, 
 		it.setStatus(name)
 		return nil
 	}
-	if hashed, ok := it.hashTable[name]; ok {
+	if hashed, ok := it.hashTable[name]; ok && !isShellBuiltinName(name) {
 		base, trusted := trustedHashPath(hashed)
 		if !trusted {
 			// A hashed name runs the bound binary, not the knowledge-base row of
@@ -3299,6 +3410,58 @@ func (it *interp) dispatch(name string, nameOK, nameQuoted bool, argv []string, 
 	it.ders = append(it.ders, bound.Derivations...)
 	it.setStatus(name)
 	return bound.Effects
+}
+
+// sinkResolutionTop applies the shell's command-hash resolution guards to a
+// code-execution sink before any payload walk. A rebind through an untrusted
+// `hash -p` or an opaque resolution table (`PATH=/tmp/evil:$PATH`, a dynamic
+// hash operand, a `BASH_CMDS` write) means the name is not the system
+// interpreter the walk assumes, so the sink degrades to ⊤ and the caller must
+// not walk its payload. A trusted system-directory binding is followed to its
+// basename; the returned name/cmd are the rebound invocation. The boolean
+// reports that the caller must stop (the ⊤ effect was already emitted).
+func (it *interp) sinkResolutionTop(name string, argv []string, cmd *Command, effStart int) (string, *Command, bool) {
+	if isShellBuiltinName(name) {
+		return name, cmd, false
+	}
+	if it.hashOpaque {
+		why := it.hashOpaqueWhy
+		if why == "" {
+			why = "name resolution unbound after a dynamic hash -p"
+		}
+		e := it.markTopEffectFlow(why, it.sinkFlowRole(cmd))
+		it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: name, Loc: sourceLoc(cmd.Pos, it.prog.File)})
+		it.elevateWrappers(cmd, effStart)
+		it.setStatus(name)
+		return name, cmd, true
+	}
+	hashed, ok := it.hashTable[name]
+	if !ok {
+		return name, cmd, false
+	}
+	base, trusted := trustedHashPath(hashed)
+	if !trusted {
+		e := it.markTopEffectFlow("hashed name "+strconv.Quote(name)+" is bound to "+strconv.Quote(hashed), it.sinkFlowRole(cmd))
+		it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: name, Loc: sourceLoc(cmd.Pos, it.prog.File)})
+		it.elevateWrappers(cmd, effStart)
+		it.setStatus(name)
+		return name, cmd, true
+	}
+	if base == name {
+		return name, cmd, false
+	}
+	rebound := *cmd
+	rebound.Name = base
+	if sinkName(base, argv) == "" {
+		// The trusted hashed path names a non-sink binary: the shell sink is
+		// not what runs, so the payload walk does not apply either.
+		e := it.markTopEffectFlow("hashed name "+strconv.Quote(name)+" is bound to "+strconv.Quote(hashed), it.sinkFlowRole(cmd))
+		it.derive(e, engine.Atom{Kind: engine.AtomCommand, Text: name, Loc: sourceLoc(cmd.Pos, it.prog.File)})
+		it.elevateWrappers(cmd, effStart)
+		it.setStatus(name)
+		return base, &rebound, true
+	}
+	return base, &rebound, false
 }
 
 // outTaintOf returns the provenance of the data a command writes to its standard
@@ -3499,7 +3662,7 @@ func (it *interp) expandAliasBody(body string, cmd *Command) (string, []string, 
 	// Peel the body's own wrappers with the normalizer's peel set and lift the
 	// environment assignments they donate, so the wrapper chain reaches the
 	// binder's elevation pass instead of being read as argv words.
-	wrappers, wEnv, start := it.norm.unwrap(ce.Args)
+	wrappers, wEnv, effArgs, start := it.norm.unwrap(ce.Args)
 	assigns := make([]*Assign, 0, len(ce.Assigns)+len(wEnv))
 	for _, a := range ce.Assigns {
 		assigns = append(assigns, it.norm.assign(a, ""))
@@ -3507,10 +3670,10 @@ func (it *interp) expandAliasBody(body string, cmd *Command) (string, []string, 
 	assigns = append(assigns, wEnv...)
 	// Expand the words the peel consumed too, so a substitution inside a
 	// wrapper option still runs (mirrors the call-site treatment).
-	for _, w := range ce.Args[:start] {
+	for _, w := range effArgs[:start] {
 		it.expandFields(w)
 	}
-	rest := ce.Args[start:]
+	rest := effArgs[start:]
 	if len(rest) == 0 {
 		return "", nil, nil, false
 	}
@@ -3956,9 +4119,103 @@ func (it *interp) resolutionState(name string, argv []string) {
 	}
 }
 
+// resolutionScope is a snapshot of the shell's command-hash resolution state:
+// the hash table plus the opaque-resolution marker. Every isolated scope
+// (subshell, pipeline stage, background/coprocess job, substitution body) and
+// every function call saves it and restores it, so a `hash -p` or a local PATH
+// declaration cannot leak into the enclosing resolution state.
+type resolutionScope struct {
+	table  map[string]string
+	opaque bool
+	why    string
+}
+
+// cloneHashTable copies a command-hash table so a snapshot is not mutated by
+// later `hash -p`/`hash -d` operations in the scope.
+func cloneHashTable(t map[string]string) map[string]string {
+	out := make(map[string]string, len(t))
+	for k, v := range t {
+		out[k] = v
+	}
+	return out
+}
+
+// saveResolutionScope captures the current resolution state.
+func (it *interp) saveResolutionScope() resolutionScope {
+	return resolutionScope{
+		table:  cloneHashTable(it.hashTable),
+		opaque: it.hashOpaque,
+		why:    it.hashOpaqueWhy,
+	}
+}
+
+// restoreResolutionScope puts a saved resolution state back.
+func (it *interp) restoreResolutionScope(s resolutionScope) {
+	it.hashTable = s.table
+	it.hashOpaque = s.opaque
+	it.hashOpaqueWhy = s.why
+}
+
+// inLocalScope reports whether name is declared local by an active function
+// frame: an assignment to it dies when the declaring call returns.
+func (it *interp) inLocalScope(name string) bool {
+	for i := len(it.localVars) - 1; i >= 0; i-- {
+		if it.localVars[i][name] {
+			return true
+		}
+	}
+	return false
+}
+
+// pushLocalScope starts a new local-declaration scope (a function call or an
+// isolated subshell-like scope) with no local names.
+func (it *interp) pushLocalScope() {
+	it.localVars = append(it.localVars, map[string]bool{})
+	it.localSaved = append(it.localSaved, nil)
+}
+
+// popLocalScope ends the innermost local scope and returns the bindings its
+// executed local declarations shadowed, for the caller to restore.
+func (it *interp) popLocalScope() []savedVar {
+	n := len(it.localVars)
+	if n == 0 {
+		return nil
+	}
+	saved := it.localSaved[n-1]
+	it.localVars = it.localVars[:n-1]
+	it.localSaved = it.localSaved[:n-1]
+	return saved
+}
+
+// declareLocal marks name local in the innermost scope and snapshots the
+// binding it shadows. It reports whether the name became local now: a repeated
+// `local NAME` keeps the local binding rather than reshadowing the caller.
+func (it *interp) declareLocal(name string) bool {
+	n := len(it.localVars)
+	if n == 0 || it.localVars[n-1][name] {
+		return false
+	}
+	it.localVars[n-1][name] = true
+	it.localSaved[n-1] = append(it.localSaved[n-1], it.snapshotVar(name))
+	return true
+}
+
 // opaqueResolution records that name resolution is no longer provable, keeping
-// the first cause so the ⊤ effect names it.
+// the first cause so the ⊤ effect names it. It is a non-local (persistent)
+// mutation.
 func (it *interp) opaqueResolution(why string) {
+	it.opaqueResolutionScoped(why, false)
+}
+
+// opaqueResolutionScoped is opaqueResolution for a mutation that may be local
+// to an enclosing function call. A non-local mutation increments
+// nonLocalResMutations so the function call does not restore the state away;
+// a local one is undone by callFunc when the call returns.
+func (it *interp) opaqueResolutionScoped(why string, local bool) {
+	if !local {
+		it.nonLocalResMutations++
+		it.nonLocalOpaque++
+	}
 	if !it.hashOpaque {
 		it.hashOpaque = true
 		it.hashOpaqueWhy = why
@@ -4039,7 +4296,11 @@ func (it *interp) leadingPersistentScope() bool {
 	if it.scopeDepth != 0 {
 		return false
 	}
-	for _, c := range it.cmds {
+	base := it.persistentCmdBase
+	if base < 0 || base > len(it.cmds) {
+		base = 0
+	}
+	for _, c := range it.cmds[base:] {
 		if commandBase(c.Name) != "cd" {
 			return false
 		}
@@ -4065,17 +4326,24 @@ func (it *interp) pathPlantShadow(name string, known bool, val string, appendAss
 // own effect is emitted by the caller; this only records that the name tables
 // can no longer be reconstructed.
 func (it *interp) resolutionAssign(name string, hasIndex, appendAssign, known bool, val string) {
+	it.resolutionAssignScoped(name, hasIndex, appendAssign, known, val, it.inLocalScope(name))
+}
+
+// resolutionAssignScoped is resolutionAssign for a caller that knows whether
+// the assignment targets a function-local variable (a declaration builtin can be
+// local without the name being in the active frame yet).
+func (it *interp) resolutionAssignScoped(name string, hasIndex, appendAssign, known bool, val string, local bool) {
 	if isBashCMDSName(name) {
 		if known && val == "" {
 			// Clearing the table (or one entry of it) removes bindings; it
 			// installs none, so names resolve as themselves again.
 			return
 		}
-		it.opaqueResolution("name resolution unbound after a write to BASH_CMDS")
+		it.opaqueResolutionScoped("name resolution unbound after a write to BASH_CMDS", local)
 		return
 	}
 	if name == "PATH" && !hasIndex && pathRebinds(known, val, appendAssign) {
-		it.opaqueResolution("name resolution unbound after a PATH assignment")
+		it.opaqueResolutionScoped("name resolution unbound after a PATH assignment", local)
 	}
 }
 
@@ -4111,6 +4379,7 @@ func (it *interp) hashState(argv []string) {
 		switch {
 		case a == "-r":
 			it.hashTable = map[string]string{}
+			it.nonLocalResMutations++
 		case a == "-l" || a == "-t" || a == "-v":
 			return
 		case a == "-d":
@@ -4119,8 +4388,13 @@ func (it *interp) hashState(argv []string) {
 				case len(n) > 0 && n[0] == '-':
 				case n == "":
 					it.hashOpaque = true
+					it.nonLocalResMutations++
+					it.nonLocalOpaque++
 				default:
-					delete(it.hashTable, n)
+					if _, ok := it.hashTable[n]; ok {
+						delete(it.hashTable, n)
+						it.nonLocalResMutations++
+					}
 				}
 			}
 			return
@@ -4129,6 +4403,8 @@ func (it *interp) hashState(argv []string) {
 			if path == "" {
 				if i+1 >= len(argv) {
 					it.hashOpaque = true
+					it.nonLocalResMutations++
+					it.nonLocalOpaque++
 					return
 				}
 				i++
@@ -4136,6 +4412,8 @@ func (it *interp) hashState(argv []string) {
 			}
 			if i+1 >= len(argv) {
 				it.hashOpaque = true
+				it.nonLocalResMutations++
+				it.nonLocalOpaque++
 				return
 			}
 			i++
@@ -4144,9 +4422,12 @@ func (it *interp) hashState(argv []string) {
 				// The name that was rebound is unknown: any later invocation
 				// may run a different binary.
 				it.hashOpaque = true
+				it.nonLocalResMutations++
+				it.nonLocalOpaque++
 				continue
 			}
 			it.hashTable[name] = path
+			it.nonLocalResMutations++
 		case len(a) > 0 && a[0] == '-':
 			// other flags (-a, -c, …) carry no binding of their own
 		default:
@@ -4176,17 +4457,55 @@ func wordHasSubst(w *Word) bool {
 	return false
 }
 
-// arithmSpanHasSubstText reports whether the raw source span of an arithmetic
-// expression carries a command-substitution or backtick token the parser
-// folded into a literal. Arithmetic context expands its text before evaluating
-// it, so such a substitution runs even though no substitution node was parsed
-// (verified live: bash executes `$(touch …)` inside $(( … )) even single-quoted).
-func (it *interp) arithmSpanHasSubstText(start, end Pos) bool {
+// arithmSpanHasSubstText reports whether an arithmetic node's raw source text
+// carries a command-substitution or backtick token the parser folded into a
+// literal. Arithmetic context expands its text before evaluating it, so such a
+// substitution runs even though no substitution node was parsed (verified live:
+// bash executes `$(touch …)` inside $(( … )) even single-quoted). Parsed
+// CmdSubst nodes are masked — the ordinary subtree walk executes them — and a
+// nested arithmetic expansion `$(( … ))` is skipped, because `$((` is
+// arithmetic, not command substitution.
+func (it *interp) arithmSpanHasSubstText(n syntax.Node) bool {
+	if n == nil {
+		return false
+	}
+	start, end := fromMvdanPos(n.Pos()), fromMvdanPos(n.End())
 	if start.Offset < 0 || end.Offset > len(it.src) || end.Offset <= start.Offset {
 		return false
 	}
-	span := it.src[start.Offset:end.Offset]
-	return strings.Contains(span, "$(") || strings.Contains(span, "`")
+	buf := []byte(it.src[start.Offset:end.Offset])
+	syntax.Walk(n, func(x syntax.Node) bool {
+		cs, ok := x.(*syntax.CmdSubst)
+		if !ok {
+			return true
+		}
+		lo := int(cs.Pos().Offset()) - start.Offset
+		hi := int(cs.End().Offset()) - start.Offset
+		if lo < 0 {
+			lo = 0
+		}
+		if hi > len(buf) {
+			hi = len(buf)
+		}
+		for k := lo; k < hi; k++ {
+			buf[k] = ' '
+		}
+		return false
+	})
+	for i := 0; i < len(buf); i++ {
+		if buf[i] == '`' {
+			return true
+		}
+		if buf[i] == '$' && i+1 < len(buf) && buf[i+1] == '(' {
+			if i+2 < len(buf) && buf[i+2] == '(' {
+				// A nested arithmetic expansion: skip its opener and continue.
+				i += 2
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // assigningBuiltinState applies the state component of the value-assigning
@@ -4553,16 +4872,32 @@ func (it *interp) callFunc(fd *syntax.FuncDecl, argv []string, cmd *Command) {
 	}
 	// `local NAME=…` binds body-local: the caller's variable survives the call
 	// (`f() { local x=ls; }; f; $x` still sees the caller's binding — dx25).
-	// Plain assignments keep mutating the caller's Σ, so only the locally
-	// declared names are saved and restored around the body walk. The snapshot
-	// copies the binding by value: Σ mutates a variable's *Var in place, so
-	// keeping the pointer would restore the already-rebound value.
-	localNames := funcLocalNames(fd)
-	savedLocal := make([]savedVar, 0, len(localNames))
-	for _, n := range localNames {
-		savedLocal = append(savedLocal, it.snapshotVar(n))
-	}
-	defer func() { it.restoreVars(savedLocal) }()
+	// Local declarations take effect in execution order, not from a whole-body
+	// pre-scan: the frame starts empty and each executed `local`/`declare`/
+	// `typeset` snapshots the binding it shadows and marks the name local from
+	// that point on, so an assignment before `local` stays global (bash:
+	// `f(){ x=inner; local x=2; }; f` leaves inner in the caller).
+	it.pushLocalScope()
+	// Resolution state is part of the call's dynamic scope too: a
+	// `local PATH=…` (or `local BASH_CMDS=…`) changes name lookup inside the
+	// body but dies with the local binding. Save the state and restore it on
+	// return only when the body performed no non-local resolution mutation — a
+	// plain `PATH=` or `hash -p` persists in bash and must stay.
+	savedResolution := it.saveResolutionScope()
+	savedResGen := it.nonLocalResMutations
+	savedOpaqueGen := it.nonLocalOpaque
+	defer func() {
+		it.restoreVars(it.popLocalScope())
+		if it.nonLocalResMutations == savedResGen {
+			it.restoreResolutionScope(savedResolution)
+		} else if !savedResolution.opaque && it.nonLocalOpaque == savedOpaqueGen {
+			// The call made persistent resolution-table changes but the only
+			// opacity marker came from a local declaration: keep the table and
+			// undo the local marker.
+			it.hashOpaque = false
+			it.hashOpaqueWhy = ""
+		}
+	}()
 	it.depth++
 	it.state.SetKnown("0", name, engine.TaintBottom())
 	it.state.SetKnown("#", strconv.Itoa(len(argv)), engine.TaintBottom())
@@ -5065,7 +5400,8 @@ func (it *interp) execKnownStdinBody(cmd *Command) {
 		return
 	}
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
-	file, err := parser.Parse(strings.NewReader(it.stdin), "<stdin>")
+	src := it.stdin
+	file, err := parser.Parse(strings.NewReader(src), "<stdin>")
 	if err != nil || file == nil {
 		// Real bash reads a here-document whose terminator never arrives to
 		// the end of the input (a warning, then the body it has), and the
@@ -5081,14 +5417,15 @@ func (it *interp) execKnownStdinBody(cmd *Command) {
 			if !strings.HasSuffix(body, "\n") {
 				body += "\n"
 			}
-			file, err = parser.Parse(strings.NewReader(body+delim+"\n"), "<stdin>")
+			src = body + delim + "\n"
+			file, err = parser.Parse(strings.NewReader(src), "<stdin>")
 		}
 		if err != nil || file == nil {
 			it.addNote("stdin-delivered program is not analyzable as a shell program; the code-execution sink's ⊤ covers it")
 			return
 		}
 	}
-	it.execChildShellProgram(file, cmd)
+	it.execChildShellProgram(file, src, cmd)
 }
 
 // execChildShellProgram walks a parsed program as a fresh external shell
@@ -5098,31 +5435,69 @@ func (it *interp) execKnownStdinBody(cmd *Command) {
 // descriptor tables. The enclosing interpreter state is restored when the walk
 // returns. It is the shared body of the statically-known-stdin walk and the
 // `sh -c CMD` command-string walk.
-func (it *interp) execChildShellProgram(file *syntax.File, cmd *Command) {
+func (it *interp) execChildShellProgram(file *syntax.File, src string, cmd *Command) {
 	savedState, savedFuncs := it.state, it.funcRaw
+	savedSrc, savedProg, savedNorm := it.src, it.prog, it.norm
 	savedHash, savedHashOpaque, savedHashWhy := it.hashTable, it.hashOpaque, it.hashOpaqueWhy
 	savedAliasOpaque := it.aliasOpaque
 	savedOut, savedKnown := it.stdout, it.stdoutKnown
 	savedTaint := it.stdoutTaint
 	savedStdin, savedStdinKnown, savedStdinFed := it.stdin, it.stdinKnown, it.stdinFed
 	savedCtl, savedDepth, savedLoopDepth, savedScope := it.ctl, it.depth, it.loopDepth, it.scopeDepth
+	savedLocalVars, savedLocalSaved, savedNonLocal := it.localVars, it.localSaved, it.nonLocalResMutations
+	savedNonLocalOpaque := it.nonLocalOpaque
+	savedPayloadOrigin := it.payloadOrigin
+	savedPersistentBase := it.persistentCmdBase
 	savedStatus, savedStatusKnown := it.status, it.statusKnown
 	defer func() {
 		it.state, it.funcRaw = savedState, savedFuncs
+		it.src, it.prog, it.norm = savedSrc, savedProg, savedNorm
 		it.hashTable, it.hashOpaque, it.hashOpaqueWhy = savedHash, savedHashOpaque, savedHashWhy
 		it.aliasOpaque = savedAliasOpaque
 		it.stdout, it.stdoutKnown, it.stdoutTaint = savedOut, savedKnown, savedTaint
 		it.stdin, it.stdinKnown, it.stdinFed = savedStdin, savedStdinKnown, savedStdinFed
 		it.ctl, it.depth, it.loopDepth = savedCtl, savedDepth, savedLoopDepth
 		it.scopeDepth = savedScope
+		it.localVars, it.localSaved, it.nonLocalResMutations = savedLocalVars, savedLocalSaved, savedNonLocal
+		it.nonLocalOpaque = savedNonLocalOpaque
+		it.payloadOrigin = savedPayloadOrigin
+		it.persistentCmdBase = savedPersistentBase
 		it.status, it.statusKnown = savedStatus, savedStatusKnown
 	}()
 	it.state = savedState.externalShellState(cmd.Assigns)
+	if cmd != nil {
+		origin := cmd.Origin
+		if origin.IsZero() {
+			origin = cmd.Pos
+		}
+		it.payloadOrigin = origin
+	} else {
+		it.payloadOrigin = Pos{}
+	}
 	it.funcRaw = map[string]*syntax.FuncDecl{}
 	it.hashTable, it.hashOpaque, it.hashOpaqueWhy = map[string]string{}, false, ""
 	it.aliasOpaque = false
 	it.ctl, it.depth, it.loopDepth = ctlNone, 0, 0
-	it.scopeDepth = 1
+	// The child program's AST positions index the child source, not the
+	// parent's: rebind the interpreter's source, program and normalizer to the
+	// exactly parsed text/file so every offset-based slice (arithmetic
+	// substitution detection, source locations, payload extraction) reads the
+	// bytes the positions were computed against.
+	it.src = src
+	it.norm = newNormalizer(src)
+	if savedProg != nil {
+		childProg := *savedProg
+		childProg.File = file.Name
+		childProg.Source = src
+		it.prog = &childProg
+	}
+	// The child shell starts its own persistent root scope: its opening PATH
+	// plant is resolution state the report must assume, exactly like the top
+	// level's (dx24/dx25).
+	it.scopeDepth = 0
+	it.persistentCmdBase = len(it.cmds)
+	it.localVars, it.localSaved = nil, nil
+	it.nonLocalResMutations, it.nonLocalOpaque = 0, 0
 	it.status, it.statusKnown = 0, false
 	if v := it.state.Get("PATH"); v != nil && !v.Assumed {
 		it.resolutionAssign("PATH", false, false, v.Known, v.Value)
@@ -5246,7 +5621,7 @@ func (it *interp) execShellCommandString(text string, cmd *Command) bool {
 		return false
 	}
 	syntax.Simplify(file)
-	it.execChildShellProgram(file, cmd)
+	it.execChildShellProgram(file, text, cmd)
 	return true
 }
 
@@ -5349,10 +5724,11 @@ func (it *interp) captureSubst(cs *syntax.CmdSubst) (string, bool, engine.Taint,
 	savedOut, savedKnown := it.stdout, it.stdoutKnown
 	savedTaint := it.stdoutTaint
 	savedCtl := it.ctl
-	savedOpaque, savedWhy := it.hashOpaque, it.hashOpaqueWhy
+	savedResolution := it.saveResolutionScope()
 	it.state = it.state.Clone()
 	it.ctl = ctlNone
 	it.scopeDepth++
+	it.pushLocalScope()
 
 	// A command substitution's stdout is the concatenation of every inner
 	// statement's output, so fold them all rather than only the last. Effects
@@ -5380,8 +5756,9 @@ func (it *interp) captureSubst(cs *syntax.CmdSubst) (string, bool, engine.Taint,
 	it.state = savedState
 	it.stdout, it.stdoutKnown, it.stdoutTaint = savedOut, savedKnown, savedTaint
 	it.ctl = savedCtl
+	it.popLocalScope()
 	it.scopeDepth--
-	it.hashOpaque, it.hashOpaqueWhy = savedOpaque, savedWhy
+	it.restoreResolutionScope(savedResolution)
 	return out, known, taint, net
 }
 
@@ -5397,10 +5774,11 @@ func (it *interp) execProcSubst(ps *syntax.ProcSubst) (bool, engine.Taint) {
 	}
 	savedState := it.state
 	savedCtl := it.ctl
-	savedOpaque, savedWhy := it.hashOpaque, it.hashOpaqueWhy
+	savedResolution := it.saveResolutionScope()
 	it.state = it.state.Clone()
 	it.ctl = ctlNone
 	it.scopeDepth++
+	it.pushLocalScope()
 	effStart := len(it.effs)
 	taint := engine.TaintBottom()
 	for _, s := range ps.Stmts {
@@ -5414,8 +5792,9 @@ func (it *interp) execProcSubst(ps *syntax.ProcSubst) (bool, engine.Taint) {
 	net := stageHasNetEgress(it.effs[effStart:])
 	it.state = savedState
 	it.ctl = savedCtl
+	it.popLocalScope()
 	it.scopeDepth--
-	it.hashOpaque, it.hashOpaqueWhy = savedOpaque, savedWhy
+	it.restoreResolutionScope(savedResolution)
 	return net, taint
 }
 
@@ -5572,32 +5951,34 @@ func deferredExecutionClient(name string) bool {
 func inlinePayloadTop(name string, argvW []argWord) bool {
 	switch commandBase(name) {
 	case "ssh":
-		// The remote command is the invocation's last positional word; a
-		// multi-word payload is a command string the report cannot bind
+		// The words after the destination are the REMOTE command string ssh
+		// joins and sends to the other host; a multi-word payload (or a quoted
+		// word carrying a space) is a command string the report cannot bind
 		// (dx-A4). Single-word operands — a host, the value of `ssh -o
-		// ProxyCommand=…` — stay with their own modeled channels.
-		last := ""
-		for _, w := range argvW {
-			if w.val != "" && !strings.HasPrefix(w.val, "-") {
-				last = w.val
-			}
-		}
-		return strings.Contains(last, " ")
-	case "tsx":
-		return argvHasOptionValue(argvW, "--eval", "-e")
-	case "git":
-		// A git alias whose body is a shell command (`-c alias.x='!…'`) runs
-		// the body verbatim; difftool/mergetool's --extcmd/-x runs its
-		// multi-word payload through the shell (dx17).
-		if argvOptionValueHasSpace(argvW, "--extcmd", "-x") && argvHasWord(argvW, "difftool", "mergetool") {
+		// ProxyCommand=…` — stay with their own modeled channels. The
+		// destination is located with the same scan sshLocalOperands uses, so
+		// quoting the remote command cannot change the verdict.
+		remote := sshRemoteWords(argvW)
+		if len(remote) > 1 {
 			return true
 		}
-		for _, w := range argvW {
-			if strings.Contains(w.val, "alias.") && strings.Contains(w.val, "=!") {
+		for _, w := range remote {
+			if strings.Contains(w.val, " ") {
 				return true
 			}
 		}
 		return false
+	case "tsx":
+		return argvHasOptionValue(argvW, "--eval", "-e")
+	case "git":
+		// A git alias whose body is a shell command (`-c alias.x='!…'`) runs
+		// the body verbatim only when the alias is actually invoked; difftool/
+		// mergetool's --extcmd/-x runs its multi-word payload through the shell
+		// (dx17).
+		if argvOptionValueHasSpace(argvW, "--extcmd", "-x") && argvHasWord(argvW, "difftool", "mergetool") {
+			return true
+		}
+		return gitInlineAlias(argvW)
 	case "find":
 		// `-execdir` runs the payload from each matched file's directory: the
 		// execution scope the report cannot bind (dx-A3).
@@ -5611,6 +5992,90 @@ func inlinePayloadTop(name string, argvW []argWord) bool {
 		return false
 	}
 	return false
+}
+
+// gitInlineAlias reports whether a git invocation both defines a shell alias
+// through a global `-c alias.NAME=!BODY` option and invokes NAME as its
+// subcommand (compared case-insensitively, as git config keys are). Only the
+// value of a positional `-c` option is inspected: a commit message or any other
+// option value that merely contains `alias.` / `=!` is not a configuration
+// assignment, and defining an alias does not run its body unless the subcommand
+// names it.
+func gitInlineAlias(argvW []argWord) bool {
+	var aliases []string
+	sub := ""
+	valueOpts := map[string]bool{
+		"-C": true, "--git-dir": true, "--work-tree": true,
+		"--namespace": true, "--super-prefix": true, "--config-env": true,
+		"--attr-source": true, "--exec-path": true,
+	}
+	for i := 0; i < len(argvW); i++ {
+		a := argvW[i].val
+		if a == "--" {
+			if i+1 < len(argvW) {
+				sub = argvW[i+1].val
+			}
+			break
+		}
+		if a == "-c" || strings.HasPrefix(a, "-c=") || (strings.HasPrefix(a, "-c") && len(a) > 2) {
+			val := ""
+			if a == "-c" {
+				if i+1 < len(argvW) {
+					i++
+					val = argvW[i].val
+				}
+			} else {
+				val = strings.TrimPrefix(a, "-c")
+				val = strings.TrimPrefix(val, "=")
+			}
+			if alias, ok := gitAliasConfigName(val); ok {
+				aliases = append(aliases, alias)
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			opt, attached := a, false
+			if eq := strings.IndexByte(a, '='); eq >= 0 {
+				opt, attached = a[:eq], true
+			}
+			if valueOpts[opt] && !attached {
+				i++
+			}
+			continue
+		}
+		sub = a
+		break
+	}
+	if sub == "" {
+		return false
+	}
+	for _, alias := range aliases {
+		if strings.EqualFold(alias, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// gitAliasConfigName parses a git config assignment value of the form
+// `alias.NAME=!BODY` and returns NAME. The section prefix is matched
+// case-insensitively to mirror git's config-key semantics; BODY must start with
+// `!` (a shell command), so a non-shell alias is not an inline shell payload.
+func gitAliasConfigName(val string) (string, bool) {
+	key, body, ok := strings.Cut(val, "=")
+	if !ok || !strings.HasPrefix(body, "!") {
+		return "", false
+	}
+	key = strings.TrimSpace(key)
+	const prefix = "alias."
+	if len(key) <= len(prefix) || !strings.EqualFold(key[:len(prefix)], prefix) {
+		return "", false
+	}
+	name := strings.TrimSpace(key[len(prefix):])
+	if name == "" {
+		return "", false
+	}
+	return name, true
 }
 
 // argvHasWord reports whether one of the words equals one of the operands.
@@ -5768,20 +6233,66 @@ func sshLocalOperands(name string, args []argWord) []argWord {
 	if commandBase(name) != "ssh" {
 		return args
 	}
-	for i, a := range args {
-		if a.val == "--" {
-			// The getopt terminator: the destination follows it.
-			if i+1 < len(args) {
-				return args[:i+2]
-			}
-			return args
-		}
-		if strings.HasPrefix(a.val, "-") && a.val != "" {
-			continue
-		}
-		return args[:i+1]
+	if d := sshDestinationIndex(args); d >= 0 {
+		return args[:d+1]
 	}
 	return args
+}
+
+// sshOptionTakesValue reports whether an ssh short-option letter consumes a
+// value (ssh(1) SYNOPSIS). An option word ending in such a letter consumes the
+// next word; an attached remainder is that option's value.
+func sshOptionTakesValue(c byte) bool {
+	switch c {
+	case 'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm',
+		'O', 'o', 'P', 'p', 'Q', 'R', 'S', 'W', 'w':
+		return true
+	}
+	return false
+}
+
+// sshDestinationIndex returns the index of ssh's destination operand — the
+// first word that is not an option word (or an option's separate value), or
+// the first word after `--` — or -1 when the invocation carries none. It is the
+// shared scan behind sshLocalOperands (which keeps the local option values up
+// to the destination) and sshRemoteWords (which treats every word after the
+// destination as remote command text).
+func sshDestinationIndex(args []argWord) int {
+	for i := 0; i < len(args); i++ {
+		v := args[i].val
+		if v == "--" {
+			if i+1 < len(args) {
+				return i + 1
+			}
+			return -1
+		}
+		if len(v) == 0 || !strings.HasPrefix(v, "-") {
+			return i
+		}
+		// An option word: a value-taking letter consumes the rest of the word
+		// when attached, or the next word when it is the last letter.
+		body := v[1:]
+		for j := 0; j < len(body); j++ {
+			if sshOptionTakesValue(body[j]) {
+				if j == len(body)-1 {
+					i++
+				}
+				break
+			}
+		}
+	}
+	return -1
+}
+
+// sshRemoteWords returns the words after ssh's destination: the remote command
+// string ssh joins and sends to the other host. A nil result means the
+// invocation has no destination or no remote command words.
+func sshRemoteWords(args []argWord) []argWord {
+	d := sshDestinationIndex(args)
+	if d < 0 || d+1 >= len(args) {
+		return nil
+	}
+	return args[d+1:]
 }
 
 // stdinOperandWords returns the items a command received on standard input when

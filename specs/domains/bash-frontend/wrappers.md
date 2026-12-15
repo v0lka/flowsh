@@ -21,6 +21,7 @@ type wrapperSpec struct {
 	fixedUnless   map[string]bool // options whose presence replaces the fixed positional (taskset -c MASK)
 	fixedIfIn     map[string]bool // consume the fixed positional only when its literal is in the set (setarch ARCH)
 	requirePayload bool           // peel only when a payload word actually follows (chrt -p, ionice -p, flock FILE)
+	requireArchOpt bool           // peel only when an architecture option precedes the payload (arch -arm64 cmd)
 	defaultCmd    string          // implied command when nothing follows (xargs → echo)
 }
 ```
@@ -67,6 +68,7 @@ Payload wrappers whose command-less form is a query or usage error — peeled on
 | `prlimit`     | `-p/--pid -o/--output` plus every resource long option (`--as --core --cpu --data --fsize --locks --memlock --msgqueue --nice --nofile --nproc --rss --rtprio --rttime --sigpending --stack`) and their util-linux short aliases | 0 | `--nofile 1024` separated form; `=`-attached is skipped |
 | `switch_root` | `-c/--console` | 2 (NEW_ROOT NEW_INIT) | |
 | `setarch`     | — | 1 (ARCH), consumed only when the literal is in `setarchArchitectures` (`fixedIfIn`) | the closed vocabulary of `setarch --list` |
+| `arch`        | `-arch NAME` (flag-shaped architecture options such as `-arm64`, `-arm64e`, `--arm64`, `-x86_64`, `-i386` are recorded as flags) | 0 | peeled when an architecture option was seen (`requireArchOpt`); the architecture vocabulary is host-defined and open, so any non-help option word selects an architecture and the payload is analysed rather than silently dropped; a bare `arch`/`arch --help` binds its own row (Stdio) |
 | `linux32`, `linux64` | — | 0 | setarch with the architecture preset |
 | `busybox`, `toybox` | — | 0 | the applet word is the payload command |
 | `envdir`      | — | 1 (DIR) | |
@@ -86,6 +88,7 @@ Payload wrappers whose command-less form is a query or usage error — peeled on
 - `fixedIfIn`: the fixed positional is consumed only when its literal text is a member of the set (setarch's ARCH word, from the closed `setarchArchitectures` vocabulary) — consuming the program word as ARCH would bind the payload's first option as a command.
 - GNU option permutation: after the fixed positional is consumed, the option run is re-processed once — an option may follow the fixed positional (`setarch x86_64 -R cmd`, `timeout 5 -k 1 cmd`) because getopt permutes non-option words to the end; a payload command never starts with `-`, and `--` still terminates.
 - `requirePayload`: a wrapper whose command-less form runs nothing (a query or usage error: `chrt -p PID`, `ionice -p PID`, `flock FILE`, `systemd-run --scope`) is peeled only when a payload word actually follows; otherwise the wrapper word stays the command and its own knowledge-base row binds it.
+- `requireArchOpt`: `arch` is peeled when an architecture option was recorded — a single- or double-dash architecture name (`-arm64`, `-arm64e`, `--arm64`, `-x86_64`, `-i386`, …) or the value-taking `-arch NAME`/`--arch=NAME` spelling (`hasArchOption`); the vocabulary is host-defined, so an unknown `-<name>` still peels (no silent payload loss), while help/version/list options do not. Without one the word stays the `arch` command and its own row binds it.
 - When nothing remains after a wrapper chain, the wrapper's `defaultCmd` (`xargs` → `echo`) becomes the effective command.
 
 ### Command-string wrappers (`commandStringWrappers`)

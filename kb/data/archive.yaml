@@ -484,9 +484,11 @@ commands:
       - spec: "-c"
         kind: flag
         effect: {kind: Stdio, mode: Direct, valueFrom: args}
+      # Info-ZIP's -x introduces the exclusion pattern list as operands, not an
+      # attached value (`unzip -xl a.zip` is a listing, not -x with value "l").
       - spec: "-x"
-        kind: option
-        effect: {kind: FSRead, mode: Direct, valueFrom: flagValue}
+        kind: flag
+        effect: {kind: FSRead, mode: Direct, valueFrom: args}
       - spec: "-P"
         kind: option
         effect: {kind: CredAccess, mode: Direct, valueFrom: flagValue}

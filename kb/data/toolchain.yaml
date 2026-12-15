@@ -172,9 +172,10 @@ commands:
       - spec: unlink
         kind: positional
         effect: {kind: FSWrite, mode: Direct, valueFrom: args}
+      # Issue 45: `bun outdated` queries the configured registry like npm's.
       - spec: outdated
         kind: positional
-        effect: {kind: FSRead, mode: Direct, valueFrom: args}
+        effect: {kind: NetEgress, mode: Direct, valueFrom: args}
       - spec: why
         kind: positional
         effect: {kind: FSRead, mode: Direct, valueFrom: args}
