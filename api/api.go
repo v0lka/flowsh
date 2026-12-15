@@ -18,7 +18,7 @@
 //   - ToolVersion (ToolVersion, "flowsh/v3") tags the report contract as a
 //     whole; it is bumped when the emitted document gains, loses or changes a
 //     field.
-//   - SurfaceVersion (SurfaceVersion, "parse-surface/v1") tags the shell parse
+//   - SurfaceVersion (SurfaceVersion, "parse-surface/v2") tags the shell parse
 //     surface (Surface); it is bumped when the surface's shape changes,
 //     independently of the report tags.
 //

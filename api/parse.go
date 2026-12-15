@@ -41,8 +41,17 @@ type Field = analysis.Field
 type RedirectOp = analysis.RedirectOp
 
 // ShellPayload is one piece of shell code handed to a nested shell (a -c
-// operand or an eval argument list). It is an alias of analysis.ShellPayload.
+// operand, an eval argument list, an env -S split string or a watch operand).
+// It is an alias of analysis.ShellPayload.
 type ShellPayload = analysis.ShellPayload
+
+// PayloadKind names the runner form that handed a ShellPayload to a nested
+// shell. It is an alias of analysis.PayloadKind.
+type PayloadKind = analysis.PayloadKind
+
+// WrapperSummary is one wrapper consumed by the frontend peel. It is an alias
+// of analysis.WrapperSummary.
+type WrapperSummary = analysis.WrapperSummary
 
 // QuoteKind names the quoting provenance of a word. It is an alias of
 // analysis.QuoteKind.
@@ -58,10 +67,18 @@ type QuoteState = analysis.QuoteState
 type QuoteStepper = analysis.QuoteStepper
 
 const (
-	// SurfaceVersion tags the parse-surface contract ("parse-surface/v1"). It
+	// SurfaceVersion tags the parse-surface contract ("parse-surface/v2"). It
 	// is bumped when the shape of a Surface field changes, independently of
 	// ToolVersion.
 	SurfaceVersion = analysis.SurfaceVersion
+
+	// PayloadKindShellC, PayloadKindCommandString, PayloadKindEval,
+	// PayloadKindEnvS and PayloadKindWatch are the ShellPayload runner kinds.
+	PayloadKindShellC        = analysis.PayloadKindShellC
+	PayloadKindCommandString = analysis.PayloadKindCommandString
+	PayloadKindEval          = analysis.PayloadKindEval
+	PayloadKindEnvS          = analysis.PayloadKindEnvS
+	PayloadKindWatch         = analysis.PayloadKindWatch
 
 	// QuoteNone, QuoteSingle, QuoteDouble and QuoteANSIC are the QuoteStepper
 	// quoting contexts.

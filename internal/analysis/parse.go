@@ -50,6 +50,14 @@ type RedirectOp = bash.RedirectOp
 // alias of bash.ShellPayload.
 type ShellPayload = bash.ShellPayload
 
+// PayloadKind names the runner form that handed a ShellPayload to a nested
+// shell. It is an alias of bash.PayloadKind.
+type PayloadKind = bash.PayloadKind
+
+// WrapperSummary is one wrapper consumed by the frontend peel. It is an alias
+// of bash.WrapperSummary.
+type WrapperSummary = bash.WrapperSummary
+
 // QuoteKind names the quoting provenance of a word. It is an alias of
 // bash.QuoteKind.
 type QuoteKind = bash.QuoteKind
@@ -63,8 +71,16 @@ type QuoteState = bash.QuoteState
 type QuoteStepper = bash.QuoteStepper
 
 const (
-	// SurfaceVersion tags the parse-surface contract ("parse-surface/v1").
+	// SurfaceVersion tags the parse-surface contract ("parse-surface/v2").
 	SurfaceVersion = bash.SurfaceVersion
+
+	// PayloadKindShellC, PayloadKindCommandString, PayloadKindEval,
+	// PayloadKindEnvS and PayloadKindWatch are the ShellPayload runner kinds.
+	PayloadKindShellC        = bash.PayloadKindShellC
+	PayloadKindCommandString = bash.PayloadKindCommandString
+	PayloadKindEval          = bash.PayloadKindEval
+	PayloadKindEnvS          = bash.PayloadKindEnvS
+	PayloadKindWatch         = bash.PayloadKindWatch
 
 	// QuoteNone, QuoteSingle, QuoteDouble and QuoteANSIC are the QuoteStepper
 	// states.

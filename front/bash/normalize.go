@@ -246,6 +246,14 @@ type Wrapper struct {
 	Pos     Pos      `json:"pos"`
 	Options []string `json:"options,omitempty"`
 	Args    []*Word  `json:"args,omitempty"`
+
+	// wordIndex and rawArgs carry the peel's source-side metadata for the
+	// parse surface (front/bash/surface.go): the index of the wrapper word in
+	// the word slice unwrap returns, and the raw syntax words of the wrapper's
+	// fixed positional operands so the surface can keep quote provenance. They
+	// are deliberately unexported: neither is part of the normalized AST.
+	wordIndex int
+	rawArgs   []*syntax.Word
 }
 
 // Assign is an environment (or array) assignment. Via is empty for an
@@ -257,6 +265,11 @@ type Assign struct {
 	Value  *Word  `json:"value,omitempty"`
 	Append bool   `json:"append,omitempty"`
 	Via    string `json:"via,omitempty"`
+
+	// rawWord is the source word a wrapper-introduced assignment came from;
+	// the parse surface reuses it to recover the assignment word's quote
+	// provenance. Unexported: not part of the normalized AST.
+	rawWord *syntax.Word
 }
 
 // Redirect is an I/O redirection.
@@ -1320,8 +1333,9 @@ func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, []*syn
 		// `ip netns exec ns1 rm -rf /x` graded Low.
 		if name == "ip" {
 			if ns, next, matched := ipNetnsExec(words, i+1); matched {
-				w := &Wrapper{Name: name, Pos: fromMvdanPos(words[i].Pos())}
+				w := &Wrapper{Name: name, Pos: fromMvdanPos(words[i].Pos()), wordIndex: i}
 				w.Args = append(w.Args, n.word(ns))
+				w.rawArgs = append(w.rawArgs, ns)
 				wrappers = append(wrappers, w)
 				i = next
 				continue
@@ -1332,7 +1346,7 @@ func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, []*syn
 		if !ok {
 			break
 		}
-		w := &Wrapper{Name: name, Pos: fromMvdanPos(words[i].Pos())}
+		w := &Wrapper{Name: name, Pos: fromMvdanPos(words[i].Pos()), wordIndex: i}
 		j := i + 1
 
 		// Consume the wrapper's options.
@@ -1431,6 +1445,7 @@ func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, []*syn
 		}
 		for k := 0; k < fixed && j < len(words); k++ {
 			w.Args = append(w.Args, n.word(words[j]))
+			w.rawArgs = append(w.rawArgs, words[j])
 			j++
 		}
 
@@ -1597,7 +1612,7 @@ func (n *normalizer) envAssignWord(w *syntax.Word, lit, via string) (*Assign, bo
 		return nil, false
 	}
 	p := fromMvdanPos(w.Pos())
-	out := &Assign{Pos: p, Name: name, Via: via}
+	out := &Assign{Pos: p, Name: name, Via: via, rawWord: w}
 	// An empty value (`env BASH_CMDS= cmd`) is a known empty literal, not an
 	// absent one: the difference decides whether the compiler treats the
 	// donation as clearing the variable rather than as an unknown value.

@@ -17,8 +17,10 @@ import (
 // The surface is a deliberately small, serialisable, quote-provenanced view of
 // a shell source: the simple commands it invokes (Segments), the words of each
 // command with the quoting that delivered them (Fields), the redirections with
-// their operators and here-document bodies (RedirectOps), and the code handed
-// to a nested shell by sh -c / su -c / eval (ShellPayloads).
+// their operators and here-document bodies (RedirectOps), the peeled command
+// view (Args/Env/Wrappers), the AST-derived scope path (Scope), and the code
+// handed to a nested shell by sh -c / su -c / eval / env -S / watch
+// (ShellPayloads).
 //
 // It is derived from the mvdan syntax tree — the same tree the normalizer
 // lowers — but it is NOT the normalized AST: it does not unwrap wrappers from
@@ -34,7 +36,7 @@ import (
 // of a Surface field changes — a field added, removed, renamed or given a new
 // meaning — so a consumer can pin to a revision independently of the module
 // version.
-const SurfaceVersion = "parse-surface/v1"
+const SurfaceVersion = "parse-surface/v2"
 
 // maxShellPayloadDepth bounds the recursion into nested shell payloads. Shell
 // text cannot recurse infinitely, but a shared parser must stay robust against
@@ -210,16 +212,56 @@ type RedirectOp struct {
 	Pos Pos `json:"pos"`
 }
 
+// PayloadKind names the runner form that handed a ShellPayload to a nested
+// shell. Only PayloadKindEval runs in the current shell; every other kind runs
+// in a child shell or process.
+type PayloadKind string
+
+const (
+	// PayloadKindShellC is a shell's -c operand (sh, bash, dash, ash, zsh, ksh,
+	// ksh93): a child shell.
+	PayloadKindShellC PayloadKind = "shell-c"
+	// PayloadKindCommandString is a command-string wrapper's
+	// -c/--command/--session-command value (su, runuser, script, flock): a
+	// child shell.
+	PayloadKindCommandString PayloadKind = "command-string"
+	// PayloadKindEval is eval's joined argument list: the same shell.
+	PayloadKindEval PayloadKind = "eval"
+	// PayloadKindEnvS is env's -S/--split-string value plus its trailing
+	// operands: a child shell.
+	PayloadKindEnvS PayloadKind = "env-s"
+	// PayloadKindWatch is watch's operand, handed to sh -c: a child shell.
+	PayloadKindWatch PayloadKind = "watch"
+)
+
+// WrapperSummary is one wrapper consumed by the frontend peel, outermost first
+// in Segment.Wrappers. Name is the wrapper basename, Options mirrors the
+// frontend's recorded option list (option tokens with the literal value word
+// after a value-taking option, "@" for a dynamic value), and Args are the
+// wrapper's fixed positional operands.
+type WrapperSummary struct {
+	Name    string   `json:"name"`
+	Options []string `json:"options,omitempty"`
+	Args    []Field  `json:"args,omitempty"`
+}
+
 // ShellPayload is one piece of shell code handed to a nested shell: the -c
-// operand of a shell or command-string wrapper, or an eval argument list. Text
-// is the code the next shell level will interpret, with the quoting that
-// delivered it already removed (the payload's own quoting is intact). Depth is
-// 0 for a payload of a top-level segment and grows with each nested shell
-// level; Via names the command that carried it (the shell or wrapper binary).
+// operand of a shell or command-string wrapper, an eval argument list, an
+// env -S split string or a watch operand. Text is the code the next shell level
+// will interpret, with the quoting that delivered it already removed (the
+// payload's own quoting is intact). Depth is 0 for a payload of a top-level
+// segment and grows with each nested shell level; Via names the binary of the
+// runner that carried it. Kind names the runner form; SegmentIndex is the index
+// of the emitting segment in Surface.Segments (-1 for a nested payload) and
+// ParentIndex is the index of the containing payload in Surface.Payloads (-1
+// for a top-level payload).
 type ShellPayload struct {
-	Text  string `json:"text"`
-	Via   string `json:"via,omitempty"`
-	Depth int    `json:"depth"`
+	Text         string      `json:"text"`
+	Via          string      `json:"via,omitempty"`
+	Depth        int         `json:"depth"`
+	Kind         PayloadKind `json:"kind"`
+	SegmentIndex int         `json:"segmentIndex"`
+	ParentIndex  int         `json:"parentIndex"`
 }
 
 // Segment is one simple command of the source, with the words the shell hands
@@ -246,10 +288,28 @@ type Segment struct {
 	Fields []Field `json:"fields"`
 	// Redirects are the redirections of the statement that runs the command.
 	Redirects []RedirectOp `json:"redirects,omitempty"`
+	// Scope is the AST-derived grouping path of the segment: non-empty with
+	// Scope[0] == 0, extended by a fresh per-depth group number for each
+	// enclosing subshell, command substitution or process substitution.
+	Scope []int `json:"scope"`
+	// Args are the post-peel argument fields following the effective command
+	// word: wrapper options, fixed positional operands, assignments and the
+	// command word itself are removed, while the command's own flags and
+	// operands remain.
+	Args []Field `json:"args"`
+	// Env are the environment assignments bound to the effective command in
+	// peel order: the segment's leading assignments first, then the assignments
+	// supplied by peeled wrappers.
+	Env []Field `json:"env"`
+	// Wrappers summarises the wrapper chain the peel consumed, outermost first.
+	Wrappers []WrapperSummary `json:"wrappers,omitempty"`
+	// Payloads are the indices into Surface.Payloads of the direct payloads
+	// this segment handed to a nested shell, in emission order.
+	Payloads []int `json:"payloads,omitempty"`
 
-	// payloadTexts are the direct nested-shell payload strings of this
-	// command, surfaced flat (with depth) as Surface.Payloads.
-	payloadTexts []string
+	// payload is the segment's direct nested-shell payload, surfaced flat (with
+	// depth, kind and association) as Surface.Payloads. At most one is emitted.
+	payload *payloadSpec
 }
 
 // Surface is the stable, quote-provenanced parse view of one shell source.
@@ -296,7 +356,7 @@ func (s *Surface) Encode() ([]byte, error) {
 func ParseSurface(v Variant, name, src string) *Surface {
 	s := parseSurface(v, name, src)
 	if !s.Top {
-		s.Payloads = collectShellPayloads(v, s.Segments, 0)
+		attachPayloads(v, s)
 	}
 	return s
 }
@@ -332,7 +392,7 @@ func parseSurface(v Variant, name, src string) (s *Surface) {
 		return topSurface(v, name, p, err.Error())
 	}
 
-	b := &surfaceBuilder{src: src}
+	b := &surfaceBuilder{src: src, scope: []int{0}}
 	b.stmts(file.Stmts)
 	segs := b.segs
 	if segs == nil {
@@ -364,31 +424,49 @@ func topSurface(v Variant, name string, errPos Pos, reason string) *Surface {
 	return s
 }
 
-// collectShellPayloads returns the direct payloads of segs at depth, followed
-// by the payloads of each payload's own segments at depth+1, bounded by
-// maxShellPayloadDepth.
-func collectShellPayloads(v Variant, segs []Segment, depth int) []ShellPayload {
-	if depth > maxShellPayloadDepth {
-		return nil
-	}
+// attachPayloads flattens each segment's direct payload into Surface.Payloads
+// (outermost first in source order, each followed by its nested descendants in
+// pre-order, bounded by maxShellPayloadDepth) and records the association
+// indices: a top-level payload carries SegmentIndex of its emitting segment and
+// ParentIndex -1, a nested payload carries ParentIndex of its containing
+// payload and SegmentIndex -1.
+func attachPayloads(v Variant, s *Surface) {
 	var out []ShellPayload
-	for _, seg := range segs {
-		via := seg.Binary
-		if via == "" {
-			via = seg.Name
+	var collect func(segs []Segment, depth, parent int, top bool)
+	collect = func(segs []Segment, depth, parent int, top bool) {
+		if depth > maxShellPayloadDepth {
+			return
 		}
-		for _, text := range seg.payloadTexts {
-			out = append(out, ShellPayload{Text: text, Via: via, Depth: depth})
-			if depth >= maxShellPayloadDepth {
+		for i := range segs {
+			spec := segs[i].payload
+			if spec == nil {
 				continue
 			}
-			sub := parseSurface(v, "payload", text)
+			idx := len(out)
+			sp := ShellPayload{
+				Text:         spec.text,
+				Via:          spec.via,
+				Depth:        depth,
+				Kind:         spec.kind,
+				SegmentIndex: -1,
+				ParentIndex:  parent,
+			}
+			if top && parent < 0 {
+				sp.SegmentIndex = i
+				segs[i].Payloads = append(segs[i].Payloads, idx)
+			}
+			out = append(out, sp)
+			if depth >= maxShellPayloadDepth || spec.text == "" {
+				continue
+			}
+			sub := parseSurface(v, "payload", spec.text)
 			if !sub.Top {
-				out = append(out, collectShellPayloads(v, sub.Segments, depth+1)...)
+				collect(sub.Segments, depth+1, idx, false)
 			}
 		}
 	}
-	return out
+	collect(s.Segments, 0, -1, true)
+	s.Payloads = out
 }
 
 // ===========================================================================
@@ -396,8 +474,36 @@ func collectShellPayloads(v Variant, segs []Segment, depth int) []ShellPayload {
 // ===========================================================================
 
 type surfaceBuilder struct {
-	src  string
-	segs []Segment
+	src       string
+	segs      []Segment
+	scope     []int
+	nextGroup []int
+}
+
+// pushScope opens a grouping frame (subshell, command substitution or process
+// substitution). A fresh group number is minted from a monotonic per-depth
+// counter starting at 1 and never reused, so sibling groupings get distinct
+// paths.
+func (b *surfaceBuilder) pushScope() {
+	depth := len(b.scope)
+	for len(b.nextGroup) <= depth {
+		b.nextGroup = append(b.nextGroup, 0)
+	}
+	b.nextGroup[depth]++
+	b.scope = append(b.scope, b.nextGroup[depth])
+}
+
+func (b *surfaceBuilder) popScope() {
+	if len(b.scope) > 1 {
+		b.scope = b.scope[:len(b.scope)-1]
+	}
+}
+
+// currentScope returns a copy of the current grouping path.
+func (b *surfaceBuilder) currentScope() []int {
+	out := make([]int, len(b.scope))
+	copy(out, b.scope)
+	return out
 }
 
 func (b *surfaceBuilder) stmts(ss []*syntax.Stmt) {
@@ -431,7 +537,9 @@ func (b *surfaceBuilder) stmt(s *syntax.Stmt) {
 	case *syntax.Block:
 		b.stmts(c.Stmts)
 	case *syntax.Subshell:
+		b.pushScope()
 		b.stmts(c.Stmts)
+		b.popScope()
 	case *syntax.IfClause:
 		b.ifClause(c)
 	case *syntax.WhileClause:
@@ -523,15 +631,18 @@ func (b *surfaceBuilder) call(c *syntax.CallExpr, redirs []*syntax.Redirect) {
 		fields = append(fields, fieldOf(b.src, w))
 	}
 
+	wrappers, wEnv, effArgs, idx := newNormalizer(b.src).unwrap(c.Args)
 	seg := Segment{
-		Fields:       fields,
-		Redirects:    b.redirects(redirs),
-		payloadTexts: b.payloadTexts(c.Args),
+		Fields:    fields,
+		Redirects: b.redirects(redirs),
+		Scope:     b.currentScope(),
 	}
+	seg.Args, seg.Env, seg.Wrappers = b.peelView(c.Assigns, wEnv, wrappers, effArgs, idx)
+	seg.Name, seg.Binary = b.peeledName(effArgs, idx)
+	seg.payload = b.payloadSpecFor(effArgs, wrappers, idx)
 	if len(c.Args) > 0 {
 		seg.Invoked = analyzeWord(b.src, c.Args[0]).text
 	}
-	seg.Name, seg.Binary = b.peeledName(c.Args)
 	var start, end syntax.Pos
 	if len(c.Assigns) > 0 {
 		start = c.Assigns[0].Pos()
@@ -562,6 +673,7 @@ func (b *surfaceBuilder) call(c *syntax.CallExpr, redirs []*syntax.Redirect) {
 
 func (b *surfaceBuilder) decl(c *syntax.DeclClause, redirs []*syntax.Redirect) {
 	fields := make([]Field, 0, 1+len(c.Args))
+	args := make([]Field, 0, len(c.Args))
 	name := ""
 	if c.Variant != nil {
 		name = c.Variant.Value
@@ -573,11 +685,16 @@ func (b *surfaceBuilder) decl(c *syntax.DeclClause, redirs []*syntax.Redirect) {
 		})
 	}
 	for _, a := range c.Args {
-		fields = append(fields, b.assignField(a))
+		f := b.assignField(a)
+		fields = append(fields, f)
+		args = append(args, f)
 	}
 	seg := Segment{
 		Fields:    fields,
 		Redirects: b.redirects(redirs),
+		Scope:     b.currentScope(),
+		Args:      args,
+		Env:       []Field{},
 		Invoked:   name,
 		Name:      name,
 		Binary:    name,
@@ -597,9 +714,13 @@ func (b *surfaceBuilder) scanParts(parts []syntax.WordPart) {
 	for _, p := range parts {
 		switch v := p.(type) {
 		case *syntax.CmdSubst:
+			b.pushScope()
 			b.stmts(v.Stmts)
+			b.popScope()
 		case *syntax.ProcSubst:
+			b.pushScope()
 			b.stmts(v.Stmts)
+			b.popScope()
 		case *syntax.DblQuoted:
 			b.scanParts(v.Parts)
 		case *syntax.ParamExp:
@@ -813,6 +934,9 @@ func (b *surfaceBuilder) redirectOnly(redirs []*syntax.Redirect) {
 	seg := Segment{
 		Fields:    []Field{},
 		Redirects: b.redirects(redirs),
+		Scope:     b.currentScope(),
+		Args:      []Field{},
+		Env:       []Field{},
 	}
 	seg.Pos, seg.End = b.span(syntax.Pos{}, syntax.Pos{}, redirs)
 	seg.Text = strings.TrimSpace(b.slice(seg.Pos, seg.End))
@@ -854,22 +978,87 @@ func (b *surfaceBuilder) slice(lo, hi Pos) string {
 }
 
 // peeledName returns the command name after the frontend's wrapper peel and
-// its basename, when statically known.
-func (b *surfaceBuilder) peeledName(args []*syntax.Word) (string, string) {
-	if len(args) == 0 {
+// its basename, when statically known. idx is the peel's effective-command
+// index; an idx at the end of effArgs means the peel consumed the whole line.
+func (b *surfaceBuilder) peeledName(effArgs []*syntax.Word, idx int) (string, string) {
+	if idx < 0 || idx >= len(effArgs) {
 		return "", ""
-	}
-	effArgs := args
-	idx := 0
-	if _, _, eff, i := newNormalizer(b.src).unwrap(args); i >= 0 && i < len(eff) && len(eff) > 0 {
-		idx = i
-		effArgs = eff
 	}
 	name, ok := staticWord(b.src, effArgs[idx])
 	if !ok {
 		return "", ""
 	}
 	return name, path.Base(name)
+}
+
+// peelView derives the v2 peeled command view from one unwrap result: the
+// post-peel argument fields, the bound environment (leading assignments then
+// wrapper-supplied assignments in peel order) and the wrapper chain summary.
+func (b *surfaceBuilder) peelView(leading []*syntax.Assign, wEnv []*Assign, wrappers []*Wrapper, effArgs []*syntax.Word, idx int) ([]Field, []Field, []WrapperSummary) {
+	args := make([]Field, 0)
+	if idx >= 0 && idx < len(effArgs) {
+		for _, w := range effArgs[idx+1:] {
+			args = append(args, fieldOf(b.src, w))
+		}
+	}
+
+	env := make([]Field, 0, len(leading)+len(wEnv))
+	for _, a := range leading {
+		env = append(env, b.assignField(a))
+	}
+	for _, a := range wEnv {
+		env = append(env, b.wrapperAssignField(a))
+	}
+
+	var summaries []WrapperSummary
+	for _, w := range wrappers {
+		if w == nil {
+			continue
+		}
+		sm := WrapperSummary{Name: w.Name}
+		if len(w.Options) > 0 {
+			sm.Options = append([]string(nil), w.Options...)
+		}
+		if len(w.rawArgs) > 0 {
+			for _, rw := range w.rawArgs {
+				sm.Args = append(sm.Args, fieldOf(b.src, rw))
+			}
+		} else {
+			for _, nw := range w.Args {
+				sm.Args = append(sm.Args, fieldFromNormalizedWord(nw))
+			}
+		}
+		summaries = append(summaries, sm)
+	}
+	return args, env, summaries
+}
+
+// wrapperAssignField returns the Field of a wrapper-introduced environment
+// assignment. The peel records the source word, so the word's quote provenance
+// (including LiteralDollar) is recovered exactly; the Assign fields are a
+// defensive fallback.
+func (b *surfaceBuilder) wrapperAssignField(a *Assign) Field {
+	if a == nil {
+		return Field{Quote: QuoteKindNone}
+	}
+	if a.rawWord != nil {
+		return fieldOf(b.src, a.rawWord)
+	}
+	f := Field{Text: a.Name + "=", Quote: QuoteKindNone, Pos: a.Pos}
+	if a.Value != nil {
+		f.Text += a.Value.Value
+	}
+	return f
+}
+
+// fieldFromNormalizedWord is the defensive fallback for a wrapper positional
+// operand whose raw syntax word is absent (a synthesized brace-alternative
+// word carries no provenance beyond its literal text).
+func fieldFromNormalizedWord(w *Word) Field {
+	if w == nil {
+		return Field{Quote: QuoteKindNone}
+	}
+	return Field{Text: w.Value, Quote: QuoteKindNone, Pos: w.Pos}
 }
 
 // ===========================================================================
@@ -889,45 +1078,68 @@ var shellNames = map[string]bool{
 	"ksh93": true,
 }
 
-// payloadTexts returns the nested-shell payload strings a command hands on: a
-// shell's -c operand, a command-string wrapper's -c/--command value (the
-// wrappers whose payload the bash frontend already models as a command string),
-// or eval's argument list. A payload that is not statically known yields
-// nothing: the surface reports syntax it can bound, never a guess.
-func (b *surfaceBuilder) payloadTexts(args []*syntax.Word) []string {
-	if len(args) == 0 {
-		return nil
-	}
-	wrappers, _, effArgs, idx := newNormalizer(b.src).unwrap(args)
+// payloadSpec is the direct nested-shell payload of one segment: the code the
+// next shell level runs, the binary of the runner that carried it and the
+// runner form. At most one direct payload is emitted per segment.
+type payloadSpec struct {
+	text string
+	via  string
+	kind PayloadKind
+}
+
+// payloadSpec returns the nested-shell payload a command hands on. Wrapper
+// forms win outermost-first: a peeled wrapper's command-string value, a peeled
+// watch's operand, or env's -S split string; then the effective command's own
+// form: a command-string wrapper's -c/--command value, a shell's -c operand,
+// eval's argument list, watch's operand or env's -S split string. A payload
+// that is not statically known yields nil: the surface reports syntax it can
+// bound, never a guess.
+func (b *surfaceBuilder) payloadSpecFor(effArgs []*syntax.Word, wrappers []*Wrapper, idx int) *payloadSpec {
 	for _, w := range wrappers {
+		if w == nil {
+			continue
+		}
 		if text, literal, present := wrapperOptionsCommandString(w.Name, w.Options); present && literal && text != "" {
-			return []string{text}
+			return &payloadSpec{text: text, via: w.Name, kind: PayloadKindCommandString}
+		}
+		switch w.Name {
+		case "env":
+			if spec := b.envSplitPayload(effArgs, w.wordIndex); spec != nil {
+				return spec
+			}
+		case "watch":
+			if spec := b.watchPayload(effArgs, w.wordIndex); spec != nil {
+				return spec
+			}
 		}
 	}
-	if text, ok := b.commandStringPayloadAt(effArgs, 0); ok {
-		return []string{text}
+	if spec := b.commandStringPayloadAt(effArgs, 0); spec != nil {
+		return spec
 	}
 	if idx < 0 || idx >= len(effArgs) {
 		return nil
 	}
-	if text, ok := b.commandStringPayloadAt(effArgs, idx); ok {
-		return []string{text}
+	if spec := b.commandStringPayloadAt(effArgs, idx); spec != nil {
+		return spec
 	}
 	name, ok := staticWord(b.src, effArgs[idx])
 	if !ok {
 		return nil
 	}
 	base := path.Base(name)
-	if shellNames[base] {
+	switch {
+	case shellNames[base]:
 		if text, ok := b.shellDashCPayload(effArgs[idx+1:]); ok {
-			return []string{text}
+			return &payloadSpec{text: text, via: base, kind: PayloadKindShellC}
 		}
-		return nil
-	}
-	if base == "eval" {
+	case base == "eval":
 		if text, ok := b.evalPayload(effArgs[idx+1:]); ok {
-			return []string{text}
+			return &payloadSpec{text: text, via: base, kind: PayloadKindEval}
 		}
+	case base == "env":
+		return b.envSplitPayload(effArgs, idx)
+	case base == "watch":
+		return b.watchPayload(effArgs, idx)
 	}
 	return nil
 }
@@ -938,18 +1150,18 @@ func (b *surfaceBuilder) payloadTexts(args []*syntax.Word) []string {
 // not one of the wrapper's fixed positional words (su's user, script's file,
 // flock's file) ends the scan, so an inner command's options (`su postgres psql
 // -c …`) are never mistaken for the wrapper's.
-func (b *surfaceBuilder) commandStringPayloadAt(args []*syntax.Word, start int) (string, bool) {
+func (b *surfaceBuilder) commandStringPayloadAt(args []*syntax.Word, start int) *payloadSpec {
 	if start < 0 || start >= len(args) {
-		return "", false
+		return nil
 	}
 	name, ok := staticWord(b.src, args[start])
 	if !ok {
-		return "", false
+		return nil
 	}
 	base := path.Base(name)
 	opts := wrapperCommandStringOpts[base]
 	if opts == nil {
-		return "", false
+		return nil
 	}
 	var (
 		valueOpts   map[string]bool
@@ -965,12 +1177,12 @@ func (b *surfaceBuilder) commandStringPayloadAt(args []*syntax.Word, start int) 
 	for i := start + 1; i < len(args); i++ {
 		v, ok := staticWord(b.src, args[i])
 		if !ok {
-			return "", false
+			return nil
 		}
 		if v == "--" {
 			// The wrapper's option prefix ends at `--`; an option after it
 			// belongs to the positional command, not the wrapper.
-			return "", false
+			return nil
 		}
 		if v == "-" {
 			// su's login flag (a bare dash) is not a positional operand.
@@ -981,16 +1193,16 @@ func (b *surfaceBuilder) commandStringPayloadAt(args []*syntax.Word, start int) 
 				fixedLeft--
 				continue
 			}
-			return "", false
+			return nil
 		}
 		spec, val, _ := splitOptionWord(v)
 		if spec != v {
 			// Attached option value (`--command=id`, `-cid`, `--shell=/bin/sh`).
 			if opts[spec] {
 				if val == "" {
-					return "", false
+					return nil
 				}
-				return val, true
+				return &payloadSpec{text: val, via: base, kind: PayloadKindCommandString}
 			}
 			if fixedUnless[spec] {
 				fixedSupplied = true
@@ -999,9 +1211,13 @@ func (b *surfaceBuilder) commandStringPayloadAt(args []*syntax.Word, start int) 
 		}
 		if opts[v] {
 			if i+1 >= len(args) {
-				return "", false
+				return nil
 			}
-			return staticWord(b.src, args[i+1])
+			text, ok := staticWord(b.src, args[i+1])
+			if !ok {
+				return nil
+			}
+			return &payloadSpec{text: text, via: base, kind: PayloadKindCommandString}
 		}
 		// A non-payload option: skip its value when it takes one.
 		optName, optAttached := v, false
@@ -1019,7 +1235,7 @@ func (b *surfaceBuilder) commandStringPayloadAt(args []*syntax.Word, start int) 
 			i++
 		}
 	}
-	return "", false
+	return nil
 }
 
 // shellDashCPayload extracts a shell's -c operand from its option words,
@@ -1092,6 +1308,169 @@ func (b *surfaceBuilder) evalPayload(args []*syntax.Word) (string, bool) {
 		parts = append(parts, v)
 	}
 	return strings.Join(parts, " "), true
+}
+
+// envSplitPayload extracts env's -S/--split-string payload. It scans env's own
+// option prefix starting after the env word at words[envIdx]: value-taking
+// options consume their value, short-option clusters decompose left-to-right,
+// and the scan ends at `--`, a lone `-`, or the first operand (including a
+// NAME=VALUE assignment), so a -S after that operand belongs to the wrapped
+// command. The payload text is the split string's performed text followed by
+// each trailing operand re-quoted as one POSIX single-quoted word; any empty or
+// dynamic contributing word yields no payload.
+func (b *surfaceBuilder) envSplitPayload(words []*syntax.Word, envIdx int) *payloadSpec {
+	if envIdx < 0 || envIdx >= len(words) {
+		return nil
+	}
+	i := envIdx + 1
+	for i < len(words) {
+		v, ok := staticWord(b.src, words[i])
+		if !ok {
+			return nil
+		}
+		if v == "--" || v == "-" || v == "" || !strings.HasPrefix(v, "-") {
+			return nil
+		}
+		if strings.HasPrefix(v, "--") {
+			name, val, attached := v, "", false
+			if k := strings.IndexByte(v, '='); k > 0 {
+				name, val, attached = v[:k], v[k+1:], true
+			}
+			switch name {
+			case "--split-string":
+				if attached {
+					return b.finishEnvSplit(words, i+1, val)
+				}
+				if i+1 >= len(words) {
+					return nil
+				}
+				sv, ok := staticWord(b.src, words[i+1])
+				if !ok {
+					return nil
+				}
+				return b.finishEnvSplit(words, i+2, sv)
+			case "--unset", "--chdir", "--argv0", "--env0-from":
+				if attached {
+					i++
+				} else {
+					i += 2
+				}
+			default:
+				i++
+			}
+			continue
+		}
+		body := v[1:]
+		consumedNext := false
+		for k := 0; k < len(body); k++ {
+			switch body[k] {
+			case 'S':
+				rest := body[k+1:]
+				if rest != "" {
+					return b.finishEnvSplit(words, i+1, rest)
+				}
+				if i+1 >= len(words) {
+					return nil
+				}
+				sv, ok := staticWord(b.src, words[i+1])
+				if !ok {
+					return nil
+				}
+				return b.finishEnvSplit(words, i+2, sv)
+			case 'u', 'C', 'P', 'a':
+				if body[k+1:] == "" {
+					consumedNext = true
+				}
+				k = len(body)
+			}
+		}
+		if consumedNext {
+			i += 2
+		} else {
+			i++
+		}
+	}
+	return nil
+}
+
+// finishEnvSplit builds the env-s payload text from the split string value and
+// the remaining operand words re-quoted as POSIX single-quoted words. The
+// split string may itself be empty (no payload); every trailing operand must be
+// static.
+func (b *surfaceBuilder) finishEnvSplit(words []*syntax.Word, trailingStart int, split string) *payloadSpec {
+	if split == "" {
+		return nil
+	}
+	var sb strings.Builder
+	sb.WriteString(split)
+	for i := trailingStart; i < len(words); i++ {
+		v, ok := staticWord(b.src, words[i])
+		if !ok {
+			return nil
+		}
+		sb.WriteByte(' ')
+		sb.WriteString(shellSingleQuote(v))
+	}
+	return &payloadSpec{text: sb.String(), via: "env", kind: PayloadKindEnvS}
+}
+
+// shellSingleQuote writes s as one POSIX single-quoted word (interior
+// apostrophes written as '\”).
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// watchPayload extracts watch's operand payload. It skips watch's own option
+// prefix using the frontend's watch wrapper spec (-n/--interval take the next
+// word as their value, attached --interval=… stays in the same word, every
+// other -prefixed word is a flag, -- ends the option run), then joins the
+// remaining operand words with single spaces using their performed text. All
+// operand words must be static; a blank operand yields no payload.
+func (b *surfaceBuilder) watchPayload(words []*syntax.Word, watchIdx int) *payloadSpec {
+	if watchIdx < 0 || watchIdx >= len(words) {
+		return nil
+	}
+	i := watchIdx + 1
+	for i < len(words) {
+		v, ok := staticWord(b.src, words[i])
+		if !ok {
+			return nil
+		}
+		if v == "--" || v == "-" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(v, "-") {
+			break
+		}
+		switch {
+		case v == "-n" || v == "--interval":
+			i += 2
+		default:
+			// A longer short token such as -n5 and attached --interval=… are
+			// single flag words, matching the frontend peel and watch(1).
+			i++
+		}
+	}
+	if i > len(words) {
+		i = len(words)
+	}
+	if i >= len(words) {
+		return nil
+	}
+	parts := make([]string, 0, len(words)-i)
+	for _, w := range words[i:] {
+		v, ok := staticWord(b.src, w)
+		if !ok {
+			return nil
+		}
+		parts = append(parts, v)
+	}
+	text := strings.Join(parts, " ")
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	return &payloadSpec{text: text, via: "watch", kind: PayloadKindWatch}
 }
 
 // splitOptionWord splits an option word into its spec and an attached value,

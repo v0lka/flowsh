@@ -78,7 +78,8 @@ specs/
     ├── 0019-determinism-gate-parse-budget-trip.md
     ├── 0020-javascript-filesystem-models.md
     ├── 0021-public-parse-surface.md
-    └── 0022-parse-budget-trip-tolerant-tests.md
+    ├── 0022-parse-budget-trip-tolerant-tests.md
+    └── 0023-parse-surface-v2-peeled-scope-payloads.md
 ```
 
 Specs are organized by domain, never by this layout. The mapping of a domain to the source packages it documents is:

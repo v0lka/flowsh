@@ -20,6 +20,6 @@ func ExampleParse() {
 		fmt.Println(r.Op, r.Target)
 	}
 	// Output:
-	// parse-surface/v1 echo double
+	// parse-surface/v2 echo double
 	// > notes.txt
 }

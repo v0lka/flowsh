@@ -422,12 +422,473 @@ func TestSurfacePayloads(t *testing.T) {
 }
 
 func TestSurfacePayloadsAreBounded(t *testing.T) {
-	for _, src := range []string{`bash -c "$X"`, `eval 'echo' "$X"`, `bash -c`} {
+	for _, src := range []string{`bash -c "$X"`, `eval 'echo' "$X"`, `bash -c`, `env -S "$X"`, `env -S 'sh' "$X"`, `env -S ''`, `env -S`, `watch "$X"`, `watch -n 5 "$X"`, `watch -n`} {
 		s := surfaceOK(t, Bash, src)
 		if len(s.Payloads) != 0 {
 			t.Errorf("%q: unbounded payload surfaced: %+v", src, s.Payloads)
 		}
 	}
+}
+
+func TestSurfaceV2Scope(t *testing.T) {
+	cases := []struct {
+		src  string
+		want [][]int
+	}{
+		{`true; echo hi`, [][]int{{0}, {0}}},
+		{`(x=1); (x=2)`, [][]int{{0, 1}, {0, 2}}},
+		{`echo $(cmd)`, [][]int{{0}, {0, 1}}},
+		{`(echo $(cmd))`, [][]int{{0, 1}, {0, 1, 1}}},
+		{`{ echo a; }`, [][]int{{0}}},
+		{`echo <(ls)`, [][]int{{0}, {0, 1}}},
+		{"echo `cmd`", [][]int{{0}, {0, 1}}},
+		{`echo $(a) $(b)`, [][]int{{0}, {0, 1}, {0, 2}}},
+		{`(echo a); echo b; (echo c)`, [][]int{{0, 1}, {0}, {0, 2}}},
+		{`echo $(( (1+2) ))`, [][]int{{0}}},
+		{`case x in a) echo b;; esac`, [][]int{{0}}},
+		{`( echo hi ) > out`, [][]int{{0, 1}, {0}}},
+		{"cat <<EOF\n$(cmd_h)\nEOF\n", [][]int{{0}, {0, 1}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.src, func(t *testing.T) {
+			s := surfaceOK(t, Bash, tc.src)
+			var got [][]int
+			for _, seg := range s.Segments {
+				got = append(got, seg.Scope)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("scope paths: got %v want %v", got, tc.want)
+			}
+			for i := range got {
+				if len(got[i]) != len(tc.want[i]) {
+					t.Fatalf("scope[%d]: got %v want %v", i, got[i], tc.want[i])
+				}
+				for j := range got[i] {
+					if got[i][j] != tc.want[i][j] {
+						t.Fatalf("scope[%d]: got %v want %v", i, got[i], tc.want[i])
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSurfaceV2PeeledView(t *testing.T) {
+	t.Run("leading assigns and wrapped env", func(t *testing.T) {
+		s := surfaceOK(t, Bash, `FOO=1 sudo env BAR=2 bash -c 'rm -rf /x'`)
+		if len(s.Segments) != 1 {
+			t.Fatalf("segments: %+v", s.Segments)
+		}
+		seg := s.Segments[0]
+		if seg.Invoked != "sudo" || seg.Name != "bash" || seg.Binary != "bash" {
+			t.Fatalf("peel: %+v", seg)
+		}
+		if got := fieldTexts(seg.Args); strings.Join(got, "|") != "-c|rm -rf /x" {
+			t.Errorf("args: %q", got)
+		}
+		if got := fieldTexts(seg.Env); strings.Join(got, "|") != "FOO=1|BAR=2" {
+			t.Errorf("env: %q", got)
+		}
+		if len(seg.Env) != 2 || seg.Env[0].Text != "FOO=1" || seg.Env[1].Text != "BAR=2" {
+			t.Errorf("env fields: %+v", seg.Env)
+		}
+		if len(seg.Wrappers) != 2 || seg.Wrappers[0].Name != "sudo" || seg.Wrappers[1].Name != "env" {
+			t.Errorf("wrappers: %+v", seg.Wrappers)
+		}
+		if len(seg.Wrappers[0].Options) != 0 || len(seg.Wrappers[1].Options) != 0 {
+			t.Errorf("wrapper options: %+v", seg.Wrappers)
+		}
+		if len(seg.Payloads) != 1 || seg.Payloads[0] != 0 {
+			t.Errorf("segment payloads: %v", seg.Payloads)
+		}
+		p := s.Payloads[0]
+		if p.Kind != PayloadKindShellC || p.Via != "bash" || p.SegmentIndex != 0 || p.ParentIndex != -1 {
+			t.Errorf("payload association: %+v", p)
+		}
+	})
+
+	t.Run("wrapper options and fixed args", func(t *testing.T) {
+		s := surfaceOK(t, Bash, `sudo -u root timeout 5 xargs -0 command rm -f /x`)
+		seg := s.Segments[0]
+		if seg.Name != "rm" || seg.Binary != "rm" {
+			t.Fatalf("name: %+v", seg)
+		}
+		if got := fieldTexts(seg.Args); strings.Join(got, "|") != "-f|/x" {
+			t.Errorf("args: %q", got)
+		}
+		if len(seg.Wrappers) != 4 {
+			t.Fatalf("wrappers: %+v", seg.Wrappers)
+		}
+		if seg.Wrappers[0].Name != "sudo" || strings.Join(seg.Wrappers[0].Options, "|") != "-u|root" {
+			t.Errorf("sudo wrapper: %+v", seg.Wrappers[0])
+		}
+		if seg.Wrappers[1].Name != "timeout" || len(seg.Wrappers[1].Args) != 1 || seg.Wrappers[1].Args[0].Text != "5" {
+			t.Errorf("timeout wrapper: %+v", seg.Wrappers[1])
+		}
+		if seg.Wrappers[2].Name != "xargs" || strings.Join(seg.Wrappers[2].Options, "|") != "-0" {
+			t.Errorf("xargs wrapper: %+v", seg.Wrappers[2])
+		}
+		if seg.Wrappers[3].Name != "command" {
+			t.Errorf("command wrapper: %+v", seg.Wrappers[3])
+		}
+	})
+
+	t.Run("env literal dollar provenance", func(t *testing.T) {
+		s := surfaceOK(t, Bash, `env FOO='$x' bash -c true`)
+		seg := s.Segments[0]
+		if len(seg.Env) != 1 {
+			t.Fatalf("env: %+v", seg.Env)
+		}
+		e := seg.Env[0]
+		if e.Text != "FOO=$x" || !e.Quoted || !e.LiteralDollar {
+			t.Errorf("env provenance: %+v", e)
+		}
+	})
+
+	t.Run("declaration clause", func(t *testing.T) {
+		s := surfaceOK(t, Bash, `export FOO=1 BAR='$x'`)
+		seg := s.Segments[0]
+		if seg.Name != "export" || seg.Binary != "export" {
+			t.Fatalf("decl: %+v", seg)
+		}
+		if got := fieldTexts(seg.Args); strings.Join(got, "|") != "FOO=1|BAR=$x" {
+			t.Errorf("decl args: %q", got)
+		}
+		if len(seg.Env) != 0 || len(seg.Wrappers) != 0 || len(seg.Scope) != 1 || seg.Scope[0] != 0 {
+			t.Errorf("decl shape: %+v", seg)
+		}
+	})
+
+	t.Run("redirect-only segment", func(t *testing.T) {
+		s := surfaceOK(t, Bash, `> out`)
+		seg := s.Segments[0]
+		if seg.Name != "" || seg.Binary != "" || len(seg.Args) != 0 || len(seg.Env) != 0 || len(seg.Wrappers) != 0 {
+			t.Errorf("redirect-only: %+v", seg)
+		}
+		if len(seg.Scope) != 1 || seg.Scope[0] != 0 {
+			t.Errorf("redirect-only scope: %v", seg.Scope)
+		}
+	})
+
+	t.Run("peel consumed whole line", func(t *testing.T) {
+		s := surfaceOK(t, Bash, `env FOO=1`)
+		seg := s.Segments[0]
+		if seg.Name != "" || seg.Binary != "" || len(seg.Args) != 0 {
+			t.Errorf("consumed peel: %+v", seg)
+		}
+		if got := fieldTexts(seg.Env); strings.Join(got, "|") != "FOO=1" {
+			t.Errorf("consumed env: %q", got)
+		}
+	})
+
+	t.Run("brace alternative heads", func(t *testing.T) {
+		s := surfaceOK(t, Bash, `{sudo,nice} rm -rf /tmp/x`)
+		seg := s.Segments[0]
+		if seg.Name != "rm" || seg.Binary != "rm" {
+			t.Fatalf("brace peel: %+v", seg)
+		}
+		if got := fieldTexts(seg.Args); strings.Join(got, "|") != "-rf|/tmp/x" {
+			t.Errorf("brace args: %q", got)
+		}
+		if len(seg.Wrappers) != 2 || seg.Wrappers[0].Name != "sudo" || seg.Wrappers[1].Name != "nice" {
+			t.Errorf("brace wrappers: %+v", seg.Wrappers)
+		}
+
+		s = surfaceOK(t, Bash, `{timeout,} 5 rm -rf /x`)
+		seg = s.Segments[0]
+		if seg.Name != "rm" || len(seg.Wrappers) != 1 || seg.Wrappers[0].Name != "timeout" {
+			t.Fatalf("brace timeout peel: %+v", seg)
+		}
+		if len(seg.Wrappers[0].Args) != 1 || seg.Wrappers[0].Args[0].Text != "5" {
+			t.Errorf("brace timeout args: %+v", seg.Wrappers[0].Args)
+		}
+		if got := fieldTexts(seg.Args); strings.Join(got, "|") != "-rf|/x" {
+			t.Errorf("brace timeout command args: %q", got)
+		}
+	})
+}
+
+func TestSurfaceV2PayloadKindsAndAssociation(t *testing.T) {
+	type wantPayload struct {
+		text   string
+		via    string
+		depth  int
+		kind   PayloadKind
+		segIdx int
+		parent int
+	}
+	cases := []struct {
+		name string
+		src  string
+		want []wantPayload
+	}{
+		{
+			"shell -c", `sh -c 'echo hi'`,
+			[]wantPayload{{"echo hi", "sh", 0, PayloadKindShellC, 0, -1}},
+		},
+		{
+			"wrapped shell -c", `sudo bash -c 'ls'`,
+			[]wantPayload{{"ls", "bash", 0, PayloadKindShellC, 0, -1}},
+		},
+		{
+			"command string wrapper", `su root -c 'id'`,
+			[]wantPayload{{"id", "su", 0, PayloadKindCommandString, 0, -1}},
+		},
+		{
+			"flock command string", `flock -c 'echo locked' /tmp/l`,
+			[]wantPayload{{"echo locked", "flock", 0, PayloadKindCommandString, 0, -1}},
+		},
+		{
+			"eval", `eval 'echo a' 'echo b'`,
+			[]wantPayload{{"echo a echo b", "eval", 0, PayloadKindEval, 0, -1}},
+		},
+		{
+			"env -S trailing operands", `env -S 'sqlite3' t.db 'DROP TABLE y'`,
+			[]wantPayload{{"sqlite3 't.db' 'DROP TABLE y'", "env", 0, PayloadKindEnvS, 0, -1}},
+		},
+		{
+			"env --split-string attached", `env --split-string='sh' -c 'npm install x'`,
+			[]wantPayload{
+				{"sh '-c' 'npm install x'", "env", 0, PayloadKindEnvS, 0, -1},
+				{"npm install x", "sh", 1, PayloadKindShellC, -1, 0},
+			},
+		},
+		{
+			"env short cluster", `env -iS 'sh' -c 'echo hi'`,
+			[]wantPayload{
+				{"sh '-c' 'echo hi'", "env", 0, PayloadKindEnvS, 0, -1},
+				{"echo hi", "sh", 1, PayloadKindShellC, -1, 0},
+			},
+		},
+		{
+			"env attached short value", `env -Scmd`,
+			[]wantPayload{{"cmd", "env", 0, PayloadKindEnvS, 0, -1}},
+		},
+		{
+			"env option value before -S", `env -u FOO -S sh x`,
+			[]wantPayload{{"sh 'x'", "env", 0, PayloadKindEnvS, 0, -1}},
+		},
+		{
+			"env long option value before -S", `env --env0-from X -P Y -S sh x`,
+			[]wantPayload{{"sh 'x'", "env", 0, PayloadKindEnvS, 0, -1}},
+		},
+		{
+			"env extra options stop at split string", `env -i -S 'sh' -c 'npm install x'`,
+			[]wantPayload{
+				{"sh '-c' 'npm install x'", "env", 0, PayloadKindEnvS, 0, -1},
+				{"npm install x", "sh", 1, PayloadKindShellC, -1, 0},
+			},
+		},
+		{
+			"env trailing quote escaping", `env -S 'sh' "a'b"`,
+			[]wantPayload{{`sh 'a'\''b'`, "env", 0, PayloadKindEnvS, 0, -1}},
+		},
+		{
+			"watch operand", `watch -n 5 'echo hi'`,
+			[]wantPayload{{"echo hi", "watch", 0, PayloadKindWatch, 0, -1}},
+		},
+		{
+			"watch long attached interval", `watch --interval=5 ls -la`,
+			[]wantPayload{{"ls -la", "watch", 0, PayloadKindWatch, 0, -1}},
+		},
+		{
+			"watch short attached token is a flag", `watch -n5 rm -rf /x`,
+			[]wantPayload{{"rm -rf /x", "watch", 0, PayloadKindWatch, 0, -1}},
+		},
+		{
+			"watch dash terminator", `watch -- ls`,
+			[]wantPayload{{"ls", "watch", 0, PayloadKindWatch, 0, -1}},
+		},
+		{
+			"watch quoted operands joined", `watch 'echo' 'a b'`,
+			[]wantPayload{{"echo a b", "watch", 0, PayloadKindWatch, 0, -1}},
+		},
+		{
+			"wrapped watch", `sudo watch -n 1 'id'`,
+			[]wantPayload{{"id", "watch", 0, PayloadKindWatch, 0, -1}},
+		},
+		{
+			"brace alternative env -S", `{env,} -S 'sqlite3' t.db 'DROP TABLE y'`,
+			[]wantPayload{{"sqlite3 't.db' 'DROP TABLE y'", "env", 0, PayloadKindEnvS, 0, -1}},
+		},
+		{
+			"nested shell payloads", `bash -c 'sh -c "echo deep"'`,
+			[]wantPayload{
+				{`sh -c "echo deep"`, "bash", 0, PayloadKindShellC, 0, -1},
+				{"echo deep", "sh", 1, PayloadKindShellC, -1, 0},
+			},
+		},
+		{
+			"nested env-s to shell-c", `env -S 'sh' -c 'echo hi'`,
+			[]wantPayload{
+				{"sh '-c' 'echo hi'", "env", 0, PayloadKindEnvS, 0, -1},
+				{"echo hi", "sh", 1, PayloadKindShellC, -1, 0},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := surfaceOK(t, Bash, tc.src)
+			if len(s.Payloads) != len(tc.want) {
+				t.Fatalf("payloads: got %+v want %+v", s.Payloads, tc.want)
+			}
+			for i, w := range tc.want {
+				p := s.Payloads[i]
+				if p.Text != w.text || p.Via != w.via || p.Depth != w.depth ||
+					p.Kind != w.kind || p.SegmentIndex != w.segIdx || p.ParentIndex != w.parent {
+					t.Errorf("payload[%d]: got %+v want %+v", i, p, w)
+				}
+			}
+			checkPayloadAssociation(t, s)
+		})
+	}
+}
+
+func TestSurfaceV2NoEnvSplitPayloadOutsidePrefix(t *testing.T) {
+	for _, src := range []string{
+		`env FOO=1 -S 'sh'`,
+		`env -- -S 'sh'`,
+		`env - -S 'sh'`,
+		`env -S`,
+		`env -S ''`,
+		`env a -S 'sh'`,
+	} {
+		s := surfaceOK(t, Bash, src)
+		if len(s.Payloads) != 0 {
+			t.Errorf("%q: payload surfaced: %+v", src, s.Payloads)
+		}
+	}
+}
+
+func TestSurfaceV2AssociationInvariants(t *testing.T) {
+	sources := []string{
+		`sudo env FOO=1 bash -c 'sh -c "echo deep"'`,
+		`sh -c 'env -S "sh" -c "id"'`,
+		`eval 'bash -c "echo hi"'`,
+		`watch -n 1 'bash -c "ls"'`,
+		`(echo $(date)); echo $(whoami)`,
+		`cat <<EOF
+$(cmd_in_heredoc)
+EOF`,
+	}
+	for _, src := range sources {
+		s := surfaceOK(t, Bash, src)
+		checkPayloadAssociation(t, s)
+		if _, err := s.Encode(); err != nil {
+			t.Errorf("%q: encode: %v", src, err)
+		}
+	}
+}
+
+// checkPayloadAssociation verifies the contract's association invariants:
+// a top-level payload carries SegmentIndex of its emitting segment and
+// ParentIndex -1; a nested payload carries ParentIndex of its container and
+// SegmentIndex -1; and Segment.Payloads lists exactly the segment's direct
+// top-level payloads.
+func checkPayloadAssociation(t *testing.T, s *Surface) {
+	t.Helper()
+	listed := map[int]map[int]bool{}
+	for si, seg := range s.Segments {
+		for _, pi := range seg.Payloads {
+			if pi < 0 || pi >= len(s.Payloads) {
+				t.Errorf("segment %d payload index out of range: %d", si, pi)
+				continue
+			}
+			p := s.Payloads[pi]
+			if p.SegmentIndex != si || p.ParentIndex != -1 || p.Depth != 0 {
+				t.Errorf("segment %d payload %d not top-level: %+v", si, pi, p)
+			}
+			if listed[si] == nil {
+				listed[si] = map[int]bool{}
+			}
+			listed[si][pi] = true
+		}
+	}
+	for pi, p := range s.Payloads {
+		if p.ParentIndex == -1 {
+			if p.SegmentIndex < 0 || p.SegmentIndex >= len(s.Segments) {
+				t.Errorf("payload %d: top-level SegmentIndex out of range: %+v", pi, p)
+				continue
+			}
+			if !listed[p.SegmentIndex][pi] {
+				t.Errorf("payload %d: top-level not listed by segment %d", pi, p.SegmentIndex)
+			}
+			if p.Depth != 0 {
+				t.Errorf("payload %d: top-level Depth=%d", pi, p.Depth)
+			}
+			continue
+		}
+		if p.SegmentIndex != -1 {
+			t.Errorf("payload %d: nested payload has SegmentIndex=%d", pi, p.SegmentIndex)
+		}
+		if p.ParentIndex < 0 || p.ParentIndex >= len(s.Payloads) {
+			t.Errorf("payload %d: ParentIndex out of range: %+v", pi, p)
+			continue
+		}
+		if got, want := p.Depth, s.Payloads[p.ParentIndex].Depth+1; got != want {
+			t.Errorf("payload %d: Depth=%d want parent depth+1=%d", pi, got, want)
+		}
+	}
+}
+
+func TestSurfaceV2AdversarialNoPanic(t *testing.T) {
+	inputs := []string{
+		`env -S`,
+		`env -S "$(x)"`,
+		`env -SVALUE`,
+		`env -u`,
+		`env -uS`,
+		`env --split-string=`,
+		`env --split-string='a b'`,
+		`env --env0-from X -S 'sh' -c x`,
+		`watch -n`,
+		`watch -n5`,
+		`watch --interval`,
+		`watch --interval=`,
+		`watch ''`,
+		`watch ' '`,
+		`watch -n 5`,
+		`watch "$(x)"`,
+		`sudo env FOO=1`,
+		`{env,nice} -S 'sh' -c 'echo hi'`,
+		`bash -c 'bash -c "bash -c \"bash -c \\\"bash -c \\\\\\\\\\\\\\\"x\\\\\\\\\\\\\\\"\\\"\\\""'`,
+		`echo $(`,
+		`((((`,
+	}
+	for _, src := range inputs {
+		for _, v := range []Variant{Bash, POSIX} {
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Errorf("%s %q: panicked: %v", v, src, r)
+					}
+				}()
+				s := ParseSurface(v, "adv", src)
+				if s == nil {
+					t.Fatalf("%s %q: nil surface", v, src)
+					return
+				}
+				if s.Top {
+					if s.Reason == "" || len(s.Segments) != 0 {
+						t.Errorf("%s %q: bad top surface: %+v", v, src, s)
+					}
+					return
+				}
+				if _, err := s.Encode(); err != nil {
+					t.Errorf("%s %q: encode: %v", v, src, err)
+				}
+				checkPayloadAssociation(t, s)
+			}()
+		}
+	}
+}
+
+func fieldTexts(fs []Field) []string {
+	out := make([]string, len(fs))
+	for i, f := range fs {
+		out[i] = f.Text
+	}
+	return out
 }
 
 func TestSurfaceTop(t *testing.T) {

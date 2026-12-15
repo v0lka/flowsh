@@ -163,8 +163,11 @@ func analyseWith(src string) error {
 quote-provenanced **syntax** view of a shell command line instead of its
 effects. It is the stable surface for a consumer that must inspect the command
 line itself — which words a segment received, whether a word was quoted, which
-redirect operator carried a here-document and what its body was, whether a
-shell invocation hides a `-c` payload — without writing its own shell splitter.
+redirect operator carried a here-document and what its body was, which wrapper
+prefixes were peeled and what arguments/environment the effective command
+received, which subshell or command substitution a segment sits in, and whether
+a shell invocation hides a `-c`/`env -S`/`watch` payload — without writing its
+own shell splitter.
 
 ```go
 func inspect(src string) error {
@@ -176,16 +179,29 @@ func inspect(src string) error {
 		return fmt.Errorf("cannot parse: %s", s.Reason) // degrade to ⊤
 	}
 	for _, seg := range s.Segments {
-		fmt.Printf("%s (invoked %s)\n", seg.Binary, seg.Invoked)
+		fmt.Printf("%s (invoked %s) scope=%v\n", seg.Binary, seg.Invoked, seg.Scope)
 		for _, f := range seg.Fields {
 			fmt.Printf("  field %q quote=%s literalDollar=%v\n", f.Text, f.Quote, f.LiteralDollar)
+		}
+		for _, f := range seg.Args {
+			fmt.Printf("  arg %q quote=%s\n", f.Text, f.Quote)
+		}
+		for _, f := range seg.Env {
+			fmt.Printf("  env %q literalDollar=%v\n", f.Text, f.LiteralDollar)
+		}
+		for _, w := range seg.Wrappers {
+			fmt.Printf("  wrapper %s options=%v\n", w.Name, w.Options)
 		}
 		for _, r := range seg.Redirects {
 			fmt.Printf("  redirect %s%s -> %q body=%q\n", r.Fd, r.Op, r.Target, r.Body)
 		}
+		for _, i := range seg.Payloads {
+			fmt.Printf("  payload[%d] kind=%s\n", i, s.Payloads[i].Kind)
+		}
 	}
 	for _, p := range s.Payloads {
-		fmt.Printf("payload depth=%d via=%s: %s\n", p.Depth, p.Via, p.Text)
+		fmt.Printf("payload kind=%s depth=%d via=%s segment=%d parent=%d: %s\n",
+			p.Kind, p.Depth, p.Via, p.SegmentIndex, p.ParentIndex, p.Text)
 	}
 	return nil
 }
@@ -198,6 +214,19 @@ func inspect(src string) error {
   values, assignment subscripts and array literals, and redirection targets.
   `Text` is the raw source slice; `Name` is the command after the frontend's
   wrapper peel (`sudo rm …` → `rm`), `Binary` its basename.
+- **Peeled command view** gives the effective command after the same frontend
+  wrapper peel the analysis uses: `Args` is the post-peel argument list (words
+  after the effective command word; wrapper options, fixed wrapper operands and
+  assignments removed, the command's own flags and operands kept), `Env` is the
+  bound environment (leading assignments plus wrapper-supplied assignments in
+  peel order), and `Wrappers` summarises the peeled wrapper chain (outermost
+  first: name, recorded options, fixed positional operands). `Args`/`Env` are
+  `Field`s with the same quote provenance as `Fields`; `LiteralDollar` on an
+  `Env` word marks a `$` the shell will not expand.
+- **Scope path** — `seg.Scope` is an AST-derived `[]int` (`scope[0] == 0`, a
+  fresh group number per depth) identifying the subshell / command-substitution
+  / process-substitution grouping the segment lives in; sibling groupings have
+  distinct paths, so assignments inside one do not leak to another.
 - **Fields** carry quote provenance: `Quote` is `none`, `single`, `double`,
   `ansi` or `mixed`, `Quoted` also covers a word quoted only by backslash
   escapes, and `LiteralDollar` marks a `$` the shell does not expand (a
@@ -213,7 +242,15 @@ func inspect(src string) error {
   `ash`, `zsh`, `ksh`, `ksh93`), a command-string wrapper's
   `-c`/`--command`/`--session-command` value scanned only in the wrapper's own
   option prefix (`su`, `runuser`, `script`, `flock` — `su postgres psql -c …`
-  is not a payload), and `eval`'s joined arguments, nested to eight levels.
+  is not a payload), `eval`'s joined arguments, an `env -S`/`--split-string`
+  split string (with trailing operands re-quoted so re-parsing reproduces env's
+  argv), and a `watch` operand (handed to `sh -c`), nested to eight levels.
+  Each payload has a `Kind` (`shell-c`, `command-string`, `eval`, `env-s`,
+  `watch`), a `Via` runner binary, a `Depth`, and association indices
+  (`SegmentIndex`/`ParentIndex`); `seg.Payloads` lists the indices of the
+  direct payloads the segment hands to a nested shell. A consumer derives
+  child-shell vs same-shell from `Kind`: only `eval` runs in the current shell;
+  every other kind runs in a child shell.
 - **`api.QuoteStepper`** is the byte-level quote state machine for text the AST
   does not retain verbatim (comments, heredoc bodies, unparsed fragments).
 
@@ -221,7 +258,7 @@ func inspect(src string) error {
 error wrapping `api.ErrParseUnsupportedLang` for PowerShell or JavaScript. A
 parse failure is not an error: like every frontend it degrades to the top
 element ⊤ (`Surface.Top`, `Surface.Reason`, `Surface.ErrPos`). The surface is
-tagged by `api.SurfaceVersion` (`parse-surface/v1`), independently of the
+tagged by `api.SurfaceVersion` (`parse-surface/v2`), independently of the
 report tags. See the [parse surface contract](../specs/contracts/parse.md).
 
 ## Exported surface
@@ -233,8 +270,8 @@ contract and the bash frontend's parse surface.
 
 | Kind | Symbols |
 | ---- | ------- |
-| Types (aliases) | `Analyzer`, `CallRedirect`, `Canonical`, `CommandCall`, `DestructiveFinding`, `Field`, `JavaScriptContext`, `Lang`, `Options`, `QuoteKind`, `QuoteState`, `QuoteStepper`, `RedirectOp`, `Report`, `Segment`, `ShellPayload`, `Surface`, `Variant` |
-| Constants | `ToolName`, `SchemaVersion`, `ToolVersion`, `SurfaceVersion`, `RootArgument`, `RootStdin`, `LangBash`, `LangPOSIX`, `LangPowerShell`, `LangJavaScript`, `QuoteNone`, `QuoteSingle`, `QuoteDouble`, `QuoteANSIC`, `QuoteKindNone`, `QuoteKindSingle`, `QuoteKindDouble`, `QuoteKindANSI`, `QuoteKindMixed`, `VariantBash`, `VariantPOSIX` |
+| Types (aliases) | `Analyzer`, `CallRedirect`, `Canonical`, `CommandCall`, `DestructiveFinding`, `Field`, `JavaScriptContext`, `Lang`, `Options`, `PayloadKind`, `QuoteKind`, `QuoteState`, `QuoteStepper`, `RedirectOp`, `Report`, `Segment`, `ShellPayload`, `Surface`, `Variant`, `WrapperSummary` |
+| Constants | `ToolName`, `SchemaVersion`, `ToolVersion`, `SurfaceVersion`, `RootArgument`, `RootStdin`, `LangBash`, `LangPOSIX`, `LangPowerShell`, `LangJavaScript`, `QuoteNone`, `QuoteSingle`, `QuoteDouble`, `QuoteANSIC`, `QuoteKindNone`, `QuoteKindSingle`, `QuoteKindDouble`, `QuoteKindANSI`, `QuoteKindMixed`, `PayloadKindShellC`, `PayloadKindCommandString`, `PayloadKindEval`, `PayloadKindEnvS`, `PayloadKindWatch`, `VariantBash`, `VariantPOSIX` |
 | Variables | `Langs`, `ErrParseUnsupportedLang` |
 | Functions | `ParseLang`, `Analyze`, `AnalyzeWith`, `Parse`, `NewAnalyzer`, `Bool` |
 | Methods | `(*Report).Encode`, `(*Report).Validate`, `(*Report).Covered`, `(*Report).HasTop`, `(*Analyzer).Analyze`, `(*Analyzer).AnalyzeWith`, `(*Surface).Encode` |
@@ -269,7 +306,7 @@ the document they tag:
 | -------- | ----- | ---- |
 | `api.SchemaVersion` | `effect-ir/v2` | The shape of the effect IR and the report's effect payload. |
 | `api.ToolVersion` | `flowsh/v3` | The report document as a whole (envelope + CLI fields). |
-| `api.SurfaceVersion` | `parse-surface/v1` | The shell parse-surface document (`Surface`), independently of the report tags. |
+| `api.SurfaceVersion` | `parse-surface/v2` | The shell parse-surface document (`Surface`), independently of the report tags. |
 
 **Pin to a contract revision by checking the document's tag —
 `Report.SchemaVersion`/`Report.ToolVersion` for a report, `Surface.Version`
@@ -279,8 +316,8 @@ renames or removes a field silently.
 
 Because every exported type is an **alias**, an internal change in
 `internal/analysis` is *itself* a change to the public API: the alias gives no
-encapsulation barrier. The contract is held by these two version constants and
-by review rather than by the type system; treat a bump of either tag as the
+encapsulation barrier. The contract is held by these contract constants and
+by review rather than by the type system; treat a bump of any tag as the
 signal that your integration must be re-checked.
 
 ## Applying a policy
@@ -362,6 +399,7 @@ See the [policy specification](../specs/domains/policy.md) for the full contract
 - [ADR-0010: Public embedding API](../specs/decisions/0010-public-embedding-api.md) — why `api/` is a type-alias re-export and how it is versioned.
 - [ADR-0017: Report policy package](../specs/decisions/0017-report-policy-package.md) — the optional public decision layer and its amendment to ADR-0010's sole-public-surface framing.
 - [ADR-0021: Public parse surface](../specs/decisions/0021-public-parse-surface.md) — why `api.Parse` and the surface types exist.
+- [ADR-0023: Parse surface v2](../specs/decisions/0023-parse-surface-v2-peeled-scope-payloads.md) — why v2 adds the peeled command view, scope path, payload kinds/association and `env -S`/`watch` extraction.
 - [Parse surface contract](../specs/contracts/parse.md) — the full parse-surface semantics and breaking-change rules.
 - [Layer Architecture](../specs/architecture/layers.md) — where `api/` sits relative to the facade and the CLI.
 - [Analysis Report](../specs/domains/analysis-report.md) — the facade `api` re-exports.
