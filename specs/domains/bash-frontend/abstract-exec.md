@@ -48,8 +48,8 @@ Each materialised expansion field additionally draws one unit on the step budget
 ```
 execStmts(ss):  for each s { if ctl != none → stop or consume (below); execStmt(s) }
 execStmt(s):    step(); save/restore stdinTaint; apply s.Redirs;
-                if s.Cmd == nil → return;
-                if Background/Coprocess → run in a cloned Σ, status 0; else execCommand(s.Cmd)
+                if s.Cmd == nil → (Background/Coprocess → recordDetachedJob); return;
+                if Background/Coprocess → run in a cloned Σ, emit the detached-job ⊤ CodeExec, status 0; else execCommand(s.Cmd)
 execCommand(c): dispatch on syntax.Command type:
    CallExpr→execCall  BinaryCmd→execBinary  Block→execStmts  Subshell→(cloned Σ)
    IfClause→execIf    WhileClause→execWhile ForClause→execFor CaseClause→execCase

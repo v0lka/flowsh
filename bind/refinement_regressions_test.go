@@ -259,6 +259,30 @@ func TestIssue11SQLiteAttachedSchemaMutationScoping(t *testing.T) {
 	if rrHasKindOn(res, engine.KindFSWrite, "main.db") {
 		t.Errorf("CREATE TEMP TABLE fabricated a main-database write: %s", effectsString(res))
 	}
+	// The built-in schema names are never attached aliases: SQLite rejects the
+	// ATTACH and keeps running the following statements against the opened
+	// database, so the mutation must stay a main-database write.
+	for _, src := range []string{
+		`sqlite3 main.db "ATTACH 'scratch.db' AS main; INSERT INTO main.t VALUES(1)"`,
+		`sqlite3 main.db "ATTACH 'scratch.db' AS main; CREATE TABLE main.t(x)"`,
+		`sqlite3 main.db "ATTACH 'scratch.db' AS temp; INSERT INTO main.t VALUES(1)"`,
+	} {
+		res = bindOne(t, b, src)
+		if !rrHasKindOn(res, engine.KindFSWrite, "main.db") {
+			t.Errorf("%q: reserved-schema ATTACH hid the main-database write: %s", src, effectsString(res))
+		}
+	}
+	// A mutation explicitly targeting TEMP storage never writes the opened
+	// database file, with or without an ATTACH.
+	for _, src := range []string{
+		`sqlite3 main.db "CREATE TABLE temp.t(x)"`,
+		`sqlite3 main.db "INSERT INTO temp.t VALUES(1)"`,
+	} {
+		res = bindOne(t, b, src)
+		if rrHasKindOn(res, engine.KindFSWrite, "main.db") {
+			t.Errorf("%q: TEMP-storage mutation fabricated a main-database write: %s", src, effectsString(res))
+		}
+	}
 }
 
 // Issue 12: sqlite3 dot-command classes, and SQL comments/literals must not

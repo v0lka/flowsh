@@ -1255,6 +1255,7 @@ func TestExecBackgroundJobConservative(t *testing.T) {
 	}{
 		{`echo hi &`, "background job"},
 		{`coproc echo hi`, "coprocess job"},
+		{`> /tmp/x &`, "background job"},
 	} {
 		res := bash.ExecBash(tc.src, r)
 		if !res.Conservative || !hasTopKind(res, engine.KindCodeExec) {

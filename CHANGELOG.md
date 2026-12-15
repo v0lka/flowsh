@@ -11,6 +11,51 @@ the two *frozen* wire-contract tags that the analyser emits — `effect-ir/v2`
 frozen contract is called out in the entry that makes it; the contract tags move
 only on a breaking shape change, not on every module release.
 
+## [v0.10.2] - 2026-12-15
+
+A hardening release for the v0.10.1 analysis fixes: it closes a sqlite3
+main-database write the attached-schema scoping could hide and reports a
+redirection-only background statement as detached.
+
+### Fixed
+
+- **Reserved sqlite3 schema names are never attached aliases.** SQLite rejects
+  `ATTACH ... AS main` / `AS temp` ("database ... is already in use") and keeps
+  executing the remaining statements against the opened database, so a failed
+  ATTACH with one of those names must not scope a later mutation to an attached
+  schema. `sqlite3AttachSchemaSet` skips the built-in names, `main` always
+  counts as the opened database and `temp` as non-main temp storage; the
+  attached-aliased `FSWrite` is not emitted for the failed ATTACH either.
+- **TEMP-schema-qualified mutations are not main-database writes.**
+  `CREATE TABLE temp.t` / `INSERT INTO temp.t` target the temporary database,
+  not the opened file.
+- **Redirection-only background statements are detached.** `> f &` (a
+  background statement with no command) now carries the same detached-job
+  ⊤ `CodeExec` as any other background job (`recordDetachedJob`).
+
+### Changed
+
+- The background/coprocess detached-job signal added in v0.10.1 and the
+  sqlite3 attached-schema scoping are documented in
+  `specs/architecture/conservatism.md` and the bash abstract-exec pseudocode.
+
+## [v0.10.1] - 2026-12-15
+
+A patch release for two behaviour regressions in the v0.10.0 analysis.
+
+### Fixed
+
+- **Background and coprocess jobs stay conservative.** The v0.10.0 shell `-c`
+  payload recursion bounded a detached job whose payload was analysable
+  (`nohup bash -c '...' &`), so the report no longer carried a ⊤. Launching a
+  background or coprocess job now emits an additive ⊤ `CodeExec` with a note
+  naming the construct; the job's own effects are still reported beside it.
+- **sqlite3 mutations scoped to an `ATTACH`ed schema do not fabricate a write
+  to the opened database.** `ATTACH 'scratch.db' AS s; CREATE TABLE s.t ...`
+  only writes the attached file; a mutation the analysis cannot prove targets
+  an attached schema (or TEMP storage) still counts as a main-database write
+  (fail-closed).
+
 ## [v0.10.0] - 2026-12-15
 
 A feature release that adds a public shell parse surface beside the analysis

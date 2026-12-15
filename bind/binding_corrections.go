@@ -2703,19 +2703,29 @@ func sqlite3AttachStatements(sql string) []sqlite3Attach {
 }
 
 // sqlite3AttachTarget extracts the database filename of ATTACH [DATABASE]
-// 'file' AS schema (Issue 11): the attached file is the write target.
+// 'file' AS schema (Issue 11): the attached file is the write target. A
+// statement aliasing a built-in schema name fails in SQLite and never creates
+// the attached file, so it is not a write target.
 func sqlite3AttachTarget(sql string) (Arg, bool) {
 	for _, a := range sqlite3AttachStatements(sql) {
+		if sqlite3ReservedSchema(a.schema) {
+			continue
+		}
 		return a.target, true
 	}
 	return Arg{}, false
 }
 
 // sqlite3AttachSchemaSet returns the lower-cased schema names attached by sql.
+// The built-in schema names `main` and `temp` are never attached aliases —
+// SQLite rejects `ATTACH ... AS main`/`AS temp` ("database ... is already in
+// use") and keeps executing the remaining statements against the opened
+// database — so a failed ATTACH with one of those names must not scope a later
+// mutation to an attached schema (that would hide a real main-database write).
 func sqlite3AttachSchemaSet(sql string) map[string]bool {
 	var set map[string]bool
 	for _, a := range sqlite3AttachStatements(sql) {
-		if a.schema == "" {
+		if a.schema == "" || sqlite3ReservedSchema(a.schema) {
 			continue
 		}
 		if set == nil {
@@ -2724,6 +2734,16 @@ func sqlite3AttachSchemaSet(sql string) map[string]bool {
 		set[a.schema] = true
 	}
 	return set
+}
+
+// sqlite3ReservedSchema reports whether name is one of SQLite's built-in
+// schema names, which an ATTACH cannot alias.
+func sqlite3ReservedSchema(name string) bool {
+	switch strings.ToLower(name) {
+	case "main", "temp":
+		return true
+	}
+	return false
 }
 
 // sqlite3MutationWritesMain reports whether any mutating SQL statement writes
@@ -2774,7 +2794,20 @@ func sqlite3StatementTargetsAttached(stmt string, attached map[string]bool) bool
 		return true
 	}
 	isAttached := func(schema string) bool {
-		return schema != "" && attached[strings.ToLower(schema)]
+		name := strings.ToLower(schema)
+		if name == "" {
+			return false
+		}
+		// `main` always names the opened database; `temp` always names the
+		// temporary database (never the opened file). Neither can be an
+		// ATTACH alias.
+		if name == "main" {
+			return false
+		}
+		if name == "temp" {
+			return true
+		}
+		return attached[name]
 	}
 	if m := sqlite3CreateTableRE.FindStringSubmatch(s); m != nil {
 		if m[2] != "" {
