@@ -1002,6 +1002,21 @@ func (it *interp) execStmts(ss []*syntax.Stmt) {
 	}
 }
 
+// recordDetachedJob records the conservative ⊤ CodeExec for a background or
+// coprocess statement. Launching the job detaches its execution and completion
+// from the analysed command's lifecycle (a job outlives the shell statement
+// that started it), so the report must not claim the command is bounded. The
+// job's own effects are still reported beside this effect; nested background
+// jobs merge with it during normalization.
+func (it *interp) recordDetachedJob(s *syntax.Stmt) {
+	reason, text := "background job runs detached from the command's completion", "&"
+	if s.Coprocess {
+		reason, text = "coprocess job runs detached from the command's completion", "coproc"
+	}
+	detach := it.markTopEffect(reason)
+	it.derive(detach, engine.Atom{Kind: engine.AtomCommand, Text: text, Loc: sourceLoc(fromMvdanPos(s.Pos()), it.prog.File)})
+}
+
 func (it *interp) execStmt(s *syntax.Stmt) {
 	if s == nil {
 		return
@@ -1073,6 +1088,11 @@ func (it *interp) execStmt(s *syntax.Stmt) {
 	}
 	it.cmdRedirs = it.stmtRedirs
 	if s.Cmd == nil {
+		// A redirection-only statement can still be backgrounded (`> f &`): the
+		// job is detached even though it invokes no command.
+		if s.Background || s.Coprocess {
+			it.recordDetachedJob(s)
+		}
 		return
 	}
 	if s.Background || s.Coprocess {
@@ -1088,6 +1108,7 @@ func (it *interp) execStmt(s *syntax.Stmt) {
 		it.scopeDepth++
 		it.pushLocalScope()
 		it.execCommand(s.Cmd)
+		it.recordDetachedJob(s)
 		it.popLocalScope()
 		it.scopeDepth--
 		it.state = saved
@@ -1182,6 +1203,10 @@ func (it *interp) execCommand(c syntax.Command) {
 			coproc = v
 		}
 		it.recordCoproc(coproc, effStart)
+		// A coprocess runs detached from the analysed command's lifecycle; keep
+		// the report conservative with a ⊤ CodeExec beside the body's effects.
+		coprocDetach := it.markTopEffect("coprocess job runs detached from the command's completion")
+		it.derive(coprocDetach, engine.Atom{Kind: engine.AtomCommand, Text: "coproc", Loc: sourceLoc(fromMvdanPos(c.Pos()), it.prog.File)})
 		it.state = saved
 		it.ctl = savedCtl
 		it.scopeDepth--
