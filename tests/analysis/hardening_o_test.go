@@ -182,7 +182,7 @@ func TestRemovedBuiltinAliasIsTop(t *testing.T) {
 		// Several enumerating stages: the record is joined, never narrowed.
 		`Get-ChildItem Alias: | Get-ChildItem Alias:cat | Remove-Item; cat ` + target,
 	} {
-		rep := a.Analyze(analysis.LangPowerShell, src)
+		rep := analyzePS(t, a, src)
 		mustTop(t, rep, src)
 		if hasKind(rep, engine.KindFSRead) {
 			t.Errorf("%q: the removed built-in alias still describes the call: %v", src, rep.Effects)
@@ -191,19 +191,19 @@ func TestRemovedBuiltinAliasIsTop(t *testing.T) {
 
 	// Precision: removing a name that is no built-in alias changes nothing, and
 	// a later declaration binds the name again.
-	rep := a.Analyze(analysis.LangPowerShell, `Remove-Item Alias:p67nope; cat C:\p67\data`)
+	rep := analyzePS(t, a, `Remove-Item Alias:p67nope; cat C:\p67\data`)
 	mustEffect(t, rep, engine.KindFSRead, `C:\p67\data`, `remove of an undeclared non-alias`)
-	rep = a.Analyze(analysis.LangPowerShell, `Remove-Alias p67nope; cat C:\p67\data`)
+	rep = analyzePS(t, a, `Remove-Alias p67nope; cat C:\p67\data`)
 	mustEffect(t, rep, engine.KindFSRead, `C:\p67\data`, `Remove-Alias of an undeclared non-alias`)
 	if rep.Conservative {
 		t.Errorf("removing a name that is no alias degraded a bounded call: %v", rep.Effects)
 	}
-	rep = a.Analyze(analysis.LangPowerShell, `Remove-Item Alias:cat; Set-Alias cat Get-Content; cat C:\p67\data`)
+	rep = analyzePS(t, a, `Remove-Item Alias:cat; Set-Alias cat Get-Content; cat C:\p67\data`)
 	mustEffect(t, rep, engine.KindFSRead, `C:\p67\data`, `redeclaration after removal`)
 	if rep.Conservative {
 		t.Errorf("a redeclared alias kept the removal tombstone: %v", rep.Effects)
 	}
 	// A sibling alias is untouched by the removal.
-	rep = a.Analyze(analysis.LangPowerShell, `Remove-Item Alias:cat; gc C:\p67\data`)
+	rep = analyzePS(t, a, `Remove-Item Alias:cat; gc C:\p67\data`)
 	mustEffect(t, rep, engine.KindFSRead, `C:\p67\data`, `sibling alias after removal`)
 }

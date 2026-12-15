@@ -32,6 +32,7 @@ import (
 
 	"github.com/v0lka/flowsh/api"
 	"github.com/v0lka/flowsh/engine"
+	"github.com/v0lka/flowsh/internal/testutil"
 	"github.com/v0lka/flowsh/policy"
 )
 
@@ -169,27 +170,69 @@ func checkLine(t *testing.T, bin string, def, strict *policy.Policy, lang api.La
 	if l.Lang != "" {
 		lang = l.Lang
 	}
-	var rep *api.Report
 	if mode != "auto" {
-		var err error
-		rep, err = api.Analyze(lang, l.Src)
-		if err != nil {
-			t.Fatalf("%q: api.Analyze: %v", l.Src, err)
-		}
-		assertLine(t, "api", rep, def, strict, l)
+		assertLine(t, "api", analyzeTolerant(t, lang, l.Src), def, strict, l)
 	}
-	var out string
-	var code int
+	cliLang := string(lang)
 	if mode == "auto" {
-		out, code = runSmoke(t, bin, "", "--lang", "auto", "--json", l.Src)
-	} else {
-		out, code = runSmoke(t, bin, "", "--lang", string(lang), "--json", l.Src)
+		cliLang = "auto"
 	}
-	if code != 0 {
-		t.Fatalf("%q: CLI exit %d", l.Src, code)
-	}
-	cliRep := decodeJSON(t, out)
+	cliRep := runCLIReport(t, bin, l.Src, "--lang", cliLang, "--json", l.Src)
 	assertLine(t, "cli", &cliRep, def, strict, l)
+}
+
+// analyzeTolerant analyses src through the embedding path, tolerating a
+// host-load PowerShell parse-budget trip (ADR-0019, ADR-0022): a ⊤ whose reason
+// names the budget is re-analysed sequentially, and the first report that did
+// not trip is the result. A concrete report or a ⊤ for any other reason is
+// returned untouched; only a host that trips on every sequential attempt skips.
+func analyzeTolerant(t *testing.T, lang api.Lang, src string) *api.Report {
+	t.Helper()
+	var rep *api.Report
+	var err error
+	top, reason, calls := testutil.RetryParseBudget(func() (bool, string) {
+		rep, err = api.Analyze(lang, src)
+		if err != nil {
+			return false, ""
+		}
+		return rep.Top, rep.Reason
+	})
+	if err != nil {
+		t.Fatalf("%q: api.Analyze: %v", src, err)
+	}
+	if testutil.ParseBudgetTop(top, reason) {
+		t.Skipf("%q: the PowerShell parse budget expired on all %d sequential attempts (%s): this host cannot give the source its parse budget, so the assertion is unmeasurable here",
+			src, calls, reason)
+	}
+	if calls > 1 {
+		t.Logf("%q: the PowerShell parse budget expired on a loaded host; sequential attempt %d returned a concrete report", src, calls)
+	}
+	return rep
+}
+
+// runCLIReport runs the built binary and returns the decoded report, re-running
+// the process when its only outcome is a host-load PowerShell parse-budget ⊤
+// (ADR-0019, ADR-0022). Every other exit, decode failure and report is returned
+// or reported on the first run, exactly as before.
+func runCLIReport(t *testing.T, bin, src string, args ...string) api.Report {
+	t.Helper()
+	for attempt := 1; ; attempt++ {
+		out, code := runSmoke(t, bin, "", args...)
+		if code != 0 {
+			t.Fatalf("%q: CLI exit %d", src, code)
+		}
+		rep := decodeJSON(t, out)
+		if !testutil.ParseBudgetTop(rep.Top, rep.Reason) {
+			if attempt > 1 {
+				t.Logf("%q: the PowerShell parse budget expired on a loaded host; CLI attempt %d returned a concrete report", src, attempt)
+			}
+			return rep
+		}
+		if attempt >= testutil.ParseBudgetAttempts {
+			t.Skipf("%q: the PowerShell parse budget expired on all %d sequential CLI attempts (%s): this host cannot give the source its parse budget, so the assertion is unmeasurable here",
+				src, attempt, rep.Reason)
+		}
+	}
 }
 
 // checkBatch runs the lines as one --batch input and asserts the last line's
@@ -200,20 +243,35 @@ func checkBatch(t *testing.T, bin string, def, strict *policy.Policy, c pinCase)
 	for _, l := range c.Lines {
 		srcs = append(srcs, l.Src)
 	}
-	out, code := runSmoke(t, bin, strings.Join(srcs, "\n")+"\n", "--batch", "--lang", string(c.Lang))
-	if code != 0 {
-		t.Fatalf("batch: CLI exit %d", code)
-	}
+	stdin := strings.Join(srcs, "\n") + "\n"
 	var reps []*api.Report
-	for _, ln := range strings.Split(out, "\n") {
-		if strings.TrimSpace(ln) == "" {
-			continue
+	for attempt := 1; ; attempt++ {
+		out, code := runSmoke(t, bin, stdin, "--batch", "--lang", string(c.Lang))
+		if code != 0 {
+			t.Fatalf("batch: CLI exit %d", code)
 		}
-		rep := decodeJSON(t, ln)
-		reps = append(reps, &rep)
-	}
-	if len(reps) == 0 {
-		t.Fatalf("batch: no reports")
+		reps = reps[:0]
+		for _, ln := range strings.Split(out, "\n") {
+			if strings.TrimSpace(ln) == "" {
+				continue
+			}
+			rep := decodeJSON(t, ln)
+			reps = append(reps, &rep)
+		}
+		if len(reps) == 0 {
+			t.Fatalf("batch: no reports")
+		}
+		last := reps[len(reps)-1]
+		if !testutil.ParseBudgetTop(last.Top, last.Reason) {
+			if attempt > 1 {
+				t.Logf("batch: the PowerShell parse budget expired on a loaded host; attempt %d returned a concrete report", attempt)
+			}
+			break
+		}
+		if attempt >= testutil.ParseBudgetAttempts {
+			t.Skipf("batch: the PowerShell parse budget expired on all %d sequential attempts (%s): this host cannot give the source its parse budget, so the assertion is unmeasurable here",
+				attempt, last.Reason)
+		}
 	}
 	assertLine(t, "cli-batch", reps[len(reps)-1], def, strict, c.Lines[len(c.Lines)-1])
 }

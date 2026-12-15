@@ -48,12 +48,12 @@ func reportNotesContain(r *analysis.Report, sub string) bool {
 func TestPSWindowsOptionEnablesRegistry(t *testing.T) {
 	a := mustAnalyzer(t)
 
-	on := a.AnalyzeWith(analysis.LangPowerShell, registrySrc, analysis.Options{Windows: analysis.Bool(true)})
+	on := analyzePSWith(t, a, registrySrc, analysis.Options{Windows: analysis.Bool(true)})
 	if !reportHasKind(on, engine.KindPersist) {
 		t.Fatalf("--windows on: want a Persist effect, got %+v (notes=%v)", on.Effects, on.Notes)
 	}
 
-	off := a.AnalyzeWith(analysis.LangPowerShell, registrySrc, analysis.Options{Windows: analysis.Bool(false)})
+	off := analyzePSWith(t, a, registrySrc, analysis.Options{Windows: analysis.Bool(false)})
 	if !reportHasKind(off, engine.KindPersist) {
 		t.Fatalf("--windows off: registry persistence must survive, got %+v", off.Effects)
 	}
@@ -86,14 +86,14 @@ func repHasTarget(rep *analysis.Report, k engine.EffectKind, want string) bool {
 // options_internal_test.go).
 func TestPSWindowsDefaultMatchesHost(t *testing.T) {
 	a := mustAnalyzer(t)
-	def := a.Analyze(analysis.LangPowerShell, registrySrc)
+	def := analyzePS(t, a, registrySrc)
 	// : the report is host-agnostic for persistence, so a registry write is
 	// reported on every host.
 	if !reportHasKind(def, engine.KindPersist) {
 		t.Fatalf("default: want a Persist effect on every host, got %+v", def.Effects)
 	}
 	// The default must equal the explicitly-host-defaulted path.
-	explicit := a.AnalyzeWith(analysis.LangPowerShell, registrySrc, analysis.Options{})
+	explicit := analyzePSWith(t, a, registrySrc, analysis.Options{})
 	if reportHasKind(def, engine.KindPersist) != reportHasKind(explicit, engine.KindPersist) {
 		t.Fatalf("Analyze and AnalyzeWith(Options{}) disagree on the registry effect")
 	}

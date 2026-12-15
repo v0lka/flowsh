@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/v0lka/flowsh/engine"
-	"github.com/v0lka/flowsh/internal/analysis"
 )
 
 func TestPowerShellEgressProvenance(t *testing.T) {
@@ -14,7 +13,7 @@ func TestPowerShellEgressProvenance(t *testing.T) {
 		"Invoke-WebRequest -Uri 'https://docs.example/page'\n" +
 		"$client.DownloadString('https://docs.example/page')\n" +
 		"Invoke-WebRequest -Uri 'https://docs.example/page'\n"
-	rep := a.Analyze(analysis.LangPowerShell, src)
+	rep := analyzePS(t, a, src)
 	if rep.Top || !rep.Conservative || !rep.Covered() {
 		t.Fatalf("expected covered best-effort report: top=%t conservative=%t", rep.Top, rep.Conservative)
 	}

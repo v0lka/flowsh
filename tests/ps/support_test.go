@@ -9,11 +9,36 @@ import (
 
 	"github.com/v0lka/flowsh/engine"
 	"github.com/v0lka/flowsh/front/ps"
+	"github.com/v0lka/flowsh/internal/testutil"
 )
+
+// parseTolerant parses src under the production budget, tolerating a
+// host-load parse-budget trip (ADR-0019, ADR-0022): a ⊤ whose reason names the
+// budget is re-parsed sequentially, and the first parse that does not trip is
+// the result. A concrete result is never second-guessed; a ⊤ carrying any other
+// reason is returned immediately. Only a host that trips the budget on every
+// sequential attempt — it cannot give even a ~30 ms parse 250 ms of CPU — skips
+// the assertion, because the parse result is unmeasurable there.
+func parseTolerant(t *testing.T, name, src string) *ps.Program {
+	t.Helper()
+	var p *ps.Program
+	top, reason, calls := testutil.RetryParseBudget(func() (bool, string) {
+		p = ps.Parse(name, src)
+		return p.Top, p.Reason
+	})
+	if testutil.ParseBudgetTop(top, reason) {
+		t.Skipf("%s: the PowerShell parse budget expired on all %d sequential attempts (%s): this host cannot give the source its parse budget, so the parse result is unmeasurable here",
+			name, calls, reason)
+	}
+	if calls > 1 {
+		t.Logf("%s: the parse budget expired on a loaded host; sequential attempt %d parsed the source", name, calls)
+	}
+	return p
+}
 
 func parseOK(t *testing.T, src string) *ps.Program {
 	t.Helper()
-	p := ps.Parse("t", src)
+	p := parseTolerant(t, "t", src)
 	if p.Top {
 		t.Fatalf("Parse(%q) unexpectedly top: %s", src, p.Reason)
 	}

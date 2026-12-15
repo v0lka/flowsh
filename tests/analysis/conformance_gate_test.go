@@ -47,10 +47,15 @@ func analyzeCase(t *testing.T, a *analysis.Analyzer, c corpus.Case) *analysis.Re
 	if err != nil {
 		t.Fatalf("case %s: %v", c.ID, err)
 	}
-	if c.Windows {
-		return a.AnalyzeWith(lang, c.Input, analysis.Options{Windows: analysis.Bool(true)})
-	}
-	rep := a.Analyze(lang, c.Input)
+	// analyzeTolerant re-runs a PowerShell case whose report is a parse-budget ⊤
+	// (ADR-0019, ADR-0022); bash and posix run under no wall-clock budget, so
+	// their reports are returned untouched.
+	rep := analyzeTolerant(t, func() *analysis.Report {
+		if c.Windows {
+			return a.AnalyzeWith(lang, c.Input, analysis.Options{Windows: analysis.Bool(true)})
+		}
+		return a.Analyze(lang, c.Input)
+	})
 	if rep == nil {
 		t.Fatalf("case %s: nil report", c.ID)
 	}

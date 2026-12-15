@@ -120,7 +120,7 @@ func TestRootStampedFromOptions(t *testing.T) {
 	if got := a.AnalyzeWith(analysis.LangBash, "ls -la", analysis.Options{Root: analysis.RootStdin}).Root; got != analysis.RootStdin {
 		t.Errorf("Root = %q, want %q", got, analysis.RootStdin)
 	}
-	if got := a.AnalyzeWith(analysis.LangPowerShell, "Get-ChildItem", analysis.Options{Root: analysis.RootArgument}).Root; got != analysis.RootArgument {
+	if got := analyzePSWith(t, a, "Get-ChildItem", analysis.Options{Root: analysis.RootArgument}).Root; got != analysis.RootArgument {
 		t.Errorf("posh Root = %q, want %q", got, analysis.RootArgument)
 	}
 	if got := a.Analyze(analysis.LangBash, "ls -la").Root; got != "" {

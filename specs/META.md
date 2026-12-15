@@ -76,7 +76,9 @@ specs/
     ├── 0017-report-policy-package.md
     ├── 0018-javascript-semantic-kernel.md
     ├── 0019-determinism-gate-parse-budget-trip.md
-    └── 0020-javascript-filesystem-models.md
+    ├── 0020-javascript-filesystem-models.md
+    ├── 0021-public-parse-surface.md
+    └── 0022-parse-budget-trip-tolerant-tests.md
 ```
 
 Specs are organized by domain, never by this layout. The mapping of a domain to the source packages it documents is:

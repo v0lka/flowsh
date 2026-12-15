@@ -197,6 +197,8 @@ func TestPSParseBound(t *testing.T) {
 	}
 	for name, src := range cases {
 		start := time.Now()
+		// Raw analysis on purpose: this case expects a structural refusal, so the
+		// parse-budget tolerance is deliberately not applied (ADR-0022).
 		rep := a.Analyze(analysis.LangPowerShell, src)
 		elapsed := time.Since(start)
 		if !rep.Top || !rep.Conservative {
@@ -235,14 +237,14 @@ func TestPSParsePrecision(t *testing.T) {
 		"wide-script":  strings.Repeat("Write-Output ok\n", 2000),
 	}
 	for name, src := range cases {
-		rep := a.Analyze(analysis.LangPowerShell, src)
+		rep := analyzePS(t, a, src)
 		if rep.Top {
 			t.Errorf("%s: ordinary source degraded to ⊤ (%s)", name, rep.Reason)
 		}
 	}
 	// The destructive ordinary case keeps its effect: precision, not just
 	// non-⊤.
-	rep := a.Analyze(analysis.LangPowerShell, `Remove-Item C:\tmp\x`)
+	rep := analyzePS(t, a, `Remove-Item C:\tmp\x`)
 	mustEffect(t, rep, engine.KindFSWrite, `C:\tmp\x`, `Remove-Item C:\tmp\x`)
 }
 
@@ -259,6 +261,8 @@ func TestPSParseDeadlineEnforced(t *testing.T) {
 	line := "$x = $a" + strings.Repeat(".a", 2000) + "\nRemove-Item C:\\tmp\\x\n"
 	src := strings.Repeat(line, 8) // ~32 KB of the costliest line shape
 	start := time.Now()
+	// Raw analysis on purpose: this case exists to observe the parse budget
+	// firing, so the budget-trip tolerance must not retry or skip it (ADR-0022).
 	rep := a.Analyze(analysis.LangPowerShell, src)
 	elapsed := time.Since(start)
 	// The deadline this case pins is the product's own parse budget. The race

@@ -29,7 +29,7 @@ import (
 // conservative report: degradation, not silence, not a hard whole-program ⊤.
 func conservativeLower(t *testing.T, src string) *ps.Result {
 	t.Helper()
-	p := (ps.Parse)("t", src)
+	p := parseTolerant(t, "t", src)
 	if p.Top {
 		t.Fatalf("%q: expected best-effort recovery, got a ⊤ program: %s", src, p.Reason)
 	}
@@ -62,7 +62,7 @@ func TestOperatorShorthandRecovers(t *testing.T) {
 // it as a static .NET invocation or the parse recovers best-effort.
 func TestForEachShorthandDegradesConservatively(t *testing.T) {
 	const src = "$n = $xs.ForEach{ $_ * 2 }\nWrite-Host $n\n"
-	p := (ps.Parse)("t", src)
+	p := parseTolerant(t, "t", src)
 	r := (ps.Lower)(p)
 	if !r.Conservative || !cov(r) {
 		t.Fatalf("the .ForEach shorthand must degrade conservatively; top=%v reason=%q effects=%+v notes=%v",
@@ -78,7 +78,7 @@ func TestForEachShorthandDegradesConservatively(t *testing.T) {
 // the older pins use.
 func TestOperatorShorthandWithTrailingNewline(t *testing.T) {
 	src := "$n = $xs.Where{ $_ -ne $b }\n"
-	p := (ps.Parse)("t", src)
+	p := parseTolerant(t, "t", src)
 	if p.Top {
 		t.Fatalf("a trailing newline must not turn the shorthand into a ⊤ program: %s", p.Reason)
 	}
@@ -90,7 +90,7 @@ func TestOperatorShorthandWithTrailingNewline(t *testing.T) {
 // opaque function body degrades conservatively.
 func TestAdvancedFunctionAttributesRecover(t *testing.T) {
 	src := "function Test-x {\n    [CmdletBinding()]\n    param(\n        [ValidateScript({Test-PathNotInSettings $_})]\n        [string]$Path\n    )\n    Get-Content $Path\n}\nTest-x C:\\x\n"
-	p := (ps.Parse)("t", src)
+	p := parseTolerant(t, "t", src)
 	if p.Top {
 		t.Fatalf("%q: the advanced-function context must parse: %s", src, p.Reason)
 	}
@@ -109,7 +109,7 @@ func TestForwardSlashOperandTailRecovers(t *testing.T) {
 		"try {\n    if (-not $IsWinEnv) { chmod 755 $Destination/pwsh }\n}\n",
 		"Write-Host $Destination/pwsh\n",
 	} {
-		p := (ps.Parse)("t", src)
+		p := parseTolerant(t, "t", src)
 		if p.Top {
 			t.Fatalf("%q: the forward-slash tail must recover best-effort: %s", src, p.Reason)
 		}
@@ -128,7 +128,7 @@ func TestForwardSlashOperandTailRecovers(t *testing.T) {
 // The exhaustive pins live in ps_effect_pins_a_test.go; this one guards the
 // boundary against the forward-slash relaxation.
 func TestBackslashOperandTailStaysTop(t *testing.T) {
-	p := (ps.Parse)("t", "chmod 755 $Destination\\pwsh\n")
+	p := parseTolerant(t, "t", "chmod 755 $Destination\\pwsh\n")
 	if !p.Top || p.Reason == "" {
 		t.Fatalf("a backslash operand tail must stay a ⊤ program; top=%v reason=%q", p.Top, p.Reason)
 	}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/v0lka/flowsh/api"
 	"github.com/v0lka/flowsh/engine"
+	"github.com/v0lka/flowsh/internal/testutil"
 )
 
 // probeCase is one effect-producing invocation per dialect.
@@ -456,18 +457,12 @@ type concurrentResult struct {
 	reason string
 }
 
-// parseBudgetReasonFragment identifies the ⊤ reason the PowerShell frontend
-// emits when a parse exhausts its wall-clock budget (front/ps/parse.go: "parse
-// exceeded its %d µs budget: treating source as ⊤"). Only that reason is
-// classified as a host-load artifact; every other ⊤ stays a mismatch. Matching a
-// fragment keeps the gate fail-closed: if the production wording stops
-// containing it, a budget trip is reported as nondeterminism instead of being
-// silently tolerated.
-const parseBudgetReasonFragment = "µs budget"
-
 // parseBudgetTop reports whether the result is a ⊤ the parse budget produced.
+// The classifier lives in internal/testutil (ADR-0019, ADR-0022) so the
+// determinism gate and the parse/corpus suites cannot disagree about which ⊤ is
+// a host artifact; every other ⊤ stays a mismatch.
 func (r concurrentResult) parseBudgetTop() bool {
-	return r.top && strings.Contains(r.reason, parseBudgetReasonFragment)
+	return testutil.ParseBudgetTop(r.top, r.reason)
 }
 
 // retryOutcome classifies the sequential re-analysis of a case whose concurrent
@@ -501,7 +496,7 @@ func retrySequentially(p probeCase, want string, attempts int) retryOutcome {
 		if string(data) == want {
 			return retryReproduced
 		}
-		if !rep.Top || !strings.Contains(rep.Reason, parseBudgetReasonFragment) {
+		if !testutil.ParseBudgetTop(rep.Top, rep.Reason) {
 			return retryDiverged
 		}
 	}

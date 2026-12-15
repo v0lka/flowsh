@@ -832,7 +832,8 @@ repository:
 5. **No disabling of the gates.** Do not weaken, skip, or suppress the corpus
    (no-silent-miss), latency, recall (`TestRecallNoRegression`), determinism
    (`TestAnalyzeConcurrentMatchesSequential`, see
-   [ADR-0019](specs/decisions/0019-determinism-gate-parse-budget-trip.md)), the
+   [ADR-0019](specs/decisions/0019-determinism-gate-parse-budget-trip.md) and
+   [ADR-0022](specs/decisions/0022-parse-budget-trip-tolerant-tests.md)), the
    `-race` step, `go vet`, `gofmt`, `go mod verify`, `govulncheck`, `deadcode`,
    the documentation hygiene gate, the CLI smoke test
    ([`cmd/flowsh/smoke_test.go`](cmd/flowsh/smoke_test.go)), or the fuzz targets
@@ -927,7 +928,7 @@ repository:
 | [engine/testdata/latency_baseline.json](engine/testdata/latency_baseline.json) | The pinned per-host latency budget, recall-miss baseline and corpus size; the gate fails on a size mismatch, so the corpus can neither shrink nor grow silently. |
 | [testdata/corpus/](testdata/corpus) | Conformance corpus (GuardFall A–E, destructive, benign, PS, resolution, external malicious/benign — see [testdata/corpus/README.md](testdata/corpus/README.md)) — the no-silent-miss gate. |
 | [AGENTS.md](AGENTS.md) | Instructions for AI coding agents; points to this policy. |
-| [specs/](specs) | System specifications and ADRs that fix the invariants this policy protects — notably [specs/architecture/conservatism.md](specs/architecture/conservatism.md) (the ⊤ contract), [specs/architecture/layers.md](specs/architecture/layers.md) (the one-way import graph), [specs/contracts/report-json.md](specs/contracts/report-json.md) (the frozen report envelope), the two most security-dense domain contracts ([specs/domains/javascript-filesystem.md](specs/domains/javascript-filesystem.md), [specs/domains/bash-frontend/wrappers.md](specs/domains/bash-frontend/wrappers.md)), and [specs/decisions/](specs/decisions) — ADR-0003 conservative ⊤, ADR-0006 bounded abstract execution, ADR-0012/0013 the parse budgets, ADR-0019 the determinism gate's parse-budget tolerance, ADR-0020 the JavaScript filesystem slice. |
+| [specs/](specs) | System specifications and ADRs that fix the invariants this policy protects — notably [specs/architecture/conservatism.md](specs/architecture/conservatism.md) (the ⊤ contract), [specs/architecture/layers.md](specs/architecture/layers.md) (the one-way import graph), [specs/contracts/report-json.md](specs/contracts/report-json.md) (the frozen report envelope), the two most security-dense domain contracts ([specs/domains/javascript-filesystem.md](specs/domains/javascript-filesystem.md), [specs/domains/bash-frontend/wrappers.md](specs/domains/bash-frontend/wrappers.md)), and [specs/decisions/](specs/decisions) — ADR-0003 conservative ⊤, ADR-0006 bounded abstract execution, ADR-0012/0013 the parse budgets, ADR-0019 the determinism gate's parse-budget tolerance, ADR-0020 the JavaScript filesystem slice, ADR-0022 the parse-budget tolerance shared by the parse and corpus suites. |
 
 ---
 

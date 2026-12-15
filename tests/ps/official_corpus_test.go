@@ -84,7 +84,7 @@ func readOfficialScript(t *testing.T, s officialScript) string {
 func TestOfficialPoshCorpusParseStatus(t *testing.T) {
 	for _, s := range loadOfficialManifest(t) {
 		t.Run(s.File, func(t *testing.T) {
-			p := ps.Parse(s.File, readOfficialScript(t, s))
+			p := parseTolerant(t, s.File, readOfficialScript(t, s))
 			if p.Top {
 				t.Fatalf("full parse failure: %s", p.Reason)
 			}
@@ -115,7 +115,7 @@ var officialPoshDownloads = map[string]struct {
 func TestOfficialPoshDownloadsReportNetEgress(t *testing.T) {
 	for _, s := range loadOfficialManifest(t) {
 		src := readOfficialScript(t, s)
-		p := (ps.Parse)(s.File, src)
+		p := parseTolerant(t, s.File, src)
 		if p.Top {
 			t.Errorf("%s: full parse failure: %s", s.File, p.Reason)
 			continue

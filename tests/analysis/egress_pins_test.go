@@ -131,7 +131,7 @@ func TestPowerShellEgressGateNoSilentMiss(t *testing.T) {
 		`Invoke-RestMethod -Uri ./api/data.json`,
 		`Test-NetConnection -ComputerName ./db -Port 5432`,
 	} {
-		rep := a.Analyze(analysis.LangPowerShell, src)
+		rep := analyzePS(t, a, src)
 		if !rep.Covered() {
 			t.Errorf("%q: report is uncovered (silent miss): %v", src, rep.Effects)
 		}
@@ -149,7 +149,7 @@ func TestPowerShellUnresolvedEgressStays(t *testing.T) {
 	for _, src := range []string{
 		`Invoke-WebRequest -Uri (Get-Content urls.txt)`,
 	} {
-		rep := a.Analyze(analysis.LangPowerShell, src)
+		rep := analyzePS(t, a, src)
 		if !hasTopEgress(rep) {
 			t.Errorf("%q: an unresolved destination must keep NetEgress ⊤, effects=%v", src, rep.Effects)
 		}

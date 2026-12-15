@@ -435,7 +435,7 @@ func TestStatementAbsorbedByCommandErrorIsTop(t *testing.T) {
 		"Set-Content -Path $env:TMP\\x -Value y\nRemove-Item -Recurse -Force C:\\Windows",
 	}
 	for _, src := range cases {
-		p := (ps.Parse)("t", src)
+		p := parseTolerant(t, "t", src)
 		if !p.Top || p.Reason == "" {
 			t.Errorf("%q: a statement absorbed into a command's ERROR must degrade to ⊤; top=%v reason=%q stmts=%+v",
 				src, p.Top, p.Reason, p.Stmts)
@@ -447,7 +447,7 @@ func TestStatementAbsorbedByCommandErrorIsTop(t *testing.T) {
 	}
 	// A one-line operand ERROR stays best-effort: the ⊤ rule must not swallow
 	// the recovery the recovery path exists for.
-	if p := (ps.Parse)("t", `Get-Content $env:USERPROFILE\.ssh\id_rsa`); p.Top {
+	if p := parseTolerant(t, "t", `Get-Content $env:USERPROFILE\.ssh\id_rsa`); p.Top {
 		t.Fatalf("a one-line operand ERROR must stay best-effort: %s", p.Reason)
 	}
 }

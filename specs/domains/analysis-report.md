@@ -288,7 +288,7 @@ The embedding contract is versioned by contract constants, not by the module ver
 
 The corpus harness is deliberately **not** re-exported: `Case`, `LoadCorpus`, `CorpusDir`, `CorpusDirFrom`, `Filter`, the `Group*` constants and `GuardFallClasses` live in the test-only `internal/corpus` package — testing aids, not part of the embedding surface (in-module tests, including the external `engine_test` benchmark, reach them there).
 
-The determinism claim is gated by the external test file `api/api_test.go`: `TestAnalyzeConcurrentMatchesSequential` runs 32 goroutines × 4 rounds × the probe set against the shared process-wide analyser and requires every result to be byte-identical to the sequential reference (it also races the one-time knowledge-base load, being the first caller in the test binary). Exactly one outcome is excepted — a ⊤ the PowerShell parse budget forced on a loaded host — which is tolerated only when a sequential re-analysis reproduces the reference for that input; a concrete difference, a failure, or a ⊤ for any other reason fails the gate ([ADR-0019](../decisions/0019-determinism-gate-parse-budget-trip.md)). `TestRetrySequentiallyClassification` pins that classifier in the fail-closed direction.
+The determinism claim is gated by the external test file `api/api_test.go`: `TestAnalyzeConcurrentMatchesSequential` runs 32 goroutines × 4 rounds × the probe set against the shared process-wide analyser and requires every result to be byte-identical to the sequential reference (it also races the one-time knowledge-base load, being the first caller in the test binary). Exactly one outcome is excepted — a ⊤ the PowerShell parse budget forced on a loaded host — which is tolerated only when a sequential re-analysis reproduces the reference for that input; a concrete difference, a failure, or a ⊤ for any other reason fails the gate ([ADR-0019](../decisions/0019-determinism-gate-parse-budget-trip.md)). `TestRetrySequentiallyClassification` pins that classifier in the fail-closed direction. The classifier itself lives in `internal/testutil` (`ParseBudgetTop`, `RetryParseBudget`) and is shared with the parse, corpus, policy and CLI suites, which apply the same retry-then-skip tolerance to their PowerShell assertions ([ADR-0022](../decisions/0022-parse-budget-trip-tolerant-tests.md)).
 
 ## Extension Points
 
@@ -308,5 +308,6 @@ The determinism claim is gated by the external test file `api/api_test.go`: `Tes
 - [Parse Surface](../contracts/parse.md) — the shell parse surface `api.Parse` exposes.
 - [ADR-0021: Public parse surface](../decisions/0021-public-parse-surface.md) — why the API gained a syntax surface beside the report.
 - [ADR-0019: The determinism gate tolerates a parse-budget ⊤](../decisions/0019-determinism-gate-parse-budget-trip.md) — what the concurrency gate may claim on a loaded host.
+- [ADR-0022: Parse-budget trip tolerance in the parse and corpus tests](../decisions/0022-parse-budget-trip-tolerant-tests.md) — the shared classifier and how the other suites tolerate the same host artifact.
 - [Spec System](../META.md) — document formats and update rules.
 - [Index](../INDEX.md) — task-to-spec navigation.

@@ -12,6 +12,7 @@
 - `bind/` — command resolution and flag/operand binding
 - `internal/analysis/` — the composition facade (frontends + binder + core → `Report`)
 - `internal/corpus/` — the test-only regression-corpus harness (loader + group selectors)
+- `internal/testutil/` — test-only helpers shared by the suites (the PowerShell parse-budget trip classifier, ADR-0019 / ADR-0022)
 - `tests/` — module-level regression suites that have no same-named module in their source package, organized as per-area external test packages (`tests/analysis`, `tests/cli`, `tests/engine`, `tests/bash`, `tests/ps`, `tests/kb`, `tests/bind`, `tests/policy`)
 - `cmd/flowsh/` — the CLI
 - `api/` — the public embeddable Go library: type aliases over `internal/analysis`, so an external module can embed the analyser without importing anything under `internal/`

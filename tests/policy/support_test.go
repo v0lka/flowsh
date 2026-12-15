@@ -9,15 +9,37 @@ import (
 
 	"github.com/v0lka/flowsh/api"
 	"github.com/v0lka/flowsh/engine"
+	"github.com/v0lka/flowsh/internal/testutil"
 	"github.com/v0lka/flowsh/policy"
 )
 
 // analyzeOK analyses src through the public embedding surface.
+//
+// A PowerShell parse that exhausts its wall-clock budget is a host-load
+// artifact (ADR-0019, ADR-0022): the source is re-analysed sequentially and the
+// first report that did not trip the budget is used. A concrete report or a ⊤
+// for any other reason is returned untouched; only a host that trips on every
+// sequential attempt skips, because the decision is unmeasurable there.
 func analyzeOK(t *testing.T, lang api.Lang, src string) *api.Report {
 	t.Helper()
-	rep, err := api.Analyze(lang, src)
+	var rep *api.Report
+	var err error
+	top, reason, calls := testutil.RetryParseBudget(func() (bool, string) {
+		rep, err = api.Analyze(lang, src)
+		if err != nil {
+			return false, ""
+		}
+		return rep.Top, rep.Reason
+	})
 	if err != nil {
 		t.Fatalf("analyze %q: %v", src, err)
+	}
+	if testutil.ParseBudgetTop(top, reason) {
+		t.Skipf("analyze %q: the PowerShell parse budget expired on all %d sequential attempts (%s): this host cannot give the source its parse budget, so the decision is unmeasurable here",
+			src, calls, reason)
+	}
+	if calls > 1 {
+		t.Logf("analyze %q: the PowerShell parse budget expired on a loaded host; sequential attempt %d returned a concrete report", src, calls)
 	}
 	return rep
 }

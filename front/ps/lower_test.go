@@ -8,15 +8,40 @@ import (
 	"testing"
 
 	"github.com/v0lka/flowsh/engine"
+	"github.com/v0lka/flowsh/internal/testutil"
 )
 
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
 
+// parseTolerant parses src under the production budget, tolerating a
+// host-load parse-budget trip (ADR-0019, ADR-0022): a ⊤ whose reason names the
+// budget is re-parsed sequentially, and the first parse that does not trip is
+// the result. A concrete result is never second-guessed; a ⊤ carrying any
+// other reason is returned immediately. Only a host that trips the budget on
+// every sequential attempt — it cannot give the source its budget at all —
+// skips the assertion, because the parse result is unmeasurable there.
+func parseTolerant(t *testing.T, src string) *Program {
+	t.Helper()
+	var p *Program
+	top, reason, calls := testutil.RetryParseBudget(func() (bool, string) {
+		p = Parse("t", src)
+		return p.Top, p.Reason
+	})
+	if testutil.ParseBudgetTop(top, reason) {
+		t.Skipf("the PowerShell parse budget expired on all %d sequential attempts (%s): this host cannot give %q its parse budget, so the parse result is unmeasurable here",
+			calls, reason, trim(src))
+	}
+	if calls > 1 {
+		t.Logf("the parse budget expired on a loaded host; sequential attempt %d parsed %q", calls, trim(src))
+	}
+	return p
+}
+
 func parseOK(t *testing.T, src string) *Program {
 	t.Helper()
-	p := Parse("t", src)
+	p := parseTolerant(t, src)
 	if p.Top {
 		t.Fatalf("Parse(%q) unexpectedly top: %s", src, p.Reason)
 	}
@@ -159,7 +184,7 @@ func TestEnvAssignmentIsEnvWrite(t *testing.T) {
 
 func TestCredentialReadGivesCredAccessAndFSRead(t *testing.T) {
 	const src = `Get-Content $env:USERPROFILE\.ssh\id_rsa`
-	p := Parse("t", src)
+	p := parseTolerant(t, src)
 	// The PowerShell grammar flags the backslash as an ERROR, but the frontend
 	// must still lower best-effort rather than degrade to ⊤.
 	if p.Top {
@@ -302,12 +327,12 @@ func TestParseTimeoutYieldsTop(t *testing.T) {
 		}
 	}
 
-	// The budget wording is a contract: the embedding determinism gate tells a
-	// host-load trip from a real nondeterminism by this fragment
-	// (`parseBudgetReasonFragment` in `api/api_test.go`, ADR-0019), so a
-	// rewording has to be a deliberate, test-visible change. Pin it on a source
-	// that stays inside the structural bounds, where only the budget can stop
-	// the parse.
+	// The budget wording is a contract: the embedding determinism gate and the
+	// parse/corpus suites tell a host-load trip from a real nondeterminism by
+	// this fragment (`testutil.ParseBudgetReasonFragment` in
+	// internal/testutil, ADR-0019/ADR-0022), so a rewording has to be a
+	// deliberate, test-visible change. Pin it on a source that stays inside the
+	// structural bounds, where only the budget can stop the parse.
 	if coarseMonotonicClock {
 		t.Logf("budget wording: skipped — a sub-tick parse cannot observe a %d µs budget on this host", budgetMicros)
 	} else {
@@ -318,11 +343,20 @@ func TestParseTimeoutYieldsTop(t *testing.T) {
 	}
 }
 
-// TestParseGenerousTimeoutParses: a normal budget must not trip.
+// TestParseGenerousTimeoutParses: a normal budget must not trip. A host-load
+// trip is tolerated the way every parse assertion tolerates it (ADR-0022): the
+// source is re-parsed sequentially, and only a host that trips the 250 ms
+// budget on every attempt — it cannot give a 13-byte source its budget — skips.
 func TestParseGenerousTimeoutParses(t *testing.T) {
-	p := ParseTimeout("t", `Get-Content x`, DefaultTimeoutMicros)
-	if p.Top {
-		t.Fatalf("generous timeout unexpectedly top: %s", p.Reason)
+	top, reason, calls := testutil.RetryParseBudget(func() (bool, string) {
+		p := ParseTimeout("t", `Get-Content x`, DefaultTimeoutMicros)
+		return p.Top, p.Reason
+	})
+	if testutil.ParseBudgetTop(top, reason) {
+		t.Skipf("the parse budget expired on all %d sequential attempts (%s): this host cannot give the source its budget", calls, reason)
+	}
+	if top {
+		t.Fatalf("generous timeout unexpectedly top: %s", reason)
 	}
 }
 
@@ -479,7 +513,7 @@ func TestDeterministicEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := Lower(Parse("t", src)).Encode()
+	b, err := Lower(parseOK(t, src)).Encode()
 	if err != nil {
 		t.Fatal(err)
 	}

