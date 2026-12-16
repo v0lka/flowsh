@@ -1456,8 +1456,8 @@ func (b *surfaceBuilder) watchPayload(words []*syntax.Word, watchIdx int) *paylo
 		if !strings.HasPrefix(v, "-") {
 			break
 		}
-		switch {
-		case v == "-n" || v == "--interval":
+		switch v {
+		case "-n", "--interval":
 			i += 2
 		default:
 			// A longer short token such as -n5 and attached --interval=… are
