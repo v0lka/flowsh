@@ -3421,14 +3421,3 @@ func nugetEffect(cmdAtom engine.Atom, kind engine.EffectKind, target engine.Scop
 	}
 	return e, derive(e, atoms, rule)
 }
-
-// unknownHas reports whether the unrecognized-token list carries a bare
-// option spelling.
-func unknownHas(unknown []string, want string) bool {
-	for _, u := range unknown {
-		if u == want {
-			return true
-		}
-	}
-	return false
-}

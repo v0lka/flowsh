@@ -925,3 +925,143 @@ func TestFollowUpSQLiteDotCommandInLiteral(t *testing.T) {
 		}
 	}
 }
+
+// TestReviewOutputAndReadFormDrops pins the review findings where a real write
+// was dropped by an option-scoping or read-form refinement: the --output of a
+// git diff plumbing subcommand, an apply read flag combined with --apply or
+// spelled as a value-taking option's value, a format-patch --stdout that is
+// another option's value, a tar list flag that is a value-taking option's
+// value, a post-subcommand boolean -C/-c, git config edit, and the
+// interactive clean / stash-show writes.
+func TestReviewOutputAndReadFormDrops(t *testing.T) {
+	b := newBinder(t)
+	for _, tc := range []struct{ src, target string }{
+		{`git diff-tree --output=/etc/x -r HEAD`, "/etc/x"},
+		{`git reflog show -1 --output=/etc/x`, "/etc/x"},
+		{`git rev-list -1 HEAD --output=/etc/x`, "/etc/x"},
+		{`git shortlog -1 --output=/etc/x`, "/etc/x"},
+		{`git fast-export HEAD --output=/etc/x`, "/etc/x"},
+		{`git diff-index --output=/etc/x HEAD`, "/etc/x"},
+		{`git diff-files --output=/etc/x`, "/etc/x"},
+		{`git apply --summary --apply p.diff`, "p.diff"},
+		{`git apply --numstat --apply p.diff`, "p.diff"},
+		{`git apply --exclude --check p.diff`, "p.diff"},
+		{`git apply --directory --check p.diff`, "p.diff"},
+		{`git diff -C --output=/etc/x HEAD`, "/etc/x"},
+		{`git log -c --output=/etc/x`, "/etc/x"},
+		{`git show -C --output=/etc/x HEAD`, "/etc/x"},
+		{`git stash show --output=/etc/x`, "/etc/x"},
+		{`tar --exclude -t -cf /etc/x.tar .`, "/etc/x.tar"},
+		{`tar -cf /etc/x.tar --exclude -t .`, "/etc/x.tar"},
+		{`git config edit`, "edit"},
+		{`git config edit --local`, "edit"},
+	} {
+		res := bindOne(t, b, tc.src)
+		if !rrHasKindOn(res, engine.KindFSWrite, tc.target) {
+			t.Errorf("%q: dropped the real FSWrite %s: %s", tc.src, tc.target, effectsString(res))
+		}
+	}
+	// The read forms still drop the write.
+	for _, src := range []string{
+		`git apply --check p.diff`,
+		`git apply --stat p.diff`,
+		`git apply --summary p.diff`,
+		`git apply --exclude=x --check p.diff`,
+		`git config --get edit`,
+		`git config --list`,
+		`git clean -n`,
+	} {
+		res := bindOne(t, b, src)
+		if rrHasKind(res, engine.KindFSWrite) {
+			t.Errorf("%q: read form kept FSWrite: %s", src, effectsString(res))
+		}
+	}
+	for _, src := range []string{`git clean -i`, `git clean -id`} {
+		res := bindOne(t, b, src)
+		if !rrHasKind(res, engine.KindFSWrite) {
+			t.Errorf("%q: interactive clean dropped its write: %s", src, effectsString(res))
+		}
+	}
+	// format-patch --stdout that is another option's value — under git's
+	// unambiguous long-option prefix (`--suf`, `--descr`) too — still writes
+	// files: real git wrote `0001-c1--stdout` and `0001-c1.patch` for these
+	// spellings while the exact-name-only scan saw `--stdout` as the flag.
+	for _, src := range []string{
+		`git format-patch --subject-prefix --stdout -1`,
+		`git format-patch --suffix --stdout -1`,
+		`git format-patch --suf --stdout -1`,
+		`git format-patch --description-file --stdout -1`,
+		`git format-patch --descr --stdout -1`,
+		`git format-patch --filename-max-length --stdout -1`,
+		`git format-patch --interdiff --stdout -1`,
+	} {
+		res := bindOne(t, b, src)
+		if !rrHasKind(res, engine.KindFSWrite) {
+			t.Errorf("%q dropped the patch write: %s", src, effectsString(res))
+		}
+	}
+	// A boolean option spelled the same way leaves --stdout a flag: no file.
+	for _, src := range []string{
+		`git format-patch --from --stdout -1`,
+		`git format-patch --stdout -1`,
+	} {
+		res := bindOne(t, b, src)
+		if rrHasKind(res, engine.KindFSWrite) {
+			t.Errorf("%q: --stdout form kept FSWrite: %s", src, effectsString(res))
+		}
+	}
+}
+
+// TestReviewApplyFakeAncestorWrite pins the review finding that
+// `git apply --build-fake-ancestor=FILE` writes FILE in every form — under the
+// read flags (--stat/--check/--summary/--numstat) as well, in the separated
+// spelling and under git's unambiguous long-option abbreviation — while the
+// read form's patch write stays dropped and the apply form keeps it. The
+// read-form scan resolves abbreviated value options too, so a `--check`
+// spelled as their value is still data.
+func TestReviewApplyFakeAncestorWrite(t *testing.T) {
+	b := newBinder(t)
+	const f = "/home/u/.bashrc"
+	// Read form: only the fake ancestor is written.
+	for _, src := range []string{
+		`git apply --build-fake-ancestor=` + f + ` --stat p.diff`,
+		`git apply --build-fake-ancestor ` + f + ` --check p.diff`,
+		`git apply --build-fake=` + f + ` --stat p.diff`,
+		`git apply --build-fake-ancestor=` + f + ` --summary --numstat p.diff`,
+		`git apply --exclude --check --build-fake-ancestor=` + f + ` --stat p.diff`,
+	} {
+		res := bindOne(t, b, src)
+		if !rrHasKindOn(res, engine.KindFSWrite, f) {
+			t.Errorf("%q: dropped the --build-fake-ancestor write %s: %s", src, f, effectsString(res))
+		}
+		if rrHasKindOn(res, engine.KindFSWrite, "p.diff") {
+			t.Errorf("%q: the read form kept the patch write: %s", src, effectsString(res))
+		}
+	}
+	// Apply form: the fake ancestor is written beside the patch.
+	for _, src := range []string{
+		`git apply --build-fake-ancestor=` + f + ` p.diff`,
+		`git apply --build-fake-ancestor=` + f + ` --apply --stat p.diff`,
+		`git am --build-fake-ancestor=` + f + ` p.mbox`,
+	} {
+		res := bindOne(t, b, src)
+		if !rrHasKindOn(res, engine.KindFSWrite, f) {
+			t.Errorf("%q: dropped the --build-fake-ancestor write %s: %s", src, f, effectsString(res))
+		}
+	}
+	// Controls: the read form alone writes nothing, a subcommand that
+	// rejects the option performs no write, and an ambiguous abbreviation
+	// (`--b`: --binary or --build-fake-ancestor) is rejected by git, so it
+	// names no fake ancestor and the read form stays a pure read.
+	for _, src := range []string{
+		`git apply --stat p.diff`,
+		`git apply --check p.diff`,
+		`git log --build-fake-ancestor=` + f,
+		`git apply --b=` + f + ` --stat p.diff`,
+	} {
+		res := bindOne(t, b, src)
+		if rrHasKind(res, engine.KindFSWrite) {
+			t.Errorf("%q: unexpected FSWrite: %s", src, effectsString(res))
+		}
+	}
+}

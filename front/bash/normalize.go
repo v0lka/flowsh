@@ -322,6 +322,13 @@ type Word struct {
 	// resolves it to the root only where the effect's extent is graded
 	// (metadata changes — Finding 70).
 	Root bool `json:"-"`
+	// Assumed marks a word whose value the host's assumed defaults produced
+	// (a leading tilde, $HOME, a substitution over either): a child shell
+	// inheriting it as a prefix assignment keeps the marker, so a `case`
+	// pattern read from it stays undecidable instead of being decided on the
+	// host's assumption (no-silent-miss). It is analysis metadata and is
+	// deliberately not part of the serialized normalized AST.
+	Assumed bool `json:"-"`
 	// FromXargs marks an operand whose value xargs substitutes from its input
 	// items (Finding 92): the value is data, not text, so it is unknown (⊤) and
 	// a parameter that reads a file reads a path the analysis cannot name.
@@ -869,6 +876,17 @@ type wrapperSpec struct {
 	// Linux coreutils `arch` never runs a command at all, so a bare
 	// `arch rm …` is not the payload command it looks like.
 	requireArchOpt bool
+	// splitString marks a wrapper whose -S/--split-string value is a shell
+	// command line and whose remaining words are appended to it (env): the
+	// split string and everything after it are the wrapper's payload, so the
+	// peel consumes the rest of the line and leaves no effective command.
+	splitString bool
+	// longResolve, when set, binds a `--` option word the way the wrapper's
+	// own getopt_long binds it (GNU env): an unambiguous prefix of a long
+	// option names that option. It returns the canonical name, the attached
+	// value, whether one was attached, and whether the spelling binds to
+	// exactly one option (valueOption, unboundLongOption).
+	longResolve func(opt string) (name, value string, attached, ok bool)
 	// defaultCmd is the command implied when nothing follows (xargs -> echo).
 	defaultCmd string
 }
@@ -910,8 +928,13 @@ var wrapperSpecs = map[string]*wrapperSpec{
 		envAssigns: true,
 	},
 	WrapEnv: {
-		valueOpts:  optSet("-u", "--unset", "-C", "--chdir", "-S", "--split-string"),
-		envAssigns: true,
+		// GNU env (coreutils 9): -a/--argv0, -u/--unset, -C/--chdir,
+		// -S/--split-string and --env0-from take a value; the signal options
+		// take an optional attached value only and stay flags.
+		valueOpts:   optSet("-a", "--argv0", "-u", "--unset", "-C", "--chdir", "-S", "--split-string", "--env0-from"),
+		envAssigns:  true,
+		splitString: true,
+		longResolve: envResolveLongOption,
 	},
 	WrapNohup:   {},
 	WrapCommand: {},
@@ -1202,6 +1225,36 @@ func (s *wrapperSpec) takesValue(opt string) bool {
 	return s.valueOpts[opt]
 }
 
+// valueOption reports whether opt consumes the following word as its value.
+// A wrapper with a longResolve first binds a `--` spelling the way its own
+// getopt_long does, so an unambiguous abbreviation of a value-taking option
+// pairs with its value exactly like the full spelling (`env --un NAME` is
+// `--unset NAME`; Finding 34's rule). Matching only the exact spelling left
+// the value word as the effective command, so `env --un ls bash -c '…'` was
+// analysed as a bare `ls` and the payload vanished (no-silent-miss). A
+// spelling that binds to no single option is not a value option.
+func (s *wrapperSpec) valueOption(opt string) bool {
+	if s.longResolve != nil && strings.HasPrefix(opt, "--") && opt != "--" {
+		name, _, attached, ok := s.longResolve(opt)
+		return ok && !attached && s.valueOpts[name]
+	}
+	return s.takesValue(opt)
+}
+
+// unboundLongOption reports whether opt is a `--` spelling the wrapper's
+// getopt_long cannot bind to exactly one of its options (unknown, or an
+// ambiguous prefix the wrapper rejects). The wrapper would not run anything
+// after such a word, and a variant that accepted it would run with semantics
+// the analysis has not modelled, so no later word is known to be the
+// effective command (Hard Constraint 3).
+func (s *wrapperSpec) unboundLongOption(opt string) bool {
+	if s.longResolve == nil || !strings.HasPrefix(opt, "--") || opt == "--" {
+		return false
+	}
+	_, _, _, ok := s.longResolve(opt)
+	return !ok
+}
+
 // SudoValueOpts reports whether opt is one of sudo's value-taking options —
 // the same set unwrap uses to pair option words with the values they absorb.
 // Exported for the binder's wrapper elevation, which re-walks the recorded
@@ -1395,7 +1448,36 @@ func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, []*syn
 				break
 			}
 			w.Options = append(w.Options, opt)
-			if spec.takesValue(opt) && j+1 < len(words) {
+			if spec.unboundLongOption(opt) {
+				// The spelling binds to no single option of this wrapper
+				// (`env --foo cmd`, the ambiguous `env --d cmd`): the option
+				// run is not understood, so no later word can be taken as the
+				// effective command. The wrapper consumes the rest of the
+				// line; with no command word and an unresolvable option the
+				// executor degrades to ⊤ instead of binding the payload's
+				// first word as a benign command (Hard Constraint 3).
+				j = len(words)
+				break
+			}
+			if spec.splitString && envSplitStringOption(opt) {
+				// env's split string is a shell command line and every word
+				// after it is appended to it, so the wrapper consumed the
+				// whole line: there is no effective command to bind. Leaving
+				// the trailing words as the command would report the payload
+				// as a benign invocation of its first word (no-silent-miss).
+				attached := strings.Contains(opt, "=") ||
+					(!strings.HasPrefix(opt, "--") && len(opt) > 2 && opt[1] == 'S')
+				if !attached && j+1 < len(words) {
+					if v, ok := literalOf(words[j+1]); ok {
+						w.Options = append(w.Options, v)
+					} else {
+						w.Options = append(w.Options, "@")
+					}
+				}
+				j = len(words)
+				break
+			}
+			if spec.valueOption(opt) && j+1 < len(words) {
 				if v, ok := literalOf(words[j+1]); ok {
 					w.Options = append(w.Options, v)
 				} else {
@@ -1465,7 +1547,7 @@ func (n *normalizer) unwrap(words []*syntax.Word) ([]*Wrapper, []*Assign, []*syn
 					break
 				}
 				w.Options = append(w.Options, opt)
-				if spec.takesValue(opt) && j+1 < len(words) {
+				if spec.valueOption(opt) && j+1 < len(words) {
 					if v, ok := literalOf(words[j+1]); ok {
 						w.Options = append(w.Options, v)
 					} else {
@@ -1622,6 +1704,20 @@ func (n *normalizer) envAssignWord(w *syntax.Word, lit, via string) (*Assign, bo
 		Literal: true,
 	}
 	return out, true
+}
+
+// valueSyntax returns a literal donation's value as the syntax word the
+// executor judges like any other word's text: the value is a slice of the
+// single literal source word, so a one-part unquoted literal is exact — and
+// the leading tilde it may carry (`env F=~/x cmd`, which bash expands against
+// the host exactly like an assignment) is then visible to wordAssumed. A
+// dynamic value has no syntax word here and yields nil, which judges as not
+// assumed (it is bound unknown anyway, so nothing is decided on it).
+func (a *Assign) valueSyntax() *syntax.Word {
+	if a == nil || a.Value == nil || !a.Value.Literal || a.Value.Value == "" {
+		return nil
+	}
+	return &syntax.Word{Parts: []syntax.WordPart{&syntax.Lit{Value: a.Value.Value}}}
 }
 
 // ===========================================================================

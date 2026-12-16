@@ -223,10 +223,11 @@ func (s *State) externalShellState(assigns []*Assign) *State {
 			continue
 		}
 		w := a.Value
-		v := &Var{Set: true, Export: true, Known: w.Literal && !a.Append, Value: w.Value, Taint: w.Taint}
+		v := &Var{Set: true, Export: true, Known: w.Literal && !a.Append, Value: w.Value, Taint: w.Taint, Assumed: w.Assumed}
 		if a.Append {
 			if prev := s.Get(a.Name); prev != nil {
 				v.Taint = v.Taint.Join(prev.Taint)
+				v.Assumed = v.Assumed || prev.Assumed
 			}
 		}
 		child.Vars[a.Name] = v
@@ -441,6 +442,13 @@ type substInfo struct {
 	// distinguishes a value fetched over the network from the merely-untrusted
 	// output of any command (see partTaint and taintIsNetwork).
 	net bool
+	// assumed records that the substitution's body read a host-assumed value
+	// (a leading tilde, $HOME, an already-assumed variable), so the folded
+	// stdout carries the host's assumption: a variable assigned from it is
+	// assumed, and a `case` pattern held in that variable is undecidable
+	// rather than decided on the assumption (no-silent-miss; see
+	// cmdSubstAssumed and partAssumed).
+	assumed bool
 }
 
 // newCfg builds a fresh expansion configuration bound to the current state.
@@ -658,9 +666,17 @@ func (it *interp) expandFields(w *syntax.Word) expandedWord {
 // performs the assignment with an empty taint, so without this the variable
 // read afterwards lost the provenance of the word that produced it — and a
 // credential read through `${x:=$(cat SECRET)}` reached the egress untainted
-// (Finding 61).
+// (Finding 61). The host-assumed marker is recorded on the same path and is
+// judged independently of the taint: `${x:=~/x}` stores a clean, known value
+// that the shell expanded against the host, so a case pattern read from x must
+// stay undecidable (no-silent-miss). A taint-free early return would drop the
+// marker exactly for the tilde form, which never carries a taint. Like the
+// taint, the marker is applied to the operator's target whether or not the
+// shell ended up assigning (${p:=w} keeps an already-set p): the value then
+// in force is not re-examined, so a pattern over it stays undecidable —
+// conservative, never a miss.
 func (it *interp) applyParamAssignments(w *syntax.Word, taint engine.Taint) {
-	if w == nil || taint.IsBottom() {
+	if w == nil {
 		return
 	}
 	var walk func(parts []syntax.WordPart)
@@ -674,7 +690,12 @@ func (it *interp) applyParamAssignments(w *syntax.Word, taint engine.Taint) {
 					continue
 				}
 				if p.Exp != nil && (p.Exp.Op == syntax.AssignUnset || p.Exp.Op == syntax.AssignUnsetOrNull) {
-					it.state.SetUnknown(p.Param.Value, it.wordTaint(p.Exp.Word))
+					if !taint.IsBottom() {
+						it.state.SetUnknown(p.Param.Value, it.wordTaint(p.Exp.Word))
+					}
+					if it.wordAssumed(p.Exp.Word) {
+						it.state.markAssumed(p.Param.Value, true)
+					}
 				}
 				if p.Exp != nil && p.Exp.Word != nil {
 					walk(p.Exp.Word.Parts)
@@ -1021,15 +1042,35 @@ func (it *interp) wordKnown(w *syntax.Word) bool {
 	return true
 }
 
-// wordAssumed reports whether w reads a host-assumed default.
+// wordAssumed reports whether w reads a host-assumed default: a host
+// parameter ($HOME, …) or a leading unquoted tilde, which the shell expands
+// against the host (`~`, `~/`, `~user`) before the value is stored. The marker
+// MUST follow the expanded value through a copy, a declaration, a `+=` append
+// and a for loop's items, so that a `case` pattern held in such a variable is
+// never decided on the host's assumption (no-silent-miss).
 func (it *interp) wordAssumed(w *syntax.Word) bool {
-	return w != nil && slices.ContainsFunc(w.Parts, it.partAssumed)
+	if w == nil {
+		return false
+	}
+	if wordStartsWithTilde(w) {
+		return true
+	}
+	return slices.ContainsFunc(w.Parts, it.partAssumed)
 }
 
 func (it *interp) partAssumed(p syntax.WordPart) bool {
 	switch p := p.(type) {
 	case *syntax.DblQuoted:
 		return slices.ContainsFunc(p.Parts, it.partAssumed)
+	case *syntax.CmdSubst:
+		// A substitution whose body read a host-assumed value folds that
+		// assumption into its stdout (`p=$(echo ~/x)` stores the host's HOME
+		// expansion). Prefer what the execution recorded; before the
+		// substitution has run, judge the body syntactically.
+		if info, ok := it.cachedSubst(p); ok {
+			return info.assumed
+		}
+		return it.cmdSubstAssumed(p)
 	case *syntax.ParamExp:
 		if v := it.state.Get(p.Param.Value); v != nil && v.Assumed {
 			return true

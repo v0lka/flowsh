@@ -1130,15 +1130,16 @@ func (it *interp) builtinState(name string, argv []string, cmd *Command) {
 			vars = []string{"REPLY"}
 		}
 		for _, n := range vars {
-			it.state.SetUnknown(n, engine.TaintOf(engine.TaintUntrusted))
-			// `read PATH` plants the resolution shadow too: the value the shell
-			// reads into PATH is not statically known, so later command words
-			// resolve through a search path the analysis cannot reconstruct
-			// (dx25).
-			if n == "PATH" {
-				it.resolutionAssign(n, false, false, false, "")
-				it.pathPlantShadow(n, false, "", false, cmd.Pos)
-			}
+			// A nameref read assigns through to its pointee, so the
+			// resolution-sensitive names see the referenced variable.
+			n = it.assignTarget(n)
+			// `read PATH`, `read 'PATH[0]'` and `read 'BASH_CMDS[ls]'` plant
+			// the resolution shadow too: the value the shell reads into PATH is
+			// not statically known, so later command words resolve through a
+			// search path (or a command hash) the analysis cannot reconstruct
+			// (dx25, dx26). The helper selects the resolution-sensitive names
+			// and the scalar-vs-element distinction itself.
+			it.assignBuiltinTarget(n, engine.TaintOf(engine.TaintUntrusted), cmd.Pos)
 		}
 	}
 }

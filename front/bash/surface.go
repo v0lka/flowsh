@@ -835,6 +835,12 @@ func (b *surfaceBuilder) assignField(a *syntax.Assign) Field {
 	if a.Name != nil {
 		f.Text = a.Name.Value
 	}
+	// An array-element assignment writes the element its subscript names, so
+	// the subscript is part of the assignment text: dropping it reported
+	// `a[0]=v` as `a=v`, corrupting the word a consumer reads.
+	if a.Index != nil {
+		f.Text += "[" + rawNode(b.src, a.Index) + "]"
+	}
 	switch {
 	case a.Append:
 		f.Text += "+="
@@ -1313,11 +1319,13 @@ func (b *surfaceBuilder) evalPayload(args []*syntax.Word) (string, bool) {
 // envSplitPayload extracts env's -S/--split-string payload. It scans env's own
 // option prefix starting after the env word at words[envIdx]: value-taking
 // options consume their value, short-option clusters decompose left-to-right,
-// and the scan ends at `--`, a lone `-`, or the first operand (including a
-// NAME=VALUE assignment), so a -S after that operand belongs to the wrapped
-// command. The payload text is the split string's performed text followed by
-// each trailing operand re-quoted as one POSIX single-quoted word; any empty or
-// dynamic contributing word yields no payload.
+// long options resolve through their unambiguous getopt_long prefix, and the
+// scan ends at `--`, a lone `-`, the first operand (including a NAME=VALUE
+// assignment), or a long spelling that names no single env option — so a -S
+// after that operand belongs to the wrapped command. The payload text is the
+// split string's performed text followed by each trailing operand re-quoted
+// as one POSIX single-quoted word; any empty or dynamic contributing word
+// yields no payload.
 func (b *surfaceBuilder) envSplitPayload(words []*syntax.Word, envIdx int) *payloadSpec {
 	if envIdx < 0 || envIdx >= len(words) {
 		return nil
@@ -1332,12 +1340,17 @@ func (b *surfaceBuilder) envSplitPayload(words []*syntax.Word, envIdx int) *payl
 			return nil
 		}
 		if strings.HasPrefix(v, "--") {
-			name, val, attached := v, "", false
-			if k := strings.IndexByte(v, '='); k > 0 {
-				name, val, attached = v[:k], v[k+1:], true
+			// Long options resolve the way getopt_long resolves them: an
+			// unambiguous prefix names the option, so `--s=V`, `--split-s V`
+			// and `--split-str V` are the split string too. A spelling that
+			// binds to no env option, or to several, leaves the words after
+			// it unplaced: no payload is surfaced (never a guess).
+			name, val, attached, ok := envResolveLongOption(v)
+			if !ok {
+				return nil
 			}
 			switch name {
-			case "--split-string":
+			case envSplitStringLong:
 				if attached {
 					return b.finishEnvSplit(words, i+1, val)
 				}

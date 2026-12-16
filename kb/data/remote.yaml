@@ -189,6 +189,16 @@ commands:
       - spec: "--output-directory"
         kind: option
         effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
+      # git-apply(1) / git-am(1) write the index blob the patch's `index`
+      # lines describe to --build-fake-ancestor's FILE — in every form,
+      # including the read flags (--check/--stat/--summary/--numstat) and
+      # either spelling (`--build-fake-ancestor=FILE`, `--build-fake-ancestor
+      # FILE`, or an unambiguous abbreviation the binder resolves). Scoped by
+      # the binder to apply/am; every other subcommand rejects the option (no
+      # write).
+      - spec: "--build-fake-ancestor"
+        kind: option
+        effect: {kind: FSWrite, mode: Direct, valueFrom: flagValue}
       # git-format-patch(1) writes one mbox file per commit (0001-*.patch, or
       # --output/--output-directory's target); git-apply(1) and git-am(1)
       # modify the worktree and the index from a patch; git-archive(1) writes

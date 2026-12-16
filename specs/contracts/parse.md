@@ -346,16 +346,24 @@ after the `env` word):
 - Value-taking options consume their value while scanning: `-u`/`--unset`,
   `-C`/`--chdir`, `-P`, `-a`/`--argv0`, `--env0-from` (separated or attached;
   long forms with `=` carry their value in the same word).
+- Long options are resolved the way GNU env's `getopt_long` resolves them: an
+  unambiguous prefix of a long option names that option. `--s=VALUE`,
+  `--split-s VALUE` and `--split-str VALUE` are therefore the split string (no
+  other env long option starts with `s`), and `--un NAME` is `--unset NAME`. A
+  long spelling that names no env option (`--foo`), or more than one (`--d` is
+  `--debug` or `--default-signal`; `--i` is `--ignore-environment` or
+  `--ignore-signal` — real env reports it ambiguous), is not understood: the
+  scan ends there and no payload is surfaced for the invocation.
 - Short-option clusters decompose left-to-right: each letter is a flag; a
   value-taking letter (`S`, `u`, `C`, `P`, `a`) consumes the rest of the cluster
   as its value, or the next word when it is the last letter (so `-iS CMD` is
   `-i` plus `-S CMD`, and `-Scmd` carries `cmd`). Other letters are boolean
   flags.
 - The split string is found as `-S VALUE`, `-SVALUE`, `--split-string VALUE`, or
-  `--split-string=VALUE`. With no split string in env's own prefix, no payload
-  is surfaced. The scan stops at the split string: every word after its value
-  is a trailing operand (including a `-`-prefixed word such as `-c`), not a
-  further env option.
+  `--split-string=VALUE`, in any of the abbreviations above. With no split
+  string in env's own prefix, no payload is surfaced. The scan stops at the
+  split string: every word after its value is a trailing operand (including a
+  `-`-prefixed word such as `-c`), not a further env option.
 
 If the split string is empty or any contributing word is dynamic, no payload is
 surfaced. Otherwise `Text` is the split string's performed text (the value as

@@ -1549,8 +1549,30 @@ func (it *interp) execFor(c *syntax.ForClause) {
 		if loop.Name != nil {
 			name = loop.Name.Value
 		}
+		// A nameref loop variable assigns through to its pointee (bash: all
+		// assignments to a nameref are performed on the referenced variable), so
+		// `declare -n r=PATH; for r in .; do :; done` really writes PATH. Every
+		// item the loop binds therefore plants the PATH/BASH_CMDS resolution
+		// shadow exactly like a plain assignment does (no-silent-miss).
+		if name != "" {
+			name = it.assignTarget(name)
+		}
+		loopPos := fromMvdanPos(c.Pos())
+		bindLoopVar := func(v string, known, assumed bool) {
+			if name == "" {
+				return
+			}
+			if known {
+				it.state.SetKnown(name, v, engine.TaintBottom())
+			} else {
+				it.state.SetUnknown(name, engine.TaintBottom())
+			}
+			it.state.markAssumed(name, assumed)
+			it.resolutionAssign(name, false, false, known, v)
+			it.pathPlantShadow(name, known, v, false, loopPos)
+		}
 		if !loop.InPos.IsValid() && len(loop.Items) == 0 {
-			it.state.SetUnknown(name, engine.TaintBottom())
+			bindLoopVar("", false, false)
 			it.execStmts(c.Do)
 			it.markTop("for-loop over positional parameters")
 			it.handleLoopCtl()
@@ -1573,7 +1595,7 @@ func (it *interp) execFor(c *syntax.ForClause) {
 			vals = append(vals, ew.fields...)
 		}
 		if !known {
-			it.state.SetUnknown(name, engine.TaintBottom())
+			bindLoopVar("", false, false)
 			it.execStmts(c.Do)
 			it.markTop("for-loop over a dynamically-known word list")
 			it.handleLoopCtl()
@@ -1581,10 +1603,7 @@ func (it *interp) execFor(c *syntax.ForClause) {
 		}
 		for _, v := range vals {
 			it.step()
-			if name != "" {
-				it.state.SetKnown(name, v, engine.TaintBottom())
-				it.state.markAssumed(name, assumed)
-			}
+			bindLoopVar(v, true, assumed)
 			it.execStmts(c.Do)
 			if it.handleLoopCtl() {
 				return
@@ -1700,7 +1719,7 @@ func (it *interp) execCaseWalk(c *syntax.CaseClause) bool {
 	known := true
 	if c.Word != nil {
 		subj, known, _ = it.expandLiteral(c.Word)
-		known = known && !it.wordAssumed(c.Word)
+		known = known && !it.wordAssumed(c.Word) && !wordStartsWithTilde(c.Word)
 	}
 	if !known {
 		for _, item := range c.Items {
@@ -1786,7 +1805,7 @@ func (it *interp) execCaseWalk(c *syntax.CaseClause) bool {
 func (it *interp) caseMatch(subj string, pats []*syntax.Word) (matched, unknown bool) {
 	for _, p := range pats {
 		pat, ok := it.casePattern(p)
-		if !ok || it.wordAssumed(p) {
+		if !ok || it.wordAssumed(p) || wordStartsWithTilde(p) {
 			return false, true
 		}
 		m, ok := globMatch(pat, subj)
@@ -1844,6 +1863,19 @@ func (it *interp) casePattern(p *syntax.Word) (string, bool) {
 		return "", false
 	}
 	return out, true
+}
+
+// wordStartsWithTilde reports whether w's leading unquoted text is a tilde.
+// A leading `~` is expanded by the shell against the host: `~`/`~/` read the
+// assumed $HOME and `~user` reads the user database, so the expansion is a
+// host-assumed value that must never decide a case match (no-silent-miss). A
+// quoted tilde is literal and stays decidable.
+func wordStartsWithTilde(w *syntax.Word) bool {
+	if w == nil || len(w.Parts) == 0 {
+		return false
+	}
+	lit, ok := w.Parts[0].(*syntax.Lit)
+	return ok && strings.HasPrefix(lit.Value, "~")
 }
 
 // patternKnown reports whether a case-pattern word's text is statically
@@ -2018,6 +2050,18 @@ func (it *interp) execDecl(c *syntax.DeclClause) {
 		if name == "" {
 			continue
 		}
+		if !nameref {
+			// `declare -n r=PATH; export r=.` writes through the nameref: bash
+			// performs every assignment and attribute modification to a nameref
+			// on the variable it references, so the resolution-sensitive names
+			// (PATH, BASH_CMDS), the environment effect and the stored value
+			// must all see the pointee. Resolving only in the plain-assignment
+			// path left `export r=.` / `readonly r=.` planting no shadow, so a
+			// later `ls` resolved by name over a replaced PATH (no-silent-miss).
+			// The `-n` declaration itself is the exception: it re-points the
+			// nameref rather than assigning through it.
+			name = it.assignTarget(name)
+		}
 		val, known := "", true
 		taint := engine.TaintBottom()
 		if a.Value != nil {
@@ -2043,6 +2087,25 @@ func (it *interp) execDecl(c *syntax.DeclClause) {
 				it.credentialEnvReads(nil, []*syntax.Word{el.Value})
 			}
 			known = false
+		}
+		assumed := it.wordAssumed(a.Value)
+		if a.Append && a.Index == nil {
+			// `export NAME+=value` / `declare NAME+=value` appends to the
+			// current value like a plain `NAME+=value` does: the previous text,
+			// its provenance and its host-assumed marker are part of the
+			// result, so the stored value, the environment effect and the
+			// resolution state must all see the concatenated value rather than
+			// the appended fragment (Finding 88, no-silent-miss). A previous
+			// value that is not statically known keeps the result unknown.
+			if prev := it.state.Get(name); prev != nil && prev.Set {
+				taint = taint.Join(prev.Taint)
+				if prev.Known {
+					val = prev.Value + val
+					assumed = assumed || prev.Assumed
+				} else {
+					known = false
+				}
+			}
 		}
 		if promptVars[name] && valueReexecutes(a.Value) {
 			// bash re-scans the prompt variable's value on the next traced
@@ -2085,8 +2148,12 @@ func (it *interp) execDecl(c *syntax.DeclClause) {
 		if introducesLocal && it.depth > 0 {
 			newlyLocal = it.declareLocal(name)
 		}
-		it.resolutionAssignScoped(name, a.Index != nil, a.Append, known, val, declLocal)
-		if name == "PATH" && a.Index == nil {
+		// A `PATH[0]=v` / `PATH[@]=v` declaration (or an unpinnable subscript)
+		// rebinds the scalar like `PATH=v`; only a statically >= 1 element write
+		// keeps it and plants nothing (see pathSubscriptKeepsScalar).
+		elementOnly := it.pathIndexKeepsScalar(a.Index)
+		it.resolutionAssignScoped(name, elementOnly, a.Append, known, val, declLocal)
+		if name == "PATH" && !elementOnly {
 			// A leading, persistent PATH plant through the declaration builtins
 			// is the same shadow the plain assignment plants (dx24/dx25).
 			it.pathPlantShadow(name, known, val, a.Append, fromMvdanPos(a.Pos()))
@@ -2135,7 +2202,7 @@ func (it *interp) execDecl(c *syntax.DeclClause) {
 		default:
 			it.state.SetUnknown(name, taint)
 		}
-		it.state.markAssumed(name, it.wordAssumed(a.Value))
+		it.state.markAssumed(name, assumed)
 		if v := it.state.Get(name); v != nil {
 			switch variant {
 			case "export":
@@ -2365,8 +2432,21 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 				}
 			}
 		}
+		// A nameref assignment writes through to the referenced variable (bash
+		// >=4.3: "all references, assignments and attribute modifications to a
+		// nameref are performed on the referenced variable"), so the
+		// resolution-sensitive names (PATH, BASH_CMDS) and the environment
+		// effect must see the pointee, not the nameref spelling. Resolving
+		// only in bindAssignValue left `declare -n r=PATH; r=/tmp/evil` with no
+		// resolution shadow, so a later `rm` reported its own row although the
+		// search path had been replaced (no-silent-miss).
+		name = it.assignTarget(name)
 		as := &Assign{Pos: fromMvdanPos(a.Pos()), Name: name, Append: a.Append}
-		as.Value = &Word{Value: val, Literal: known, Taint: taint}
+		// The host-assumed marker travels with the word: a child shell
+		// (`q="$p" bash -c …`) inherits the prefix assignment through
+		// externalShellState and must keep `case` patterns read from it
+		// undecidable (no-silent-miss).
+		as.Value = &Word{Value: val, Literal: known, Taint: taint, Assumed: it.wordAssumed(a.Value)}
 		assigns = append(assigns, as)
 		ew := envWriteEffect(name, taint)
 		it.effs = append(it.effs, ew)
@@ -2376,8 +2456,13 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 			it.derive(ee, engine.Atom{Kind: engine.AtomLiteral, Text: name, Loc: sourceLoc(as.Pos, it.prog.File)})
 		}
 		// PATH and BASH_CMDS change which binary a LATER name runs (Finding 90).
-		it.resolutionAssign(name, a.Index != nil, a.Append, known, val)
-		if name == "PATH" && a.Index == nil {
+		// `PATH[0]=v`, `PATH[@]=v` and an unpinnable subscript rebind the scalar
+		// exactly like `PATH=v` (bash keeps the scalar in element 0); only a
+		// statically >= 1 element write keeps it, so only that one plants
+		// nothing.
+		elementOnly := it.pathIndexKeepsScalar(a.Index)
+		it.resolutionAssign(name, elementOnly, a.Append, known, val)
+		if name == "PATH" && !elementOnly {
 			// A leading, persistent PATH plant is resolution state the report
 			// must assume even with no later command in sight (dx24/dx25).
 			it.pathPlantShadow(name, known, val, a.Append, as.Pos)
@@ -2444,11 +2529,20 @@ func (it *interp) execCall(c *syntax.CallExpr) {
 			// (`env F=/etc/shadow cat $F`, Finding 114) and to the command
 			// only, exactly like a prefix assignment.
 			restore = append(restore, it.snapshotVar(we.Name))
+			// bash tilde-expands the value of an assignment-shaped argument
+			// (`env F=~/x cmd`) against the host exactly like a prefix
+			// assignment's, so the donation carries the host-assumed marker
+			// into the command's own words and into the state a child shell
+			// inherits (`env F=~/x bash -c 'case … in $F)'` must never be
+			// decided on the assumed $HOME; no-silent-miss).
+			assumed := it.wordAssumed(we.valueSyntax())
 			if we.Value.Literal {
 				it.state.SetKnown(we.Name, we.Value.Value, engine.TaintBottom())
 			} else {
 				it.state.SetUnknown(we.Name, we.Value.Taint)
 			}
+			it.state.markAssumed(we.Name, assumed)
+			we.Value.Assumed = assumed
 		}
 		// `env PATH=… cmd` rebinds the following name in the same invocation —
 		// an empty value makes it search the current directory — so the
@@ -4309,15 +4403,17 @@ func (it *interp) pathPlantShadow(name string, known bool, val string, appendAss
 // command-hash table, so an assignment to either changes what a later command
 // word runs without the report saying so (Findings 76, 90). The assignment's
 // own effect is emitted by the caller; this only records that the name tables
-// can no longer be reconstructed.
-func (it *interp) resolutionAssign(name string, hasIndex, appendAssign, known bool, val string) {
-	it.resolutionAssignScoped(name, hasIndex, appendAssign, known, val, it.inLocalScope(name))
+// can no longer be reconstructed. elementOnly says the write is a `PATH[N]`
+// element write that keeps the scalar (a subscript statically >= 1): it
+// cannot change what a later name resolves to, so it plants nothing.
+func (it *interp) resolutionAssign(name string, elementOnly, appendAssign, known bool, val string) {
+	it.resolutionAssignScoped(name, elementOnly, appendAssign, known, val, it.inLocalScope(name))
 }
 
 // resolutionAssignScoped is resolutionAssign for a caller that knows whether
 // the assignment targets a function-local variable (a declaration builtin can be
 // local without the name being in the active frame yet).
-func (it *interp) resolutionAssignScoped(name string, hasIndex, appendAssign, known bool, val string, local bool) {
+func (it *interp) resolutionAssignScoped(name string, elementOnly, appendAssign, known bool, val string, local bool) {
 	if isBashCMDSName(name) {
 		if known && val == "" {
 			// Clearing the table (or one entry of it) removes bindings; it
@@ -4327,9 +4423,49 @@ func (it *interp) resolutionAssignScoped(name string, hasIndex, appendAssign, kn
 		it.opaqueResolutionScoped("name resolution unbound after a write to BASH_CMDS", local)
 		return
 	}
-	if name == "PATH" && !hasIndex && pathRebinds(known, val, appendAssign) {
+	if name == "PATH" && !elementOnly && pathRebinds(known, val, appendAssign) {
 		it.opaqueResolutionScoped("name resolution unbound after a PATH assignment", local)
 	}
+}
+
+// pathSubscriptKeepsScalar reports whether a `PATH[SUBSCRIPT]` write leaves
+// PATH's scalar value — the value command resolution reads — alone. bash keeps
+// a scalar variable's value in element 0, so `PATH[0]=v` (also `PATH[00]=v`)
+// rebinds it and `PATH[@]=v` / `PATH[*]=v` are the whole-array spelling of the
+// same write (bash >= 4; bash 3.2 rejects them). `PATH[N]=v` with a subscript
+// that is statically the number N >= 1 instead turns PATH into an indexed
+// array whose element 0 keeps the old scalar, so resolution is unchanged. A
+// subscript the analysis cannot pin down — dynamic, or an arithmetic
+// expression — is a rebind: deciding it either way would guess
+// (no-silent-miss).
+func pathSubscriptKeepsScalar(sub string, known bool) bool {
+	if !known {
+		return false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(sub))
+	return err == nil && n >= 1
+}
+
+// pathIndexKeepsScalar is pathSubscriptKeepsScalar for an assignment's
+// subscript; an assignment without a subscript is the scalar write itself.
+// A subscript that is not a plain word or literal (an arithmetic expression
+// such as `1+1`) is not pinned, so it counts as a rebind.
+func (it *interp) pathIndexKeepsScalar(idx syntax.ArithmExpr) bool {
+	if w, ok := idx.(*syntax.Word); ok {
+		sub, known, _ := it.expandLiteral(w)
+		return pathSubscriptKeepsScalar(sub, known)
+	}
+	return false
+}
+
+// splitSubscript splits a `NAME[SUBSCRIPT]` assignment spelling — the form
+// read, printf -v and mapfile take their target in — into the base name and
+// the subscript text. A name without a subscript is its own base.
+func splitSubscript(name string) (base, sub string) {
+	if i := strings.IndexByte(name, '['); i >= 0 && strings.HasSuffix(name, "]") {
+		return name[:i], name[i+1 : len(name)-1]
+	}
+	return name, ""
 }
 
 // unaliasState applies `unalias`. bash's `-a` removes every alias, and an
@@ -4493,6 +4629,27 @@ func (it *interp) arithmSpanHasSubstText(n syntax.Node) bool {
 	return false
 }
 
+// assignBuiltinTarget applies a value-assigning builtin's write (read,
+// printf -v, mapfile/readarray) to a `NAME[SUBSCRIPT]` target: the stored
+// value, the resolution state and the leading PATH plant. A PATH scalar rebind
+// — no subscript, `0`, `@`, `*` or a subscript the analysis cannot pin down —
+// marks the base variable unknown and plants the shadow exactly like
+// `read PATH` does; a statically >= 1 element write keeps the scalar and
+// plants nothing (no-silent-miss).
+func (it *interp) assignBuiltinTarget(name string, taint engine.Taint, pos Pos) {
+	base, sub := splitSubscript(name)
+	elementOnly := pathSubscriptKeepsScalar(sub, sub != "")
+	it.state.SetUnknown(name, taint)
+	if !elementOnly && base == "PATH" && base != name {
+		// `read -r 'PATH[0]'` rebinds the scalar: $PATH is element 0.
+		it.state.SetUnknown(base, taint)
+	}
+	it.resolutionAssign(base, elementOnly, false, false, "")
+	if !elementOnly {
+		it.pathPlantShadow(base, false, "", false, pos)
+	}
+}
+
 // assigningBuiltinState applies the state component of the value-assigning
 // builtins the generic emitter does not model. Each of them writes data into a
 // variable exactly like an assignment, so leaving Σ untouched dropped the data's
@@ -4505,13 +4662,27 @@ func (it *interp) assigningBuiltinState(name string, argv []string, cmd *Command
 		// the positional word after every option AND option value: skipping only
 		// the option letter named "1" for `mapfile -n 1 x` and left the real
 		// array untainted (Finding 82).
-		it.state.SetUnknown(mapfileArrayName(argv), it.mapfileTaint())
+		//
+		// The array name may be a nameref's pointee or a subscripted BASH_CMDS
+		// entry, and the fill is an assignment exactly like `read`'s: a PATH or
+		// BASH_CMDS target therefore plants the resolution shadow too, so a
+		// later command word degrades to ⊤ rather than resolving by name over a
+		// search path the analysis cannot reconstruct (dx25, no-silent-miss).
+		name := it.assignTarget(mapfileArrayName(argv))
+		pos := Pos{}
+		if cmd != nil {
+			pos = cmd.Pos
+		}
+		it.assignBuiltinTarget(name, it.mapfileTaint(), pos)
 
 	case "printf":
 		// `printf -v NAME fmt args…` assigns the formatted text to NAME; the
 		// glued spelling `-vNAME` assigns the same way (dx26).
 		vnames := printfVNames(argv)
 		for _, name := range vnames {
+			// `printf -v NAME` assigns through a nameref to its pointee, so
+			// the resolution-sensitive names see the referenced variable.
+			name = it.assignTarget(name)
 			if promptVars[name] && argvHasSubstText(argv) {
 				// A prompt/trace variable assigned through printf re-executes
 				// its stored substitution on the next traced command, exactly as
@@ -4523,17 +4694,16 @@ func (it *interp) assigningBuiltinState(name string, argv []string, cmd *Command
 				}
 				it.derive(e, engine.Atom{Kind: engine.AtomLiteral, Text: name, Loc: sourceLoc(pos, it.prog.File)})
 			}
-			it.state.SetUnknown(name, it.operandTaint(cmd))
-			// `printf -v PATH …` plants the resolution shadow like any PATH
-			// assignment: the search path is no longer statically known (dx25).
-			if name == "PATH" {
-				it.resolutionAssign(name, false, false, false, "")
-				pos := Pos{}
-				if cmd != nil {
-					pos = cmd.Pos
-				}
-				it.pathPlantShadow(name, false, "", false, pos)
+			// `printf -v PATH …` and `printf -v 'BASH_CMDS[ls]' …` plant the
+			// resolution shadow like any assignment to those names does: the
+			// search path / command hash is no longer statically known (dx25,
+			// dx26). The helper selects the resolution-sensitive names and the
+			// scalar-vs-element distinction itself.
+			pos := Pos{}
+			if cmd != nil {
+				pos = cmd.Pos
 			}
+			it.assignBuiltinTarget(name, it.operandTaint(cmd), pos)
 		}
 		if len(vnames) > 0 {
 			return
@@ -5707,11 +5877,13 @@ func unclosedHeredocTerminator(body string) string {
 
 // captureSubst executes a command-substitution body in a subshell and returns
 // the stdout it folded to, together with whether that stdout is statically
-// known, its provenance, and whether the body itself performed a network effect
-// (the substitution's output is then content that arrived over the network).
-func (it *interp) captureSubst(cs *syntax.CmdSubst) (string, bool, engine.Taint, bool) {
+// known, its provenance, whether the body itself performed a network effect
+// (the substitution's output is then content that arrived over the network),
+// and whether the body read a host-assumed value (the output then carries the
+// host's assumption).
+func (it *interp) captureSubst(cs *syntax.CmdSubst) (string, bool, engine.Taint, bool, bool) {
 	if cs == nil {
-		return "", true, engine.TaintBottom(), false
+		return "", true, engine.TaintBottom(), false, false
 	}
 	savedState := it.state
 	savedOut, savedKnown := it.stdout, it.stdoutKnown
@@ -5745,6 +5917,9 @@ func (it *interp) captureSubst(cs *syntax.CmdSubst) (string, bool, engine.Taint,
 	}
 	out := sb.String()
 	net := stageHasNetEgress(it.effs[effStart:])
+	// Whether the body read a host-assumed value is judged in the body's own
+	// state (its own assignments count), before the subshell is torn down.
+	assumed := it.cmdSubstAssumed(cs)
 
 	it.state = savedState
 	it.stdout, it.stdoutKnown, it.stdoutTaint = savedOut, savedKnown, savedTaint
@@ -5752,7 +5927,34 @@ func (it *interp) captureSubst(cs *syntax.CmdSubst) (string, bool, engine.Taint,
 	it.popLocalScope()
 	it.scopeDepth--
 	it.restoreResolutionScope(savedResolution)
-	return out, known, taint, net
+	return out, known, taint, net, assumed
+}
+
+// cmdSubstAssumed reports whether a command substitution's body reads a
+// host-assumed value — a leading tilde, $HOME, a variable already marked
+// assumed, or a nested substitution that does — so its folded stdout carries
+// the host's assumption (no-silent-miss). The body is walked syntactically
+// against the current state; wordAssumed already descends into a word's parts
+// (nested substitutions included), so the walk stops at every word and does
+// not descend into a nested substitution a second time.
+func (it *interp) cmdSubstAssumed(cs *syntax.CmdSubst) bool {
+	if cs == nil {
+		return false
+	}
+	assumed := false
+	syntax.Walk(cs, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.Word:
+			if it.wordAssumed(n) {
+				assumed = true
+			}
+			return false
+		case *syntax.CmdSubst:
+			return n == cs
+		}
+		return !assumed
+	})
+	return assumed
 }
 
 // execProcSubst executes a process-substitution body in a subshell. It reports
@@ -5818,8 +6020,8 @@ func (it *interp) execSubstOnce(cs *syntax.CmdSubst) substInfo {
 	if info, ok := it.cachedSubst(cs); ok {
 		return info
 	}
-	out, known, taint, net := it.captureSubst(cs)
-	info := substInfo{out: out, known: known, taint: taint, net: net}
+	out, known, taint, net, assumed := it.captureSubst(cs)
+	info := substInfo{out: out, known: known, taint: taint, net: net, assumed: assumed}
 	it.subst[cs] = info
 	if it.substMemo != nil {
 		it.substMemo[cs] = info
@@ -6959,7 +7161,11 @@ func wrapperText(ws []*Wrapper) string {
 // otherwise report CodeExec[⊤] for the benign `env | sort` spelling.
 //
 // `-S`/`--split-string` is excluded: its value is a command string env runs
-// (`env -S 'id'`), not an environment dump, and remains on the ⊤ path.
+// (`env -S 'id'`), not an environment dump, and remains on the ⊤ path. So is
+// any long option word the analysis cannot resolve to an env option: GNU env
+// rejects an unknown or ambiguous spelling, and a variant that accepts one
+// would run with semantics the analysis has not modelled, so the invocation
+// is not known to be a dump (Hard Constraint 3).
 func bareEnvDump(ws []*Wrapper) bool {
 	if len(ws) == 0 {
 		return false
@@ -6969,12 +7175,95 @@ func bareEnvDump(ws []*Wrapper) bool {
 			return false
 		}
 		for _, opt := range w.Options {
-			if opt == "-S" || opt == "--split-string" {
+			if envSplitStringOption(opt) {
 				return false
+			}
+			if strings.HasPrefix(opt, "--") && opt != "--" {
+				if _, _, _, ok := envResolveLongOption(opt); !ok {
+					return false
+				}
 			}
 		}
 	}
 	return true
+}
+
+// envLongOptions is GNU env's long-option table (`env --help`, coreutils 9).
+// env parses its options with getopt_long, which accepts any unambiguous
+// prefix of a long option as that option: `env --s='id'`, `--split-s='id'`
+// and `--split-str='id'` all run the split string exactly like
+// `--split-string='id'`. The signal options are listed so that their prefixes
+// share the resolution space; a spelling that resolves to none of these names,
+// or to several, is not an option the analysis can bound.
+var envLongOptions = []string{
+	"--argv0", "--ignore-environment", "--env0-from", "--null", "--unset",
+	"--chdir", "--split-string", "--block-signal", "--default-signal",
+	"--ignore-signal", "--list-signal-handling", "--debug", "--help", "--version",
+}
+
+// envSplitStringLong is the canonical long spelling of env's split-string option.
+const envSplitStringLong = "--split-string"
+
+// envResolveLongOption resolves a `--` option word the way getopt_long does
+// (Finding 34's rule): an exact spelling binds to itself, a prefix of exactly
+// one long option binds to that option, and a prefix of several (ambiguous —
+// `--d` is `--debug` or `--default-signal`) or of none (unknown) does not
+// bind. An attached `=VALUE`, when present, is returned separately from the
+// canonical name.
+func envResolveLongOption(opt string) (name, value string, attached, ok bool) {
+	if !strings.HasPrefix(opt, "--") || opt == "--" {
+		return "", "", false, false
+	}
+	word := opt
+	if k := strings.IndexByte(opt, '='); k > 0 {
+		word, value, attached = opt[:k], opt[k+1:], true
+	}
+	for _, long := range envLongOptions {
+		if word == long {
+			return long, value, attached, true
+		}
+	}
+	for _, long := range envLongOptions {
+		if !strings.HasPrefix(long, word) {
+			continue
+		}
+		if name != "" {
+			return "", "", false, false
+		}
+		name = long
+	}
+	return name, value, attached, name != ""
+}
+
+// envSplitStringOption reports whether an env option word is the split-string
+// spelling, in every form env accepts: the separate `-S STR` word, the
+// attached `-SSTR`, the long `--split-string[=STR]` under any unambiguous
+// getopt_long abbreviation (`--s=`, `--split-s`, `--split-str`, …), and a
+// short cluster carrying the letter (`-iS'STR'`). The split string is a shell
+// command line the wrapper hands to a child, so the invocation is never a bare
+// environment dump; a spelling that is not recognised here would report only
+// the environment read and silently drop the payload (no-silent-miss).
+func envSplitStringOption(opt string) bool {
+	if opt == "--" || !strings.HasPrefix(opt, "-") || opt == "-" {
+		return false
+	}
+	if strings.HasPrefix(opt, "--") {
+		name, _, _, ok := envResolveLongOption(opt)
+		return ok && name == envSplitStringLong
+	}
+	// Short clusters are read left to right: a value-taking letter makes the
+	// rest of the word its value (`-uS` unsets S, `-aS` passes S as argv0), so
+	// only an `S` that is itself an option letter selects the split string.
+	body := opt[1:]
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case 'S':
+			return true
+		case 'a', 'u', 'C', 'P', 'Q':
+			return false
+		}
+	}
+	return false
 }
 
 // xargsPlaceholderPathish reports whether the replacement placeholder occupies

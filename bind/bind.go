@@ -547,6 +547,7 @@ func (b *Binder) bindCommand(cmd *kb.Command, argv []Arg, stdinTaint engine.Tain
 	}
 	if cmd.Name == "git" {
 		argv = stripUndeclaredGitGlobalOptions(cmd, argv)
+		argv = stripGitPostSubcommandDiffFlags(argv)
 	}
 	operands, matches, unknown, degrade := parseArgs(cmd, argv)
 
@@ -1106,16 +1107,23 @@ func (b *Binder) bindCommand(cmd *kb.Command, argv []Arg, stdinTaint engine.Tain
 	// statistics"). The flags are not part of git's own option vocabulary,
 	// so they surface as unrecognized tokens; the writes they suppress are
 	// re-targeted to the stdout marker or dropped exactly like 7z's -so.
+	// `--build-fake-ancestor=FILE` is the exception: git-apply writes FILE
+	// under the read flags too, so that write (bound by the option's KB row)
+	// survives; in the read form it is the only write kept.
 	if cmd != nil && cmd.Name == "git" {
+		formatPatchStdout := false
+		if hasFlagSpec(specs, "format-patch") {
+			stdout, output := gitFormatPatchStdout(gitOperandValues("format-patch", argv))
+			formatPatchStdout = stdout && !output
+		}
 		switch {
-		case hasFlagSpec(specs, "format-patch") && unknownHas(unknown, "--stdout"):
+		case formatPatchStdout:
 			for i := range out {
 				if out[i].Kind == engine.KindFSWrite {
 					out[i].Target = engine.ScopeOf("-")
 				}
 			}
-		case hasFlagSpec(specs, "apply") && (unknownHas(unknown, "--check") || unknownHas(unknown, "--stat") ||
-			unknownHas(unknown, "--summary") || unknownHas(unknown, "--numstat")):
+		case hasFlagSpec(specs, "apply") && gitApplyReadForm(argv):
 			kept := out[:0]
 			for _, e := range out {
 				if e.Kind != engine.KindFSWrite {
@@ -1123,6 +1131,18 @@ func (b *Binder) bindCommand(cmd *kb.Command, argv []Arg, stdinTaint engine.Tain
 				}
 			}
 			out = kept
+		case hasFlagSpec(specs, "apply"):
+			if read, applies, fake := gitApplyForm(argv); read && !applies && len(fake) > 0 {
+				// The read form writes only --build-fake-ancestor's FILE(s):
+				// the patch's own worktree write is dropped, the option's kept.
+				kept := out[:0]
+				for _, e := range out {
+					if e.Kind != engine.KindFSWrite || keepsFakeAncestorWrite(e, fake) {
+						kept = append(kept, e)
+					}
+				}
+				out = kept
+			}
 		}
 	}
 
@@ -1338,6 +1358,39 @@ func stripUndeclaredGitGlobalOptions(cmd *kb.Command, argv []Arg) []Arg {
 				}
 				continue
 			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// stripGitPostSubcommandDiffFlags removes the boolean diff flags `-C` (find
+// copies) and `-c` (combined diff) once the subcommand is known to belong to
+// the diff-option family. The shared knowledge-base row declares them as
+// value-taking for their pre-subcommand global spelling (`git -C dir …`), and a
+// value-taking match consumes the next argv word even when that word is the
+// `--output=FILE` option (`git diff -C --output=/etc/x HEAD`), which silently
+// dropped a real file write. After the subcommand they take no value, so
+// removing the token leaves the output option bound.
+func stripGitPostSubcommandDiffFlags(argv []Arg) []Arg {
+	sub, ok := gitSubcommandWordInfo(argv)
+	if !ok {
+		return argv
+	}
+	switch sub {
+	case "diff", "log", "show", "format-patch", "whatchanged", "reflog",
+		"diff-tree", "diff-index", "diff-files", "range-diff":
+	default:
+		return argv
+	}
+	idx := gitSubcommandIndex(argv, sub)
+	if idx < 0 {
+		return argv
+	}
+	out := make([]Arg, 0, len(argv))
+	for i, a := range argv {
+		if i > idx && a.Literal && (a.Value == "-C" || a.Value == "-c") {
+			continue
 		}
 		out = append(out, a)
 	}
@@ -3116,6 +3169,21 @@ func archiveListForm(name string, args []Arg) bool {
 			}
 			if longValue[opt] && !attached {
 				i++ // the following word is this option's value
+				continue
+			}
+			if !longValue[opt] && !attached {
+				// An unknown long option may take the next word as its value
+				// even when it starts with `-` (GNU tar's `--exclude -t` is
+				// `--exclude` with the value `-t`, not a list flag). When the
+				// next word is a list-looking token the list-form claim
+				// cannot be made, so the archive write is kept.
+				if i+1 < len(args) && args[i+1].Literal {
+					nv := args[i+1].Value
+					if strings.HasPrefix(nv, "-t") || longList[nv] {
+						return false
+					}
+				}
+				continue
 			}
 			continue
 		}
@@ -3319,14 +3387,23 @@ func gitSubcommandWordInfo(args []Arg) (string, bool) {
 	return "", false
 }
 
-// filterGitOutputMatches scopes git's shared output-file option declarations
-// to the subcommands that give them that meaning (Issue 8, Issue 47): `-o` is
-// an output path only for archive/format-patch (clone's `-o` is the origin
-// name, grep/ls-files' `-o` a boolean flag), and `--output-directory` belongs
-// to archive/format-patch. A dropped long option the subcommand would reject
-// is reported as unrecognized. When the subcommand is dynamic, its identity is
+// filterGitOutputMatches scopes git's shared output-file option declarations to
+// the subcommands that give them that meaning (Issue 8, Issue 47): `-o` is an
+// output path only for archive/format-patch (clone's `-o` is the origin name,
+// grep/ls-files' `-o` a boolean flag), and `--output-directory` belongs to
+// archive/format-patch. A dropped long option the subcommand would reject is
+// reported as unrecognized. When the subcommand is dynamic, its identity is
 // unknown: keep the output-file matches (the write may happen for archive or
 // format-patch) instead of silently dropping them.
+//
+// `--output` is deliberately never dropped: no git subcommand gives it a
+// non-writing meaning, and the diff-option family that accepts it is open
+// (log, show, diff, format-patch, reflog, diff-tree, diff-index, diff-files,
+// rev-list, shortlog, fast-export, stash show, …). A subcommand that rejects
+// it performs no write, so keeping the match only over-reports — the safe
+// side. Dropping it for a subcommand outside a fixed allow-list silently lost
+// real writes (a `--output=/etc/x` truncation reported as a bare process
+// spawn), which is a false negative.
 func filterGitOutputMatches(matches []match, sub string, subLiteral bool, unknown []string) ([]match, []string) {
 	if !subLiteral {
 		return matches, unknown
@@ -3337,13 +3414,22 @@ func filterGitOutputMatches(matches []match, sub string, subLiteral bool, unknow
 		rejectNote := false
 		switch m.param.Spec {
 		case "-o":
-			allowed = sub == "archive" || sub == "format-patch"
+			// A non-writing meaning exists only for these subcommands;
+			// everywhere else -o is an output path or an option the
+			// subcommand rejects (no write).
+			switch sub {
+			case "clone", "grep", "ls-files":
+				allowed = false
+			}
 		case "--output":
-			allowed = sub == "archive" || sub == "format-patch" ||
-				sub == "diff" || sub == "log" || sub == "show"
-			rejectNote = true
+			allowed = true
 		case "--output-directory":
 			allowed = sub == "archive" || sub == "format-patch"
+			rejectNote = true
+		case "--build-fake-ancestor":
+			// Only apply/am accept it; every other subcommand rejects the
+			// invocation and performs no write.
+			allowed = sub == "apply" || sub == "am"
 			rejectNote = true
 		}
 		if allowed {
@@ -3435,14 +3521,20 @@ func gitSubcommandReads(sub string, rest []string) bool {
 	case "checkout":
 		return gitCheckoutReads(rest)
 	case "clean":
-		// A force flag or a pathspec operand writes (a pathspec names what
-		// clean would remove); the bare and dry-run forms read (dx-A3).
-		if has(func(a string) bool {
-			if a == "--force" {
+		// A force flag, an interactive run (which deletes after its prompts)
+		// or a pathspec operand writes (a pathspec names what clean would
+		// remove); the bare and dry-run forms read (dx-A3).
+		dryRun := false
+		if has(func(a string) bool { return a == "--dry-run" || a == "-n" }) {
+			dryRun = true
+		}
+		if !dryRun && has(func(a string) bool {
+			if a == "--force" || a == "--interactive" || a == "-i" {
 				return true
 			}
 			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
-				return strings.Contains(strings.TrimPrefix(a, "-"), "f")
+				body := strings.TrimPrefix(a, "-")
+				return strings.ContainsAny(body, "fi")
 			}
 			return false
 		}) {
@@ -3460,7 +3552,12 @@ func gitSubcommandReads(sub string, rest []string) bool {
 		if len(rest) == 0 {
 			return false
 		}
-		return rest[0] == "list" || rest[0] == "show"
+		if rest[0] != "list" && rest[0] != "show" {
+			return false
+		}
+		// `stash show/list --output=FILE` writes the diff to FILE, so an
+		// output option keeps the row's write instead of stripping it.
+		return !gitHasOutputOption(rest[1:])
 	case "remote":
 		verb := ""
 		for _, a := range rest {
@@ -3476,11 +3573,221 @@ func gitSubcommandReads(sub string, rest []string) bool {
 		}
 		return false
 	case "format-patch":
-		stdout := has(func(a string) bool { return a == "--stdout" })
-		output := has(func(a string) bool {
-			return strings.HasPrefix(a, "--output") || a == "-o" || strings.HasPrefix(a, "-o=")
-		})
+		stdout, output := gitFormatPatchStdout(rest)
 		return stdout && !output
+	}
+	return false
+}
+
+// gitFormatPatchStdout reports whether a `git format-patch` argv carries a
+// real `--stdout` flag and whether it also names an output file or directory.
+// The scan is value-aware: format-patch's value-taking options consume the
+// following word even when it starts with `-`, so `--subject-prefix --stdout`
+// uses `--stdout` as the prefix's value rather than as the flag (git wrote
+// 0001-*.patch into the working directory). `--thread`/`--from` take an
+// optional *attached* value only, so they never consume the next word. The
+// same holds for `--suffix`, `--description-file`, `--filename-max-length`
+// and `--interdiff`, and for any unambiguous abbreviation of a value-taking
+// option (`--suf --stdout` is `--suffix --stdout`, git parse-options'
+// prefix rule): real git wrote `0001-c1--stdout` / `0001-c1.patch` for these
+// spellings while the scan, matching only the full names, saw `--stdout` as
+// the flag and reported no write at all.
+func gitFormatPatchStdout(rest []string) (stdout, output bool) {
+	valueOpts := map[string]bool{
+		"--subject-prefix": true, "--signature": true, "--signature-file": true,
+		"--in-reply-to": true, "--cover-from-description": true, "--start-number": true,
+		"--reroll-count": true, "--to": true, "--cc": true, "--add-header": true,
+		"--output-directory": true, "-o": true, "-v": true, "--base": true,
+		"--range-diff": true, "--creation-factor": true,
+		"--suffix": true, "--description-file": true, "--filename-max-length": true,
+		"--interdiff": true,
+	}
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == "--stdout":
+			stdout = true
+		case a == "--output" || strings.HasPrefix(a, "--output="),
+			a == "--output-directory" || strings.HasPrefix(a, "--output-directory="),
+			a == "-o" || strings.HasPrefix(a, "-o="):
+			output = true
+		}
+		name, hasVal := a, false
+		if k := strings.IndexByte(a, '='); k >= 0 {
+			name, hasVal = a[:k], true
+		}
+		if !hasVal && !valueOpts[name] {
+			// git parse-options accepts an unambiguous prefix of a long
+			// option; a prefix of several value options (or of none) is not
+			// one, and git itself rejects the invocation (no write).
+			if full, ok := gitLongOptionPrefix(name, valueOpts); ok {
+				name = full
+			}
+		}
+		if valueOpts[name] && !hasVal {
+			i++ // the separate value, even when it starts with '-'
+		}
+	}
+	return stdout, output
+}
+
+// gitLongOptionPrefix binds a `--` word to the single option in set of which
+// it is a prefix, the way git's parse-options resolves long-option
+// abbreviations (Finding 34's rule). An exact spelling is its own prefix; a
+// word that prefixes several options (ambiguous — git rejects it) or none
+// binds to nothing.
+func gitLongOptionPrefix(word string, set map[string]bool) (string, bool) {
+	if !strings.HasPrefix(word, "--") || len(word) <= 2 {
+		return "", false
+	}
+	found := ""
+	for name := range set {
+		if strings.HasPrefix(name, word) {
+			if found != "" {
+				return "", false
+			}
+			found = name
+		}
+	}
+	return found, found != ""
+}
+
+// gitApplyLongOptions is git-apply's long-option vocabulary (git-apply(1)),
+// the set an unambiguous abbreviation resolves over (Finding 34's rule): `--s`
+// is ambiguous between --stat and --summary, `--b` between the historical
+// no-op --binary and --build-fake-ancestor, while `--build-fake=` names
+// --build-fake-ancestor. An ambiguous word is rejected by git, so it names
+// nothing here either.
+var gitApplyLongOptions = map[string]bool{
+	"--exclude": true, "--include": true, "--no-add": true, "--add": true,
+	"--stat": true, "--numstat": true, "--summary": true, "--check": true,
+	"--index": true, "--intent-to-add": true, "--cached": true,
+	"--unsafe-paths": true, "--apply": true, "--3way": true, "--ours": true,
+	"--theirs": true, "--union": true, "--build-fake-ancestor": true,
+	"--binary":     true,
+	"--whitespace": true, "--ignore-space-change": true,
+	"--ignore-whitespace": true, "--reverse": true, "--unidiff-zero": true,
+	"--reject": true, "--allow-overlap": true, "--verbose": true,
+	"--quiet": true, "--inaccurate-eof": true, "--recount": true,
+	"--directory": true, "--allow-empty": true,
+}
+
+// gitApplyValueOptions are git-apply's value-taking long options: they consume
+// the next word even when it starts with `-`, so a read flag spelled as such a
+// value (`--exclude --check p.diff`) is data, not a read flag.
+var gitApplyValueOptions = map[string]bool{
+	"--exclude": true, "--include": true, "--directory": true,
+	"--whitespace": true, "--build-fake-ancestor": true,
+}
+
+// gitApplyForm scans a `git apply` invocation. read reports a form that only
+// examines the patch (`--check`, `--stat`, `--summary`, `--numstat`); apply
+// that `--apply` re-enables applying alongside a read flag (git-apply(1):
+// "also apply the patch"); fake holds the FILE operand of every
+// `--build-fake-ancestor`, the index blob the option writes whatever the form,
+// in either spelling and under an unambiguous abbreviation. The scan is
+// value-aware: `-p` and the value options consume the next word even when it
+// starts with `-`, and an attached value (`--exclude=PAT`, `-p2`) is
+// self-contained. A long word that prefixes several options or none names
+// nothing: git rejects the invocation.
+func gitApplyForm(argv []Arg) (read, apply bool, fake []Arg) {
+	i := gitSubcommandIndex(argv, "apply")
+	if i < 0 {
+		return false, false, nil
+	}
+	for j := i + 1; j < len(argv); j++ {
+		a := argv[j]
+		if !a.Literal {
+			continue
+		}
+		v := a.Value
+		if v == "--" {
+			break
+		}
+		name, val, eq := v, "", -1
+		if k := strings.IndexByte(v, '='); k >= 0 {
+			name, val, eq = v[:k], v[k+1:], k
+		}
+		if strings.HasPrefix(name, "--") {
+			full, ok := gitLongOptionPrefix(name, gitApplyLongOptions)
+			if !ok {
+				continue
+			}
+			name = full
+		}
+		switch {
+		case name == "--apply":
+			apply = true
+		case name == "--check" || name == "--stat" || name == "--summary" || name == "--numstat":
+			read = true
+		case name == "-p" || gitApplyValueOptions[name]:
+			switch {
+			case eq >= 0:
+				// attached value (`--exclude=PAT`, `--build-fake=FILE`)
+				if name == "--build-fake-ancestor" {
+					fake = append(fake, Arg{Value: val, Literal: true, Pos: shiftCol(a.Pos, eq+1)})
+				}
+			case gitApplyAttachedValue(v):
+				// attached short form `-p<N>`: self-contained
+			case j+1 < len(argv):
+				// the separate value, even when it starts with '-'
+				if name == "--build-fake-ancestor" {
+					fake = append(fake, argv[j+1])
+				}
+				j++
+			}
+		}
+	}
+	return read, apply, fake
+}
+
+// gitApplyReadForm reports whether a `git apply` invocation only examines the
+// patch and writes nothing: a read flag, no `--apply`, and no
+// `--build-fake-ancestor` (whose FILE is written under the read flags too).
+func gitApplyReadForm(argv []Arg) bool {
+	read, apply, fake := gitApplyForm(argv)
+	return read && !apply && len(fake) == 0
+}
+
+// keepsFakeAncestorWrite reports whether e is a write --build-fake-ancestor
+// declared: its target names one of the option's FILE operands, or is ⊤ (the
+// operand is dynamic). A write whose target cannot be bounded is never dropped.
+func keepsFakeAncestorWrite(e engine.Effect, fake []Arg) bool {
+	for _, f := range fake {
+		if e.Target.IsTop() || (f.Literal && e.Target.Contains(f.Value)) {
+			return true
+		}
+	}
+	return false
+}
+
+// gitApplyAttachedValue reports whether v carries an attached value for one of
+// git-apply's value-taking options: `--exclude=PAT`, `--include=PAT`,
+// `--directory=DIR`, `--whitespace=ACTION`, `--build-fake-ancestor=FILE`, or
+// the attached short form `-p<N>` (the bare `-p` is the separate-value case).
+func gitApplyAttachedValue(v string) bool {
+	for _, prefix := range []string{"--exclude=", "--include=", "--directory=", "--whitespace=", "--build-fake-ancestor="} {
+		if strings.HasPrefix(v, prefix) {
+			return true
+		}
+	}
+	return strings.HasPrefix(v, "-p")
+}
+
+// gitHasOutputOption reports whether a post-subcommand argv carries one of
+// git's output-file options (`--output`, `--output-directory`, `-o`), which
+// make a nominally listing form write a file.
+func gitHasOutputOption(rest []string) bool {
+	for _, a := range rest {
+		switch {
+		case a == "--output" || strings.HasPrefix(a, "--output="),
+			a == "--output-directory" || strings.HasPrefix(a, "--output-directory="),
+			a == "-o" || strings.HasPrefix(a, "-o="):
+			return true
+		}
 	}
 	return false
 }
@@ -3557,6 +3864,7 @@ var gitConfigValueFlags = map[string]bool{
 // key/value pair, is a write (fail closed).
 func gitConfigReads(rest []string) bool {
 	operands := 0
+	readFlag := false
 	for i := 0; i < len(rest); i++ {
 		a := rest[i]
 		if a == "" {
@@ -3574,6 +3882,9 @@ func gitConfigReads(rest []string) bool {
 			if !gitConfigReadFlags[name] && !gitConfigValueFlags[name] {
 				return false
 			}
+			if gitConfigReadFlags[name] {
+				readFlag = true
+			}
 			if gitConfigValueFlags[name] && !hasVal {
 				i++
 			}
@@ -3585,8 +3896,9 @@ func gitConfigReads(rest []string) bool {
 				case 'e':
 					return false
 				case 'l', 'z':
-					// read-only query/format flags
+					readFlag = true // read-only query/format flags
 				case 'f':
+					readFlag = true
 					if j == len(a)-1 {
 						i++
 					}
@@ -3598,6 +3910,14 @@ func gitConfigReads(rest []string) bool {
 			continue
 		}
 		operands++
+		// `git config edit` is the documented synonym of `--edit`: it opens
+		// the editor on the config file (an arbitrary program through
+		// $GIT_EDITOR/core.editor), so it is a mutating form, not a query.
+		// After a query flag the word is the key being read (`git config
+		// --get edit`), which stays a read.
+		if a == "edit" && !readFlag {
+			return false
+		}
 	}
 	return operands <= 1
 }

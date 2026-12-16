@@ -33,7 +33,7 @@ Legacy eight (documented first in `parse-normalize.md`):
 | Wrapper    | value-taking options | lifts env assigns | fixed positional | payload required | default command |
 | ---------- | -------------------- | ----------------- | ---------------- | ---------------- | --------------- |
 | `sudo`     | `-u/--user -g/--group -h/--host -D/--chdir -R/--chroot -p/--prompt -C/--close-from -T/--command-timeout -r/--role -t/--type -U/--other-user` | yes | 0 | — | — |
-| `env`      | `-u/--unset -C/--chdir -S/--split-string` | yes | 0 | — | — |
+| `env`      | `-a/--argv0 -u/--unset -C/--chdir -S/--split-string --env0-from` (long spellings resolve through `getopt_long`'s unambiguous-prefix rule) | yes | 0 | — | — |
 | `nohup`    | — | no | 0 | — | — |
 | `command`  | — | no | 0 | — | — |
 | `nice`     | `-n/--adjustment` | no | 0 | — | — |
@@ -83,6 +83,7 @@ Payload wrappers whose command-less form is a query or usage error — peeled on
 ### Peel rules (`unwrap`)
 
 - `--` and a bare `-` terminate a wrapper's option run. A value attached to an option (`--user=root`, `-uroot`) is not a separate value (`takesValue`); a long option with `=` never consumes the next word.
+- `longResolve` / `valueOption` / `unboundLongOption` (env): a `--` option word is first bound the way GNU env's own `getopt_long` binds it — an unambiguous prefix of a long option names that option — and only then does `valueOption` decide whether the word takes a value. `env --un NAME cmd` therefore consumes `NAME` exactly like `--unset NAME cmd` (`--ch` is `--chdir`, `--ar` is `--argv0`; `-a` and `--env0-from` take a value in their own right). Matching only the exact spelling left the value word as the effective command, so `env --un ls bash -c '…'` was analysed as a bare `ls` and the payload vanished (no-silent-miss). A spelling that binds to no single env option — unknown (`--foo`) or an ambiguous prefix env rejects (`--d` is `--debug` or `--default-signal`) — ends the option run with no effective command (`unboundLongOption`): nothing after it is known to be env's command, and with no command word the wrapper degrades to ⊤ (Hard Constraint 3).
 - A partially dynamic word whose literal prefix names a value-taking option records that option unsatisfied (`@` placeholder) and is absorbed only when its dynamic tail is quoted (one field); an unquoted expansion field-splits, ends the option run, and stays the dynamically-named inner command (`dynamicValueOption`).
 - `fixedUnless`: when any recorded option is in the set, the fixed positional is not consumed (taskset's `-c/--cpu-list` replaces the MASK positional).
 - `fixedIfIn`: the fixed positional is consumed only when its literal text is a member of the set (setarch's ARCH word, from the closed `setarchArchitectures` vocabulary) — consuming the program word as ARCH would bind the payload's first option as a command.
@@ -117,7 +118,9 @@ Shells do **not** attach the command to the option: `bash -c'echo A'` is the sin
 
 A wrapper whose name is not a literal at peel time but resolves through Σ to a known wrapper spelling (`SUDO=sudo; $SUDO …`, the braced `${SUDO} …` alike) elevates exactly as the literal spelling does: the execution path consults the resolver seam for a synthetic wrapper invocation before the ⊤ degradation, so dynamic `sudo` claims PrivEsc (roadmap T0.4).
 
-At execution, a wrapper chain that consumed the whole command line with no `defaultCmd` and no `-c` payload leaves no effective command (`env -S '<cmd>'` unbound, `sudo -i`, `timeout 5`, bare `env`/`xargs` without payload): the executor records a ⊤ effect ("wrapper consumed the whole command line") rather than failing open to an empty report, and still consults the resolver seam for the wrappers' own effects (`elevateWrappers`).
+At execution, a wrapper chain that consumed the whole command line with no `defaultCmd` and no `-c` payload leaves no effective command (`env -S '<cmd>'` unbound, `sudo -i`, `timeout 5`, bare `xargs` without payload): the executor records a ⊤ effect ("wrapper consumed the whole command line") rather than failing open to an empty report, and still consults the resolver seam for the wrappers' own effects (`elevateWrappers`).
+
+A bare `env` is the one exception: with no command word, no split string and every long option resolved to a GNU env option (`getopt_long`'s unambiguous-prefix rule, as the parse contract states it), it prints the environment and is recorded as a whole-environment `EnvRead`. A long spelling that names no env option, or more than one, is not known to be a dump and stays on the ⊤ path.
 
 ## Error Handling
 

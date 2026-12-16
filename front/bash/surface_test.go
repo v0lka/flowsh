@@ -654,6 +654,38 @@ func TestSurfaceV2PayloadKindsAndAssociation(t *testing.T) {
 			},
 		},
 		{
+			// GNU env resolves any unambiguous getopt_long prefix of
+			// --split-string; the surface must resolve the same spellings or
+			// the payload of an abbreviated form is silently not surfaced.
+			"env split-string abbreviated attached", `env --split-str='sh' -c 'npm install x'`,
+			[]wantPayload{
+				{"sh '-c' 'npm install x'", "env", 0, PayloadKindEnvS, 0, -1},
+				{"npm install x", "sh", 1, PayloadKindShellC, -1, 0},
+			},
+		},
+		{
+			"env split-string shortest abbreviation", `env --s='sh' x`,
+			[]wantPayload{{"sh 'x'", "env", 0, PayloadKindEnvS, 0, -1}},
+		},
+		{
+			"env split-string abbreviated separated", `env --split-s 'sh' x`,
+			[]wantPayload{{"sh 'x'", "env", 0, PayloadKindEnvS, 0, -1}},
+		},
+		{
+			"env abbreviated value options before split string", `env --un FOO --ch /tmp --ar y --split-str 'sh' x`,
+			[]wantPayload{{"sh 'x'", "env", 0, PayloadKindEnvS, 0, -1}},
+		},
+		{
+			// An abbreviated value option consumes a command-like value word
+			// exactly like the full spelling does; it is data, not a command.
+			"env abbreviated value option consumes command-like value", `env --un ls --split-str 'sh' x`,
+			[]wantPayload{{"sh 'x'", "env", 0, PayloadKindEnvS, 0, -1}},
+		},
+		{
+			"env flag abbreviations before split string", `env --ignore-e --deb --split-str='sh' x`,
+			[]wantPayload{{"sh 'x'", "env", 0, PayloadKindEnvS, 0, -1}},
+		},
+		{
 			"env short cluster", `env -iS 'sh' -c 'echo hi'`,
 			[]wantPayload{
 				{"sh '-c' 'echo hi'", "env", 0, PayloadKindEnvS, 0, -1},
@@ -752,6 +784,13 @@ func TestSurfaceV2NoEnvSplitPayloadOutsidePrefix(t *testing.T) {
 		`env -S`,
 		`env -S ''`,
 		`env a -S 'sh'`,
+		// A long spelling that names no env option, or more than one, leaves
+		// the words after it unplaced: nothing is surfaced (never a guess).
+		`env --foo='sh' x`,
+		`env --d 'sh' x`,
+		`env --i -S 'sh'`,
+		`env --=x 'sh'`,
+		`env ---s='sh'`,
 	} {
 		s := surfaceOK(t, Bash, src)
 		if len(s.Payloads) != 0 {
@@ -840,6 +879,11 @@ func TestSurfaceV2AdversarialNoPanic(t *testing.T) {
 		`env -uS`,
 		`env --split-string=`,
 		`env --split-string='a b'`,
+		`env --s=`,
+		`env --split-s`,
+		`env --d=`,
+		`env --=x`,
+		`env ---s='sh'`,
 		`env --env0-from X -S 'sh' -c x`,
 		`watch -n`,
 		`watch -n5`,
