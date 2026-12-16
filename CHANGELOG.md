@@ -11,6 +11,161 @@ the two *frozen* wire-contract tags that the analyser emits — `effect-ir/v2`
 frozen contract is called out in the entry that makes it; the contract tags move
 only on a breaking shape change, not on every module release.
 
+## [v0.11.0] - 2026-12-16
+
+A parse-surface release. `api.Parse` grows to `parse-surface/v2` with the
+peeled command view, an AST-derived scope path, typed and segment-associated
+nested-shell payloads, and `env -S`/`watch` payload extraction. The analysis
+closes a batch of silent-miss gaps around `env`'s option grammar, nameref and
+subscripted writes to `PATH`/`BASH_CMDS`, host-assumed `case` patterns,
+sqlite3's archive and dot-command handling, nuget's dynamic verb, `git remote
+show` egress and git writes hidden behind option scoping. The frozen report
+contract tags stay at `effect-ir/v2` and `flowsh/v3`; the parse surface tag
+moves to `parse-surface/v2`.
+
+### Added
+
+- **Parse surface v2 (`parse-surface/v2`).** The public shell parse surface
+  (`api.Parse`) gains four facts a gating consumer previously had to derive
+  itself, all projected from the same frontend tree and wrapper peel the
+  analysis uses, so they cannot drift from it:
+  - **Peeled command view.** `Segment.Args` is the post-peel argument list
+    (leading assignments, wrapper options, fixed wrapper operands and
+    wrapper-supplied assignments removed; the command's own flags and
+    operands kept), `Segment.Env` the environment bound to the effective
+    command in peel order (the segment's leading assignments, then the ones
+    the wrappers supplied) and `Segment.Wrappers` the outer-to-inner
+    `WrapperSummary` chain (name, recorded options, fixed positional
+    operands). `Args`/`Env` are `Field`s with the same quote provenance as
+    `Fields`; `LiteralDollar` on an `Env` word marks a `$` the shell will not
+    expand.
+  - **Scope path.** `Segment.Scope []int` (`scope[0] == 0`, a fresh group
+    number per depth, siblings distinct) names the subshell /
+    command-substitution / process-substitution grouping a segment lives in.
+    It is derived from the AST, so case patterns and arithmetic parentheses
+    never mint a frame.
+  - **Typed, associated payloads.** `ShellPayload.Kind` is one of
+    `PayloadKindShellC` (`shell-c`), `PayloadKindCommandString`
+    (`command-string`), `PayloadKindEval` (`eval`), `PayloadKindEnvS`
+    (`env-s`) or `PayloadKindWatch` (`watch`); only `eval` runs in the
+    current shell. `ShellPayload.SegmentIndex` names the segment that handed
+    the payload on (`-1` when nested), `ShellPayload.ParentIndex` its
+    containing payload (`-1` at top level) and `Segment.Payloads` lists a
+    segment's direct payloads; `Surface.Payloads` stays the flat pre-order
+    list.
+  - **`env -S` and `watch` payloads.** `env -S`/`--split-string` (long
+    spellings under `getopt_long`'s unambiguous-prefix rule) is surfaced as
+    the split string plus its trailing operands, each re-quoted so that
+    re-parsing reproduces env's argv; `watch`'s operand (handed to `sh -c`)
+    is its words joined with single spaces. Both come from statically known
+    operands only — a dynamic operand still yields no payload.
+  The change is additive: every v1 field keeps its name and JSON tag, and
+  `api` stays alias-only (`PayloadKind` and `WrapperSummary` are aliases, the
+  five kind constants are copies, no parser type leaks). Documented in
+  ADR-0023, `specs/contracts/parse.md`, `docs/embedding.md` and
+  `SECURITY.md`.
+
+### Changed
+
+- **The parse-surface contract tag is `parse-surface/v2`.** `SurfaceVersion`
+  moves from `parse-surface/v1`, independently of `ToolVersion` and
+  `SchemaVersion`, so only parse-surface consumers re-check. Existing code
+  keeps compiling and a v1-shaped reader keeps working: the new fields are
+  additive and the golden fixture carries the new tag.
+- **Regression coverage and specifications.** New fixtures and pins cover the
+  v2 surface (`front/bash/surface_test.go`,
+  `front/bash/testdata/surface.golden.json`, `api/parse_test.go`), the `env`
+  grammar, the nameref/subscript plants and the assumed-marker cases
+  (`front/bash/exec_test.go`), and the binder's git, sqlite3 and nuget forms
+  (`bind/refinement_regressions_test.go`); the corpus stays at 697 cases and
+  the latency baseline is unchanged. Specs and docs updated: the parse
+  contract, ADR-0023, `specs/INDEX.md`, `specs/META.md`, the analysis-facade,
+  Bash frontend (README, abstract-exec, parse-normalize, wrappers) and
+  binding specs, `docs/embedding.md` and `SECURITY.md`.
+
+### Fixed
+
+- **`env`'s option grammar follows GNU `getopt_long`.** Long options resolve
+  through their unambiguous prefix, so `env --un ls bash -c '…'` consumes
+  `ls` as `--unset`'s value and binds `bash` as the effective command instead
+  of analysing a bare `ls` whose payload vanished; `-a/--argv0` and
+  `--env0-from` take a value. A split string in any spelling (`-S STR`, the
+  attached `-SSTR`, `--split-string[=STR]`, an abbreviation such as `--s=`,
+  or a short cluster such as `-iS'STR'`) makes the wrapper consume the rest
+  of the line, so trailing words are never bound as a benign effective
+  command. A long spelling that names no single env option (`env --foo cmd`,
+  the ambiguous `env --d cmd`) leaves no effective command and degrades to ⊤,
+  and is never read as a bare environment dump. The surface's `env -S`
+  payload extraction resolves the same abbreviations.
+- **Nameref and subscripted writes to `PATH`/`BASH_CMDS` plant the resolution
+  shadow.** Every assignment through a nameref — a plain `r=/tmp/evil` after
+  `declare -n r=PATH`, `export r=.`, `readonly r=.`, a `for r in …` loop
+  variable, and a `read`/`printf -v`/`mapfile` target — is performed on the
+  pointee, so a later command word degrades to ⊤ instead of resolving by name
+  over a replaced search path. `PATH[0]=v`, `PATH[@]=v`/`PATH[*]=v` and a
+  subscript the analysis cannot pin down rebind the scalar exactly like
+  `PATH=v`; only a statically `N ≥ 1` element write keeps it and plants
+  nothing. `read 'PATH[0]'` and `read 'BASH_CMDS[ls]'` plant the shadow too.
+- **`export NAME+=value` / `declare NAME+=value` append like a plain
+  assignment.** The stored value, its taint, its host-assumed marker and the
+  environment effect all see the concatenated value; an unknown previous
+  value keeps the result unknown.
+- **Host-assumed values never decide a `case` match.** The `Assumed` marker
+  now also follows a leading unquoted tilde (`~`, `~/x`), a command
+  substitution whose body read one (`p=$(echo ~/x)`), an expansion-assignment
+  operator (`: ${p:=~/x}`, judged from the alternate word and applied whether
+  or not the parameter was already set), a prefix assignment a child shell
+  inherits (`q="$p" bash -c …`) and an `env`-donated assignment (`env F=~/x
+  cmd`, whose value bash tilde-expands like an assignment's). A `case`
+  subject or pattern over such a value is undecidable and degrades to ⊤
+  rather than dropping the arm.
+- **`case` patterns expand with bash's pattern rule.** A mixed word such as
+  `[a-z]""` or `"$d"/*` keeps its glob syntax instead of being
+  wholesale-escaped into a pattern that matches nothing (which turned a
+  decided match into a silent drop of the arm); a quoted-only word stays
+  literal (`'[a-z]'`, `"*"`), and a parse-budget panic is re-raised rather
+  than swallowed.
+- **`git remote show` reports its network egress.** Without `-n` the command
+  contacts the named remote: a bare remote name is the egress label, a URL or
+  scp-style address is the target when the host grammar recognises it, and a
+  dynamic, missing or local-path operand keeps the unresolved ⊤ egress. `-n`
+  and the local-only forms (`git remote -v`, `git remote get-url`) contribute
+  nothing.
+- **git writes hidden behind option scoping and read forms are kept.** A
+  post-subcommand diff flag `-C`/`-c` no longer consumes the next word, so
+  `git diff -C --output=/etc/x` keeps its write. `--output` is never dropped
+  (no git subcommand gives it a non-writing meaning) and a dynamic subcommand
+  keeps its output-file matches, while `-o` and `--output-directory` stay
+  scoped to archive/format-patch. `git apply`'s read forms
+  (`--check`/`--stat`/`--summary`/`--numstat`) drop the patch write, `--apply`
+  re-enables it, a read flag spelled as a value-taking option's value is data
+  (`--exclude --check p.diff`), abbreviations resolve over git-apply's own
+  vocabulary (`--build-fake=`, `--st`; the ambiguous `--s` names nothing), and
+  `--build-fake-ancestor=FILE` writes FILE in every form — a new `FSWrite`
+  option row scoped to apply/am, ⊤ for a dynamic FILE. `git format-patch
+  --stdout` drops the patch-file write only when no output file or directory
+  is named, under a value-aware scan (`--subject-prefix --stdout`, `--suf
+  --stdout`). `git config edit` is a mutating form unless it follows a query
+  flag; an interactive `git clean` (`-i`/`--interactive`) writes unless
+  `--dry-run`/`-n`; `git stash show/list --output=FILE` keeps the write. tar's
+  list-form claim fails closed when an unknown long option is followed by a
+  list-looking token (`--exclude -t`).
+- **sqlite3's archive split and dot-command scan fail closed.** The `-A`
+  archive split classifies every word before `-A`: a value-taking option's
+  separate value is skipped, so `sqlite3 -nullvalue -A db "DROP TABLE t"` no
+  longer splits at the `-A` that `-nullvalue` consumes and drops the SQL text,
+  and a dynamic or unknown word ends the split, binding the `-A` tail as SQL
+  operands (a `CodeExec`). Create/update/insert read each archive member;
+  extraction reads the archive and writes the destination directory, never the
+  archive itself. Dot-command parsing tracks SQL string-literal state across
+  lines, so a literal carrying a dot-command shape is data.
+- **nuget's dynamic verb is never `list`.** `nuget sources "$V"` writes
+  NuGet.Config — only the literal `list` and the bare form read it — and a
+  dynamic subcommand word (`nuget "$V" sources`) falls back to the row's
+  fail-closed ⊤ instead of being read as a later literal word.
+- **The parse surface keeps an array subscript in an assignment word.**
+  `a[0]=v` is reported as `a[0]=v`, not `a=v`.
+
 ## [v0.10.3] - 2026-12-15
 
 A corrective release for the v0.10.1 detached-job signal: the blanket ⊤ on
@@ -1319,6 +1474,7 @@ below.
   too coarse to observe the deadline, and widened the repeated-statement source
   so the timeout-to-⊤ path stays covered everywhere (ADR-0013).
 
+[v0.11.0]: https://github.com/v0lka/flowsh/compare/v0.10.3...v0.11.0
 [v0.10.0]: https://github.com/v0lka/flowsh/compare/v0.9.2...v0.10.0
 [v0.9.2]: https://github.com/v0lka/flowsh/compare/v0.9.1...v0.9.2
 [v0.9.1]: https://github.com/v0lka/flowsh/compare/v0.9.0...v0.9.1
