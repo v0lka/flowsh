@@ -30,8 +30,12 @@ func rrHasKindOn(res *bind.Result, kind engine.EffectKind, target string) bool {
 }
 
 func rrHasTopCodeExec(res *bind.Result) bool {
+	return rrHasTopKind(res, engine.KindCodeExec)
+}
+
+func rrHasTopKind(res *bind.Result, kind engine.EffectKind) bool {
 	for _, e := range res.Effects {
-		if e.Kind == engine.KindCodeExec && e.Target.IsTop() {
+		if e.Kind == kind && e.Target.IsTop() {
 			return true
 		}
 	}
@@ -572,6 +576,50 @@ func TestIssue46NugetLocalsAndSources(t *testing.T) {
 	}
 }
 
+// TestFollowUpNugetDynamicSourcesVerb pins the dynamic verb: `nuget sources
+// "$V"` is a verb the analysis did not read, so it must keep the NuGet.Config
+// write — the empty spelling it shares with the bare `list` form must not
+// select the read — and a dynamic word ahead of the subcommand (`nuget "$V"
+// sources`) must fall back to the row's fail-closed ⊤ rather than be read as
+// `nuget sources`.
+func TestFollowUpNugetDynamicSourcesVerb(t *testing.T) {
+	b := newBinder(t)
+	for _, src := range []string{
+		`nuget sources "$V"`,
+		`nuget sources $V`,
+		`nuget sources "$VERB" -Source https://x`,
+	} {
+		res := bindOne(t, b, src)
+		if !rrHasKindOn(res, engine.KindFSWrite, "NuGet.Config") {
+			t.Errorf("%q: dynamic verb lost the NuGet.Config write: %s", src, effectsString(res))
+		}
+		if rrHasKindOn(res, engine.KindFSRead, "NuGet.Config") {
+			t.Errorf("%q: dynamic verb mis-read as `sources list`: %s", src, effectsString(res))
+		}
+	}
+	res := bindOne(t, b, `nuget sources "$VERB" -Source https://x`)
+	if !rrHasKindOn(res, engine.KindNetEgress, "https://x") {
+		t.Errorf("dynamic verb with -Source lost NetEgress: %s", effectsString(res))
+	}
+	res = bindOne(t, b, `nuget sources "$VERB" -ConfigFile /tmp/cfg`)
+	if !rrHasKindOn(res, engine.KindFSWrite, "/tmp/cfg") {
+		t.Errorf("dynamic verb with -ConfigFile lost the config write: %s", effectsString(res))
+	}
+	for _, src := range []string{
+		`nuget "$V" sources`,
+		`nuget "$V" sources list`,
+	} {
+		res := bindOne(t, b, src)
+		if !res.Conservative || !rrHasTopCodeExec(res) {
+			t.Errorf("%q: a dynamic subcommand must fall back to the row's ⊤: %s cons=%v", src, effectsString(res), res.Conservative)
+		}
+	}
+	res = bindOne(t, b, `nuget sources list`)
+	if !rrHasKindOn(res, engine.KindFSRead, "NuGet.Config") || rrHasKind(res, engine.KindFSWrite) {
+		t.Errorf("nuget sources list must stay a read: %s", effectsString(res))
+	}
+}
+
 // Issue 47: --output-directory is scoped to archive/format-patch.
 func TestIssue47GitOutputDirectoryScoping(t *testing.T) {
 	b := newBinder(t)
@@ -660,6 +708,31 @@ func TestFollowUpSQLiteDynamicArchiveTail(t *testing.T) {
 	}
 }
 
+// TestFollowUpSQLiteArchiveSplitFailClosed pins the fail-closed side of the -A
+// split: a value-taking option before -A consumes it as its value, so the SQL
+// text that follows must still be bound as SQL (a CodeExec effect) instead of
+// being dropped into the archive grammar. A known value-taking option with a
+// separate value and a known value-less option both still leave -A at an
+// option boundary, so the archive grammar keeps its precise write.
+func TestFollowUpSQLiteArchiveSplitFailClosed(t *testing.T) {
+	b := newBinder(t)
+	res := bindOne(t, b, `sqlite3 -nullvalue -A db "DROP TABLE t"`)
+	if !rrHasKindOn(res, engine.KindCodeExec, "DROP TABLE t") {
+		t.Errorf("sqlite3 -nullvalue -A: SQL text after the swallowed -A lost CodeExec: %s", effectsString(res))
+	}
+	if !rrHasKind(res, engine.KindFSWrite) {
+		t.Errorf("sqlite3 -nullvalue -A: SQL write channel lost: %s", effectsString(res))
+	}
+	res = bindOne(t, b, `sqlite3 -nullvalue X -A -c -f out.sqlar a.txt`)
+	if !rrHasKindOn(res, engine.KindFSWrite, "out.sqlar") {
+		t.Errorf("sqlite3 -nullvalue X -A -c -f out.sqlar: missing archive FSWrite: %s", effectsString(res))
+	}
+	res = bindOne(t, b, `sqlite3 -echo -A -c -f out.sqlar a.txt`)
+	if !rrHasKindOn(res, engine.KindFSWrite, "out.sqlar") {
+		t.Errorf("sqlite3 -echo -A -c -f out.sqlar: missing archive FSWrite: %s", effectsString(res))
+	}
+}
+
 func TestFollowUpPkgmgrCoordinatesAndAliasAssignment(t *testing.T) {
 	b := newBinder(t)
 	for _, src := range []string{
@@ -742,6 +815,113 @@ func TestFollowUpGitDynamicOutputAndNugetSource(t *testing.T) {
 	for _, e := range res.Effects {
 		if e.Kind == engine.KindNetEgress && !e.Target.IsTop() {
 			t.Errorf("non-literal nuget -Source resolved to %v, want ⊤: %s", e.Target, effectsString(res))
+		}
+	}
+}
+
+// TestFollowUpSQLiteArchiveMemberEffects pins the archive modes' read/write
+// split: create/update/insert read each member they archive, extraction reads
+// the archive and writes the destination directory (never the archive file),
+// and listing reads the archive.
+func TestFollowUpSQLiteArchiveMemberEffects(t *testing.T) {
+	b := newBinder(t)
+	res := bindOne(t, b, `sqlite3 -A -c -f out.sqlar a.txt`)
+	if !rrHasKindOn(res, engine.KindFSRead, "a.txt") {
+		t.Errorf("create lost the member read a.txt: %s", effectsString(res))
+	}
+	if rrHasKindOn(res, engine.KindFSWrite, "a.txt") {
+		t.Errorf("create fabricated a write of the member a.txt: %s", effectsString(res))
+	}
+	res = bindOne(t, b, `sqlite3 -A -x -f arch.sqlar`)
+	if !rrHasKindOn(res, engine.KindFSRead, "arch.sqlar") {
+		t.Errorf("extract lost the archive read arch.sqlar: %s", effectsString(res))
+	}
+	if !rrHasKindOn(res, engine.KindFSWrite, ".") {
+		t.Errorf("extract lost the destination write '.': %s", effectsString(res))
+	}
+	if rrHasKindOn(res, engine.KindFSWrite, "arch.sqlar") {
+		t.Errorf("extract fabricated a write of the archive file: %s", effectsString(res))
+	}
+	res = bindOne(t, b, `sqlite3 -A -x -f arch.sqlar -C /tmp/out`)
+	if !rrHasKindOn(res, engine.KindFSWrite, "/tmp/out") {
+		t.Errorf("extract -C lost the destination write: %s", effectsString(res))
+	}
+}
+
+// TestFollowUpGitRemoteShowEgress pins that `git remote show <name>` contacts
+// the remote it names (a NetEgress, not a local write), that -n suppresses the
+// query, and that the local-only remote forms stay effect-free.
+func TestFollowUpGitRemoteShowEgress(t *testing.T) {
+	b := newBinder(t)
+	res := bindOne(t, b, `git remote show origin`)
+	if !rrHasKindOn(res, engine.KindNetEgress, "origin") {
+		t.Errorf("git remote show origin lost the NetEgress: %s", effectsString(res))
+	}
+	if rrHasKind(res, engine.KindFSWrite) {
+		t.Errorf("git remote show origin kept a write: %s", effectsString(res))
+	}
+	res = bindOne(t, b, `git remote show`)
+	if !rrHasTopKind(res, engine.KindNetEgress) {
+		t.Errorf("git remote show without a name lost the unresolved NetEgress: %s", effectsString(res))
+	}
+	// A URL or scp-style operand is the remote's address itself: git queries it
+	// when no remote bears that name (host probe: "Could not resolve host"),
+	// so it must produce the NetEgress of that address, never an empty report.
+	for _, tc := range []struct{ src, target string }{
+		{`git remote show https://github.com/o/r.git`, "https://github.com/o/r.git"},
+		{`git remote show git@github.com:o/r.git`, "git@github.com:o/r.git"},
+		{`git remote show ssh://git@github.com/o/r.git`, "ssh://git@github.com/o/r.git"},
+	} {
+		res := bindOne(t, b, tc.src)
+		if !rrHasKindOn(res, engine.KindNetEgress, tc.target) {
+			t.Errorf("%q: address-shaped remote lost its NetEgress: %s", tc.src, effectsString(res))
+		}
+		if rrHasKind(res, engine.KindFSWrite) {
+			t.Errorf("%q: address-shaped remote kept a write: %s", tc.src, effectsString(res))
+		}
+	}
+	// A local path, a file: URL or a dynamic name reaches the repository
+	// through the file transport or names an unknown remote: no network
+	// address can be named for it, so the egress stays the unresolved ⊤
+	// instead of vanishing.
+	for _, src := range []string{
+		`git remote show /tmp/other-repo`,
+		`git remote show ../other-repo`,
+		`git remote show file:///tmp/other-repo`,
+		`git remote show "$REMOTE"`,
+	} {
+		res := bindOne(t, b, src)
+		if !rrHasTopKind(res, engine.KindNetEgress) {
+			t.Errorf("%q: an unresolvable remote operand lost the unresolved NetEgress: %s", src, effectsString(res))
+		}
+	}
+	for _, src := range []string{
+		`git remote show -n origin`,
+		`git remote show -n https://github.com/o/r.git`,
+		`git remote -v`,
+		`git remote get-url origin`,
+	} {
+		res := bindOne(t, b, src)
+		if rrHasKind(res, engine.KindNetEgress) {
+			t.Errorf("%q: local remote form fabricated NetEgress: %s", src, effectsString(res))
+		}
+	}
+}
+
+// TestFollowUpSQLiteDotCommandInLiteral pins that a SQL string literal carrying
+// a dot-command shape stays data: sqlite3 executes `SELECT 'a\n.output /tmp/x'`
+// as one SELECT, so the literal must not fabricate the dot-command's write (or
+// its execution ⊤).
+func TestFollowUpSQLiteDotCommandInLiteral(t *testing.T) {
+	b := newBinder(t)
+	for _, src := range []string{
+		"sqlite3 db \"SELECT 'a\n.output /tmp/x'\"",
+		"sqlite3 db \"SELECT 'a\n.backup /tmp/y'\"",
+		"sqlite3 db 'SELECT \"a\n.shell id\"'",
+	} {
+		res := bindOne(t, b, src)
+		if rrHasKind(res, engine.KindFSWrite) || rrHasTopCodeExec(res) {
+			t.Errorf("%q: dot-command text inside a SQL literal fabricated effects: %s", src, effectsString(res))
 		}
 	}
 }

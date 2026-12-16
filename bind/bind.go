@@ -470,7 +470,7 @@ func (b *Binder) bind(c *Call, depth int) *Result {
 			// stripped.
 			effective := res.args
 			if res.command != nil && res.command.Name == "git" {
-				eff = refineGitSubcommandEffects(eff, ms, effective)
+				eff = refineGitSubcommandEffects(res.command, eff, ms, effective)
 			}
 			if res.command != nil {
 				eff = refineStdoutTargetEffects(eff, res.command.Name, effective)
@@ -543,7 +543,7 @@ func (b *Binder) bindCommand(cmd *kb.Command, argv []Arg, stdinTaint engine.Tain
 	// it off before parsing and lower it in sqlite3TextEffects.
 	var sqliteArchiveTail []Arg
 	if cmd.Name == "sqlite3" {
-		argv, sqliteArchiveTail = splitSQLiteArchiveArgs(argv)
+		argv, sqliteArchiveTail = splitSQLiteArchiveArgs(cmd, argv)
 	}
 	if cmd.Name == "git" {
 		argv = stripUndeclaredGitGlobalOptions(cmd, argv)
@@ -3186,7 +3186,7 @@ func stripFSWrite(eff []engine.Effect) []engine.Effect {
 // pathspec, a force flag, a value pair or --hard; format-patch reads only when
 // its --stdout spelling carries no --output (dx-A3). In a read form the row
 // slot's FSWrite is demoted.
-func refineGitSubcommandEffects(eff []engine.Effect, ms []string, args []Arg) []engine.Effect {
+func refineGitSubcommandEffects(cmd *kb.Command, eff []engine.Effect, ms []string, args []Arg) []engine.Effect {
 	sub := ""
 	for _, s := range ms {
 		if gitSubcommandRefined(s) {
@@ -3204,7 +3204,72 @@ func refineGitSubcommandEffects(eff []engine.Effect, ms []string, args []Arg) []
 		}
 		out = append(out, e)
 	}
+	if sub == "remote" {
+		out = append(out, gitRemoteShowEgress(cmd, args)...)
+	}
 	return out
+}
+
+// gitRemoteShowEgress returns the network effect of `git remote show`: without
+// -n the command contacts the named remote (or the default remote when no name
+// is given) to query its HEAD and branches. A literal bare name (`origin`) is
+// the egress target label; any other literal — a URL or scp-style address
+// (`git remote show https://host/o/r.git`, `git remote show git@host:o/r.git`),
+// which git queries directly when no remote of that name is configured — is
+// the target when the host grammar recognises it. A missing or dynamic name,
+// a local path and a literal the grammar rejects all leave the destination
+// unknown, so the effect is the unresolved ⊤ egress rather than a fabricated
+// local path — never an empty report. The local-only forms (`git remote -v`,
+// `git remote get-url`) never contact a remote and contribute nothing.
+func gitRemoteShowEgress(cmd *kb.Command, args []Arg) []engine.Effect {
+	i := gitSubcommandIndex(args, "remote")
+	if i < 0 {
+		return nil
+	}
+	rest := args[i+1:]
+	var operands []Arg
+	for _, a := range rest {
+		if a.Value == "" || strings.HasPrefix(a.Value, "-") {
+			continue
+		}
+		operands = append(operands, a)
+	}
+	if len(operands) == 0 || operands[0].Value != "show" {
+		return nil
+	}
+	for _, a := range rest {
+		if a.Literal && a.Value == "-n" {
+			return nil
+		}
+	}
+	e := engine.Effect{
+		Kind:       engine.KindNetEgress,
+		Target:     engine.ScopeTop(),
+		Mode:       engine.ModeDirect,
+		Certainty:  engine.CertaintyCertain,
+		Taint:      engine.TaintBottom(),
+		Reversible: kb.DefaultReversible(engine.KindNetEgress),
+	}
+	if len(operands) > 1 {
+		name := operands[1]
+		switch {
+		case !name.Literal || name.Value == "":
+			// A dynamic name leaves the contacted remote unknown: keep the
+			// unresolved egress.
+		case remoteCoordinateShaped(cmd, name.Value):
+			e.Target = engine.ScopeOf(name.Value)
+		default:
+			// A URL, an scp-style address or a local path: git uses the word
+			// as the remote's address when no remote bears that name. The host
+			// grammar names the network targets it recognises; a local path
+			// (read through the file transport) or a literal it rejects keeps
+			// the unresolved ⊤ rather than reporting nothing.
+			if eg, keep := engine.FilterEgressTargets(engine.ScopeOf(name.Value), lenientHostDialect(cmd)); keep {
+				e.Target = eg
+			}
+		}
+	}
+	return []engine.Effect{e}
 }
 
 // gitSubcommandRefined lists the git subcommands whose read/write split the

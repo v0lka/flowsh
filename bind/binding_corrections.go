@@ -2309,23 +2309,86 @@ func sqlite3TextEffects(cmd *kb.Command, matches []match, rest []Arg, archiveTai
 	return out, ders
 }
 
+// sqlite3ValueOptions are sqlite3's own value-taking command-line options that
+// the knowledge base does not declare (they set no effect of their own). The
+// list follows sqlite3(1) OPTIONS; an option outside it and outside the KB is
+// unknown, and whether it consumes the following word cannot be decided.
+var sqlite3ValueOptions = map[string]bool{
+	"-alg": true, "-escape": true, "-heap": true, "-hexkey": true,
+	"-key": true, "-lookaside": true, "-maxsize": true, "-mmap": true,
+	"-newline": true, "-nonce": true, "-nullvalue": true,
+	"-pagecache": true, "-screenwidth": true, "-textkey": true,
+	"-vfs": true,
+}
+
+// sqlite3FlagOptions are sqlite3's value-less command-line options the
+// knowledge base does not declare.
+var sqlite3FlagOptions = map[string]bool{
+	"-append": true, "-ascii": true, "-bail": true, "-batch": true,
+	"-box": true, "-column": true, "-deserialize": true, "-echo": true,
+	"-help": true, "-html": true, "-ifexists": true, "-interactive": true,
+	"-json": true, "-line": true, "-list": true, "-markdown": true,
+	"-memtrace": true, "-nofollow": true, "-noheader": true,
+	"-noinit": true, "-no-rowid-in-view": true, "-pcachetrace": true,
+	"-quote": true, "-readonly": true, "-safe": true, "-stats": true,
+	"-table": true, "-tabs": true, "-unsafe-testing": true,
+	"-version": true, "-vfstrace": true, "-zip": true,
+}
+
 // splitSQLiteArchiveArgs splits a `-A ARGS...` invocation (Issue 27): the tail
 // after -A is `.archive`'s argument grammar, not sqlite3's own options and
-// operands. -cmd/-init/-separator values are skipped so their contents do not
-// look like an option.
-func splitSQLiteArchiveArgs(argv []Arg) ([]Arg, []Arg) {
+// operands. The scan classifies every word before -A first: a value-taking
+// option's separate value is skipped so its contents do not look like an
+// option, and a dynamic or unknown word ends the split (fail closed). Without
+// that classification, `sqlite3 -nullvalue -A db "DROP TABLE t"` split at the
+// -A that -nullvalue consumes as its value and dropped the SQL text — the
+// invocation bound only a process spawn (Issue 27 regression). Leaving the argv
+// intact binds the -A and its tail as sqlite3's SQL operands (a CodeExec
+// effect), which is the sound direction.
+func splitSQLiteArchiveArgs(cmd *kb.Command, argv []Arg) ([]Arg, []Arg) {
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		if !a.Literal {
+			// A dynamic word may be an option or an option's value; which
+			// side of a later -A it lands on is not statically known.
+			return argv, nil
+		}
+		v := a.Value
+		if v == "--" {
+			return argv, nil
+		}
+		if v == "-A" {
+			return argv[:i], argv[i+1:]
+		}
+		name, attached := v, false
+		if k := strings.IndexByte(v, '='); k >= 0 {
+			name, attached = v[:k], true
+		}
+		if name == "-" || !strings.HasPrefix(name, "-") {
+			// A positional operand (the database filename, or SQL text after
+			// it): not an option word, and no later -A can be its value.
 			continue
 		}
-		switch a.Value {
-		case "--":
+		takesValue, known := false, false
+		if cmd != nil {
+			if p, ok := cmd.Param(name); ok {
+				known, takesValue = true, p.Kind == kb.ParamOption
+			}
+		}
+		if !known {
+			if sqlite3ValueOptions[name] {
+				known, takesValue = true, true
+			} else if sqlite3FlagOptions[name] {
+				known = true
+			}
+		}
+		if !known {
+			// Unknown option: whether it consumes the next word — and hence
+			// whether a later -A is its value — is undecidable.
 			return argv, nil
-		case "-A":
-			return argv[:i], argv[i+1:]
-		case "-cmd", "-init", "-separator":
-			i++
+		}
+		if takesValue && !attached {
+			i++ // the option's separate value is not an option word
 		}
 	}
 	return argv, nil
@@ -2443,26 +2506,49 @@ type sqlite3Dot struct {
 
 // sqlite3DotCommands returns the dot-commands at the start of the text's lines.
 // sqlite3(1) tolerates whitespace between the dot and the command
-// (`.  backup f`, `.\tbackup f`).
+// (`.  backup f`, `.\tbackup f`). A line whose start lies inside a SQL string
+// literal is literal content, not a dot-command: sqlite3 executes it as part of
+// the statement, so a literal carrying a dot-command shape (a quoted `a\n.output
+// /tmp/x`) must not fabricate the command's effects.
 func sqlite3DotCommands(text string) []sqlite3Dot {
 	var out []sqlite3Dot
+	var quote byte
 	for _, line := range strings.Split(text, "\n") {
 		s := strings.TrimLeft(line, " \t\r")
-		if !strings.HasPrefix(s, ".") {
+		if quote == 0 && strings.HasPrefix(s, ".") {
+			rest := strings.TrimLeft(s[1:], " \t\r")
+			j := 0
+			for j < len(rest) && ((rest[j] >= 'a' && rest[j] <= 'z') || (rest[j] >= 'A' && rest[j] <= 'Z')) {
+				j++
+			}
+			if j > 0 {
+				out = append(out, sqlite3Dot{
+					name: strings.ToLower(rest[:j]),
+					args: strings.TrimSpace(rest[j:]),
+				})
+			}
+			// The dot-command line is not SQL: its quoting is the command's
+			// own, so it neither opens nor closes a SQL string literal.
 			continue
 		}
-		rest := strings.TrimLeft(s[1:], " \t\r")
-		j := 0
-		for j < len(rest) && ((rest[j] >= 'a' && rest[j] <= 'z') || (rest[j] >= 'A' && rest[j] <= 'Z')) {
-			j++
+		// A SQL line: track string-literal state across lines so a literal
+		// containing a newline is not mistaken for a dot-command line.
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if quote != 0 {
+				if c == quote {
+					if i+1 < len(line) && line[i+1] == quote {
+						i++
+					} else {
+						quote = 0
+					}
+				}
+				continue
+			}
+			if c == '\'' || c == '"' {
+				quote = c
+			}
 		}
-		if j == 0 {
-			continue
-		}
-		out = append(out, sqlite3Dot{
-			name: strings.ToLower(rest[:j]),
-			args: strings.TrimSpace(rest[j:]),
-		})
 	}
 	return out
 }
@@ -2906,6 +2992,7 @@ func sqlite3ArchiveEffects(tokens []Arg, db Arg, cmdAtom engine.Atom, rule strin
 		create, update, insert, remove, list, extract, dryrun bool
 		fileArg, dirArg                                       Arg
 		hasFile, hasDir                                       bool
+		members                                               []Arg
 	)
 	takeVal := func(i *int) Arg {
 		if *i+1 < len(tokens) {
@@ -3013,37 +3100,57 @@ func sqlite3ArchiveEffects(tokens []Arg, db Arg, cmdAtom engine.Atom, rule strin
 					k = len(cluster)
 				}
 			}
+		default:
+			// A non-option word is an archive member: a file the create/update/
+			// insert modes read, or a name filter the other modes match.
+			members = append(members, a)
 		}
 	}
 	if dryrun {
 		return nil, nil
 	}
-	writes := create || update || insert || remove || extract
-	target := db
-	if extract {
-		switch {
-		case hasDir:
-			target = dirArg
-		case hasFile:
-			target = fileArg
-		default:
-			target = Arg{Value: ".", Literal: true, Pos: db.Pos}
+	archive := db
+	if hasFile {
+		archive = fileArg
+	}
+	var out []engine.Effect
+	var ders []engine.Derivation
+	add := func(e engine.Effect, d engine.Derivation) {
+		out = append(out, e)
+		ders = append(ders, d)
+	}
+	switch {
+	case extract:
+		// Extraction reads the archive and writes the members it extracts into
+		// the destination directory (the working directory by default), never
+		// the archive file itself.
+		re, rd := sqlite3ReadFileEffect(cmdAtom, archive)
+		add(re, rd)
+		dest := Arg{Value: ".", Literal: true, Pos: db.Pos}
+		if hasDir {
+			dest = dirArg
 		}
-	} else if hasFile {
-		target = fileArg
-	}
-	if writes {
-		e, d := sqlite3WriteTargetEffect(cmdAtom, target, rule)
-		return []engine.Effect{e}, []engine.Derivation{d}
-	}
-	if list {
-		if target.Literal && target.Value == "" {
+		e, d := sqlite3WriteTargetEffect(cmdAtom, dest, rule)
+		add(e, d)
+	case list:
+		if archive.Literal && archive.Value == "" {
 			return nil, nil
 		}
-		e, d := sqlite3FileEffect(cmdAtom, engine.KindFSRead, target, rule)
-		return []engine.Effect{e}, []engine.Derivation{d}
+		e, d := sqlite3FileEffect(cmdAtom, engine.KindFSRead, archive, rule)
+		add(e, d)
+	case create || update || insert || remove:
+		e, d := sqlite3WriteTargetEffect(cmdAtom, archive, rule)
+		add(e, d)
+		if create || update || insert {
+			// The members are the files the archive is built or updated from;
+			// remove/list only match their names.
+			for _, m := range members {
+				re, rd := sqlite3ReadFileEffect(cmdAtom, m)
+				add(re, rd)
+			}
+		}
 	}
-	return nil, nil
+	return out, ders
 }
 
 func sqlite3WriteTargetEffect(cmdAtom engine.Atom, target Arg, rule string) (engine.Effect, engine.Derivation) {
@@ -3125,7 +3232,11 @@ func nugetSpecialEffects(cmd *kb.Command, argv []Arg, cmdAtom engine.Atom, callL
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		if !a.Literal {
-			continue
+			// A dynamic word ahead of the subcommand is the subcommand itself
+			// (`nuget "$V" sources`): the invocation is not one of the two
+			// two-word forms, so it falls back to the row's fail-closed
+			// binding rather than being read as a later literal word.
+			return nil, nil, nil, false
 		}
 		v := a.Value
 		name, hasVal := v, false
@@ -3200,15 +3311,21 @@ func nugetLocalsEffects(rest []Arg, cmdAtom engine.Atom, callLoc engine.SourceLo
 // nugetSourcesEffects lowers `nuget sources <verb>`: add/remove/enable/disable/
 // update write NuGet.Config (or -ConfigFile's path); list reads it. A -Source
 // value is a network destination when it passes the host grammar.
+//
+// A verb the analysis could not read (`nuget sources "$V"`) is an unknown
+// verb, handled like every other non-list spelling: a config write. It must
+// never share the bare form's empty spelling and be read as `list` — a
+// dynamic `add` would then lose its NuGet.Config write (no-silent-miss).
 func nugetSourcesEffects(cmd *kb.Command, rest []Arg, cmdAtom engine.Atom, callLoc engine.SourceLoc) ([]engine.Effect, []engine.Derivation, []string) {
 	verb := ""
+	verbDynamic := false
 	configFile := Arg{Value: "NuGet.Config", Literal: true, Pos: callLoc}
 	var sources []Arg
 	for i := 0; i < len(rest); i++ {
 		a := rest[i]
 		if !a.Literal {
 			if verb == "" {
-				verb = a.Value
+				verbDynamic = true
 			}
 			continue
 		}
@@ -3243,10 +3360,14 @@ func nugetSourcesEffects(cmd *kb.Command, rest []Arg, cmdAtom engine.Atom, callL
 			}
 		}
 	}
+	// Only the literal `list` and the bare form read the file. Every other
+	// spelling writes it, including a verb word the analysis could not read.
 	write := true
-	switch strings.ToLower(verb) {
-	case "list", "":
-		write = false
+	if !verbDynamic {
+		switch strings.ToLower(verb) {
+		case "list", "":
+			write = false
+		}
 	}
 	var out []engine.Effect
 	var ders []engine.Derivation

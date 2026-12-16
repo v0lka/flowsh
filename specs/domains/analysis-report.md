@@ -284,7 +284,7 @@ The facade is consumed by external Go programs through the sibling top-level pac
 
 Because every exported type is a type **alias**, the boundary is transparent — an embedding caller passes `api.Options` where an `analysis.Options` is expected and reads the same `Report` the CLI emits. A consequence of the alias (and not duplicating types) is that a change to an internal type is, by construction, a change to the public API.
 
-The embedding contract is versioned by contract constants, not by the module version: a consumer pins to `Report.SchemaVersion` (`effect-ir/v2`, the effect IR shape) and `Report.ToolVersion` (`flowsh/v3`, the document as a whole), as described in [Report Contract](../contracts/report-json.md), and to `Surface.Version` (`SurfaceVersion`, `parse-surface/v1`) for the parse surface, as described in [Parse Surface](../contracts/parse.md). The report and parse tags move independently.
+The embedding contract is versioned by contract constants, not by the module version: a consumer pins to `Report.SchemaVersion` (`effect-ir/v2`, the effect IR shape) and `Report.ToolVersion` (`flowsh/v3`, the document as a whole), as described in [Report Contract](../contracts/report-json.md), and to `Surface.Version` (`SurfaceVersion`, `parse-surface/v2`) for the parse surface, as described in [Parse Surface](../contracts/parse.md). The report and parse tags move independently.
 
 The corpus harness is deliberately **not** re-exported: `Case`, `LoadCorpus`, `CorpusDir`, `CorpusDirFrom`, `Filter`, the `Group*` constants and `GuardFallClasses` live in the test-only `internal/corpus` package — testing aids, not part of the embedding surface (in-module tests, including the external `engine_test` benchmark, reach them there).
 

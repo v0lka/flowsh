@@ -694,6 +694,55 @@ func TestExecCasePatternUndecidableIsTop(t *testing.T) {
 	}
 }
 
+// TestExecCaseMixedQuotingPattern pins bash's rule for a pattern word that
+// mixes a quoted part with unquoted glob syntax: the quoted text is literal
+// and the unquoted text stays glob syntax, so `[a-z]""` is a class with an
+// empty literal part and `"$d"/*` a quoted prefix followed by a star. An
+// earlier revision escaped the whole word as soon as any part was quoted,
+// decided a non-match and dropped the arm — a silent miss of a destructive
+// command (no-silent-miss). The pure-quoting forms (Finding 37) are pinned on
+// the way: quoted text must stay literal rather than turn into glob syntax.
+func TestExecCaseMixedQuotingPattern(t *testing.T) {
+	r := newResolver(t)
+	for _, src := range []string{
+		`case a in [a-z]"") rm -rf /tmp/z;; esac`,
+		`case ab in [a-z]*|"b") rm -rf /tmp/z;; esac`,
+		`case xb in "x"[a-z]) rm -rf /tmp/z;; esac`,
+		`d=/tmp; case /tmp/x in "$d"/*) rm -rf /tmp/z;; esac`,
+		`case '*' in "*") rm -rf /tmp/z;; esac`,
+		`case '[a-z]' in '[a-z]') rm -rf /tmp/z;; esac`,
+		`s='*'; case abc in $s) rm -rf /tmp/z;; esac`,
+	} {
+		res := bash.ExecBash(src, r)
+		if !hasEffect(res, engine.KindFSWrite, "/tmp/z") {
+			t.Errorf("%q: the matching arm must run (quoted part literal, unquoted part glob): %v", src, effectKeys(res))
+		}
+		if res.Top || res.Conservative {
+			t.Errorf("%q: a decidable match must not degrade to ⊤: %v notes=%v", src, effectKeys(res), res.Notes)
+		}
+	}
+	// The matched arm runs and the default arm does not.
+	res := bash.ExecBash(`d=/tmp; case /tmp/x in "$d"/*) rm -rf /tmp/z;; *) touch /tmp/other;; esac`, r)
+	if !hasEffect(res, engine.KindFSWrite, "/tmp/z") || hasEffect(res, engine.KindFSWrite, "/tmp/other") {
+		t.Errorf("mixed pattern: want only the matched arm's effects, got %v", effectKeys(res))
+	}
+	for _, src := range []string{
+		`case 5 in [a-z]"") rm -rf /tmp/z;; esac`,             // the class does not match
+		`d=/etc; case /tmp/x in "$d"/*) rm -rf /tmp/z;; esac`, // the quoted prefix differs
+		`case 'a-z' in '[a-z]') rm -rf /tmp/z;; esac`,         // quoted class is the six characters
+		`case 'ab' in "*"b) rm -rf /tmp/z;; esac`,             // quoted star is a literal asterisk
+		`s='*'; case abc in "$s") rm -rf /tmp/z;; esac`,       // quoted variable is literal
+	} {
+		res := bash.ExecBash(src, r)
+		if hasEffect(res, engine.KindFSWrite, "/tmp/z") {
+			t.Errorf("%q: a decided non-match must not run the arm: %v", src, effectKeys(res))
+		}
+		if res.Top || res.Conservative {
+			t.Errorf("%q: a decided non-match is a no-op, must not degrade to ⊤: %v notes=%v", src, effectKeys(res), res.Notes)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // trap (an earlier regression)
 // ---------------------------------------------------------------------------

@@ -1803,9 +1803,18 @@ func (it *interp) caseMatch(subj string, pats []*syntax.Word) (matched, unknown 
 	return false, false
 }
 
-// casePattern expands a case pattern word to its pattern text. A pattern word is
-// "known" even when it contains shell glob syntax (a legitimate part of a case
-// pattern), so only a genuinely dynamic word yields ok=false.
+// casePattern expands a case pattern word to the pattern text globMatch
+// evaluates. A pattern word is "known" even when it contains shell glob syntax
+// (a legitimate part of a case pattern), so only a genuinely dynamic word
+// yields ok=false.
+//
+// The expansion follows bash's rule for a pattern word: text produced by a
+// quoted part is literal (its metacharacters are quoted), text produced by an
+// unquoted part keeps its glob syntax. `'[a-z]'` therefore matches the six
+// characters and `"*"` a literal asterisk (Finding 37), while a mixed word such
+// as `[a-z]""` or `"$d"/*` is a class or a star with a literal part — never a
+// wholesale-escaped string that matches nothing, which would turn a decided
+// match into a silent drop of the arm (no-silent-miss).
 func (it *interp) casePattern(p *syntax.Word) (string, bool) {
 	if p == nil {
 		return "", true
@@ -1817,11 +1826,14 @@ func (it *interp) casePattern(p *syntax.Word) (string, bool) {
 	bad := false
 	func() {
 		defer func() {
-			if recover() != nil {
+			if r := recover(); r != nil {
+				if _, isBudget := r.(budgetError); isBudget {
+					panic(r)
+				}
 				bad = true
 			}
 		}()
-		s, err := expand.Literal(it.newCfg(), p)
+		s, err := expand.Pattern(it.newCfg(), p)
 		if err != nil {
 			bad = true
 			return
@@ -1831,42 +1843,7 @@ func (it *interp) casePattern(p *syntax.Word) (string, bool) {
 	if bad {
 		return "", false
 	}
-	// A quoted pattern is literal: `'[a-z]'` matches the six characters, not a
-	// character class, and `"*"` matches a literal asterisk (Finding 37). The
-	// expansion removed the quotes, so the metacharacters are re-escaped.
-	if wordHasQuotedPart(p) {
-		out = escapeGlobMeta(out)
-	}
 	return out, true
-}
-
-// wordHasQuotedPart reports whether a pattern word carries a single- or
-// double-quoted part, whose text is literal rather than glob syntax.
-func wordHasQuotedPart(p *syntax.Word) bool {
-	if p == nil {
-		return false
-	}
-	for _, part := range p.Parts {
-		switch part.(type) {
-		case *syntax.SglQuoted, *syntax.DblQuoted:
-			return true
-		}
-	}
-	return false
-}
-
-// escapeGlobMeta backslash-escapes the glob metacharacters so a literal
-// pattern is matched as the characters it spells.
-func escapeGlobMeta(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		switch r {
-		case '*', '?', '[', ']':
-			b.WriteByte('\\')
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
 }
 
 // patternKnown reports whether a case-pattern word's text is statically
