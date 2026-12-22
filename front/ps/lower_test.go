@@ -289,6 +289,11 @@ func TestParseTimeoutYieldsTop(t *testing.T) {
 	// can resolve it the deadline trips deterministically.
 	const budgetMicros = 1
 
+	// The cases below abandon parse goroutines (the repeated-statement source
+	// parses for ~250 ms); drain the ledger before the test returns so the
+	// next test starts from an empty one (ADR-0024).
+	t.Cleanup(func() { waitForAbandonedParses(t, 0) })
+
 	// shortParse marks a source whose entire parse is shorter than one clock
 	// tick: it can pin the 1 µs deadline only where the clock resolves the
 	// budget (see coarseMonotonicClock). The repeated-statement source spans
@@ -348,6 +353,10 @@ func TestParseTimeoutYieldsTop(t *testing.T) {
 // source is re-parsed sequentially, and only a host that trips the 250 ms
 // budget on every attempt — it cannot give a 13-byte source its budget — skips.
 func TestParseGenerousTimeoutParses(t *testing.T) {
+	// A host-load trip would abandon a goroutine; drain it before the next
+	// test so the ledger starts empty (ADR-0024).
+	t.Cleanup(func() { waitForAbandonedParses(t, 0) })
+
 	top, reason, calls := testutil.RetryParseBudget(func() (bool, string) {
 		p := ParseTimeout("t", `Get-Content x`, DefaultTimeoutMicros)
 		return p.Top, p.Reason
@@ -363,6 +372,10 @@ func TestParseGenerousTimeoutParses(t *testing.T) {
 // TestParseNeverPanics exercises inputs that stress the parser and asserts the
 // frontend always returns a usable Program.
 func TestParseNeverPanics(t *testing.T) {
+	// Pathological inputs may trip the budget and abandon a goroutine; drain
+	// the ledger before the next test (ADR-0024).
+	t.Cleanup(func() { waitForAbandonedParses(t, 0) })
+
 	inputs := []string{
 		"",
 		"   \n\t\n",

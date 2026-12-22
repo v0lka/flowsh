@@ -1,6 +1,9 @@
 package testutil
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // TestParseBudgetTop pins the fail-closed classifier: only a ⊤ whose reason
 // carries the production budget wording is a host-load artifact. Everything
@@ -14,6 +17,7 @@ func TestParseBudgetTop(t *testing.T) {
 		want   bool
 	}{
 		{"budget trip", true, "parse exceeded its 250000 µs budget: treating source as ⊤", true},
+		{"ledger refusal", true, "parse refused: 3 parses abandoned after exceeding their µs budget are still running (limit 3): treating source as ⊤", true},
 		{"concrete result", false, "", false},
 		{"concrete with budget wording", false, "parse exceeded its 250000 µs budget: treating source as ⊤", false},
 		{"grammar failure", true, "a command could not be parsed from the source", false},
@@ -32,7 +36,9 @@ func TestParseBudgetTop(t *testing.T) {
 
 // TestRetryParseBudget pins the retry contract: an attempt is repeated only
 // while its outcome is a parse-budget ⊤, the first non-budget outcome is
-// returned untouched, and the loop is bounded by ParseBudgetAttempts.
+// returned untouched, the loop is bounded by ParseBudgetAttempts, and the
+// attempts are spaced by ParseBudgetRetryPause so a ledger refusal can clear as
+// the abandoned goroutines drain (ADR-0024).
 func TestRetryParseBudget(t *testing.T) {
 	const budgetReason = "parse exceeded its 250000 µs budget: treating source as ⊤"
 
@@ -83,6 +89,23 @@ func TestRetryParseBudget(t *testing.T) {
 		}
 		if !ParseBudgetTop(top, reason) {
 			t.Error("a persistent trip must still be classifiable as a parse-budget ⊤ for the caller to skip on")
+		}
+	})
+
+	t.Run("attempts are spaced by the retry pause", func(t *testing.T) {
+		calls := 0
+		start := time.Now()
+		_, _, _ = RetryParseBudget(func() (bool, string) {
+			calls++
+			if calls == 1 {
+				return true, budgetReason
+			}
+			return false, ""
+		})
+		// time.Sleep never returns early, so one retry must cost at least the
+		// pause; this pins the spacing without asserting an upper bound.
+		if elapsed := time.Since(start); elapsed < ParseBudgetRetryPause {
+			t.Errorf("one retry took %s, want at least the %s pause", elapsed, ParseBudgetRetryPause)
 		}
 	})
 }

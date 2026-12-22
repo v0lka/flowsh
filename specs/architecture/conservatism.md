@@ -186,7 +186,16 @@ iteration/node/depth limits still bound the parse. The 250 ms budget is also far
 above one tick of any host clock, so it is observable everywhere; only a
 sub-tick budget is not, because gotreesitter's deadline poll compares
 `time.Now()` and Windows advances it on the system timer tick (≥ 1 ms) — see
-[ADR-0013](../decisions/0013-windows-clock-tick-parse-budget.md). Lowering is bounded too, and deterministically: the lowerer charges its own
+[ADR-0013](../decisions/0013-windows-clock-tick-parse-budget.md). A timed-out
+parse is abandoned rather than stopped — its goroutine runs until its next
+cancellation poll — so `front/ps` keeps a process-wide ledger of abandoned
+parses that are still outstanding and refuses to start another while three are
+running: that refusal is a ⊤ too (`parse refused: … abandoned … µs budget …`),
+classified as the same host-load artifact as a timeout by the shared test
+tolerance. The ledger is silent — it logs nothing and stores no source text;
+the refusal reason is its only observable output — see
+[ADR-0024](../decisions/0024-abandoned-parse-ledger.md).
+Lowering is bounded too, and deterministically: the lowerer charges its own
 step budget (`defaultBudget = 50000`, `front/ps/lower.go`) and recovers the
 exhaustion panic (`budgetError`) into `l.top("analysis budget exhausted")`,
 keeping the effects discovered so far. Unlike the parse budget it is a step

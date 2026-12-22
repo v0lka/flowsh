@@ -57,6 +57,19 @@ The gate classifies a mismatch before failing:
   - a concrete report that differs, a failure, or a ⊤ for **any other** reason
     (a panic, a grammar failure, an unresolved source) → **real mismatch**, fatal
     exactly as before.
+
+> **Historical record.** As of [ADR-0024](0024-abandoned-parse-ledger.md) the
+> excepted class has a second member: a ⊤ the abandoned-parse ledger refused
+> while three abandoned parses were still outstanding carries the same `µs
+> budget` fragment (`parse refused: … after exceeding their µs budget …`) and
+> is classified, retried and — when every retry is refused too — skipped
+> exactly like a budget trip, because a full ledger is the same host-load
+> artifact one step later. The retries are also no longer back-to-back:
+> `retrySequentially` waits `testutil.ParseBudgetRetryPause` (50 ms) between
+> attempts, since a refusal clears only as the abandoned goroutines drain, so
+> "expected to hold on the first attempt" describes an unloaded host rather
+> than a property the gate relies on. The classifier itself — the fragment
+> match below — is unchanged.
 - Nothing is tolerated for the other dialects: bash and posix run under no
   wall-clock budget, so their results must always match byte for byte.
 

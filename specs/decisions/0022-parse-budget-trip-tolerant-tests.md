@@ -64,6 +64,13 @@ PowerShell source, through one shared definition in the test-only package
   outcome and the number of calls. A concrete result, an error, or a ⊤ for any
   other reason is returned on the first call.
 
+> **Historical record.** As of [ADR-0024](0024-abandoned-parse-ledger.md) the
+> attempts are spaced: `RetryParseBudget` sleeps `ParseBudgetRetryPause`
+> (50 ms) between calls. The budget-⊤ class also gained a second member — a
+> parse the abandoned-parse ledger refused, carried by the same `µs budget`
+> fragment — and such a refusal clears only as the abandoned goroutines drain,
+> so a dense loop would spend every attempt against the same full ledger.
+
 Each suite wraps its parse/analysis entry point in a small tolerance helper
 that uses this classifier:
 
@@ -74,6 +81,12 @@ that uses this classifier:
 - if all four sequential attempts trip the budget (the host cannot give a
   ~30 ms parse 250 ms of CPU at all), the assertion is unmeasurable and the
   test calls `t.Skip` with a message naming the reason and attempt count.
+
+> **Historical record.** Since [ADR-0024](0024-abandoned-parse-ledger.md) the
+> skip has a second trigger: the assertion is likewise unmeasurable when every
+> spaced attempt is refused by a full abandoned-parse ledger — the budget's
+> consequence under the same load, classified by the same fragment — and not
+> only when each attempt itself trips the budget.
 
 Applied at:
 

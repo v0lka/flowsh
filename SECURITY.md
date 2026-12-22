@@ -195,6 +195,7 @@ findings about the current code versus this policy.
 | Risk | Severity | Mitigation / Rationale |
 | ---- | -------- | ---------------------- |
 | Bounded analysis over-approximates: a large but legitimate command hits a step/parse bound and is reported as ⊤ | Medium | Accepted in [ADR-0006](specs/decisions/0006-bounded-abstract-execution.md). ⊤ is the sound outcome (never a wrong-but-confident "benign"); consumers must treat ⊤ as *unknown/dangerous*. |
+| A PowerShell analysis can be refused ⊤ by the abandoned-parse ledger while three abandoned parse goroutines are still outstanding | Low | Accepted resource bound ([ADR-0024](specs/decisions/0024-abandoned-parse-ledger.md)). A parse that trips its wall-clock budget is abandoned, not stopped: its goroutine runs until its next cancellation poll, so the ledger caps the abandoned goroutines at `ps.maxAbandonedParses` 3 plus the parses already in flight when the third slot was taken. A host under sustained load therefore answers ⊤ to further PowerShell analyses until those goroutines exit; ⊤ is the sound outcome, and the refusal reason carries the `µs budget` fragment so the shared test tolerance and the embedding determinism gate retry it exactly as a budget trip. The limit is invisible on an unloaded host — a parse that finishes inside its budget never takes a slot — and the ledger is silent: it logs nothing and stores no source text. |
 | Static, best-effort analysis cannot be sound for every runtime behaviour (dynamic values, environment-dependent behaviour, unknown commands) | Medium | The tool is deliberately conservative: unknown constructs resolve to ⊤ rather than guessing. It informs a decision; it is not a proof of safety. |
 | The knowledge base is hand-verified and therefore inherently incomplete | Medium | Unlisted commands resolve to ⊤ (safe, less precise). Coverage is a precision surface, maintained through reviewed `kb/data/*.yaml` edits. |
 | General-purpose remote/exec clients (`gh`, `aws`, `docker`, `make`, `npm install`, `cargo build`, …) are intentionally bound to a bounded effect set instead of ⊤ | Medium | Deliberate recall-for-precision trade: `kb/coverage_test.go` requires every maintained binary to resolve *without* ⊤, so a composite command stays analysable by its parts instead of collapsing to a whole-command ⊤. Residual: such a client can reach arbitrary endpoints or run arbitrary code, so a bounded, non-⊤ report is **not** proof that the command is confined — a consumer that gates on "no ⊤" must not read it as a guarantee about what the client did. |
@@ -431,7 +432,10 @@ The report deliberately embeds attacker-controlled text. Requirements:
 
 - The analyser itself MUST NOT log; its output is the report on stdout and
   diagnostics on stderr ([cmd/flowsh/main.go](cmd/flowsh/main.go)). Error
-  messages MUST NOT reveal more than the caller already supplied.
+  messages MUST NOT reveal more than the caller already supplied. The
+  abandoned-parse ledger is silent too: it writes no log and stores no source
+  text, and the ⊤ reason of a refused parse is its only observable output
+  ([ADR-0024](specs/decisions/0024-abandoned-parse-ledger.md)).
 - Consumers SHOULD record the verdict for auditability — `tool`, `toolVersion`,
   `schemaVersion`, `top`, `conservative`, `score.grade` — while redacting
   secret-bearing command text.
@@ -758,6 +762,12 @@ They are tailored to this Go code base and its `flowsh` invariants.
 
 - The memoised knowledge base is shared and MUST stay immutable after load; do
   not add mutable shared state to the analysis path ([kb/loader.go](kb/loader.go)).
+  The one sanctioned exception is the PowerShell abandoned-parse ledger
+  (`front/ps.abandonedLedger`, [ADR-0024](specs/decisions/0024-abandoned-parse-ledger.md)):
+  a process-wide count of parse goroutines the wall-clock deadline has abandoned
+  and that have not exited yet. It stores no analysed text, it is written only
+  by the budgeted parse path, and its only effect on a report is to push a
+  refused parse toward ⊤ — never toward a benign verdict.
 - Never remove, raise, or bypass the analysis bounds to gain precision; bounds
   are a robustness contract. The named limits are the step budget
   (`defaultBudget` 50000, defined separately in `front/bash`, `front/js` and
@@ -775,8 +785,10 @@ They are tailored to this Go code base and its `flowsh` invariants.
   4096 and `maxPayloadDepth` 4; PowerShell `maxSourceBytes` 64 KiB,
   `maxSourceLine` 4 KiB and `maxNestingDepth` 256), the bash brace-expansion
   estimator caps
-  (`maxBraceDepth` 16, `maxExpandedFields` 4096), and the parse clocks
-  (`ps.DefaultTimeoutMicros` 250 ms, `js.parseTimeoutMicros` 2 s).
+  (`maxBraceDepth` 16, `maxExpandedFields` 4096), the parse clocks
+  (`ps.DefaultTimeoutMicros` 250 ms, `js.parseTimeoutMicros` 2 s), and the
+  abandoned-parse ledger (`ps.maxAbandonedParses` 3,
+  [ADR-0024](specs/decisions/0024-abandoned-parse-ledger.md)).
   The one build-conditional budget is the race build's disabled PowerShell wall
   clock (see **Input Validation & Parsing Robustness**); it is not a licence to
   weaken any other bound.
@@ -1028,3 +1040,4 @@ repository:
 | 2026-11-08 | @v0lka  | `v0.8.0` release cut: supported-version table moved to `v0.8.x`, with `v0.7.x` marked unsupported per this policy's own rule that only the most recent minor line receives security fixes; the "ahead of the last tag" caveat replaced by a statement that the policy now describes the `v0.8.0` release, while keeping the warning that the frozen contract tags did not move between `v0.7.0` and `v0.8.0`, so a report envelope cannot distinguish the two builds even though they can report different effects for the same input |
 | 2026-12-14 | @v0lka  | Documented the public parse surface: added `api.Parse`, `api.ErrParseUnsupportedLang` and the parse-surface types (`Surface`, `Variant`, `Segment`, `Field`, `RedirectOp`, `ShellPayload`, `QuoteKind`, `QuoteState`, `QuoteStepper`) to the Library API inventory and the attack surface, reworded the interpretation rule to permit a `Surface` (parse) output beside the `Report` (analysis), and noted the parse path is the same bounded, panic-recovering, no-execution parser path |
 | 2026-12-15 | @v0lka  | Repository-wide update to the `v0.10.0` release: moved the supported-version table to `v0.10.x`/`v0.9.x` and described the `v0.9.2`→`v0.10.0` delta; recorded the public parse surface (`api.Parse`, `SurfaceVersion` `parse-surface/v1`) as an asset, output and independently versioned contract; enumerated all nine corpus groups and the 697-case pin; documented `maxPayloadDepth` 4, shell `-c` recursion, SSH remote-command handling, the download-cradle pass and the bounded package-manager exemption as attack-surface/architecture facts and accepted trade-offs; added the workflow-action SHA-pinning supply-chain rule; extended the AI-agent hard constraints and configuration table accordingly |
+| 2026-12-22 | @v0lka  | Recorded the PowerShell abandoned-parse ledger ([ADR-0024](specs/decisions/0024-abandoned-parse-ledger.md)): `ps.maxAbandonedParses` 3 added to the named limits, the ledger named as the one sanctioned piece of mutable shared state on the analysis path, its refusal under load recorded as an accepted trade-off, and its silence noted under the no-analyser-logging rule |

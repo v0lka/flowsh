@@ -31,10 +31,11 @@ For formats and update rules, see [META.md](META.md). For how to use the system,
 | Change the CI latency/recall gate or its baseline | [Engine](domains/engine/README.md), [ADR-0015](decisions/0015-per-host-latency-reference.md) |
 | Change the knowledge-base load-budget gate | [Knowledge Base](domains/knowledge-base.md), [ADR-0016](decisions/0016-kb-load-budget-release-headroom.md) |
 | Change how a test tolerates a PowerShell parse-budget trip | [PowerShell Frontend](domains/powershell-frontend.md), [ADR-0019](decisions/0019-determinism-gate-parse-budget-trip.md), [ADR-0022](decisions/0022-parse-budget-trip-tolerant-tests.md) |
+| Change the abandoned-parse ledger (the bound on parse goroutines still running after their deadline) or its refusal reason | [PowerShell Frontend](domains/powershell-frontend.md), [ADR-0024](decisions/0024-abandoned-parse-ledger.md) |
 | Understand the end-to-end pipeline | [Data Flow](architecture/data-flow.md) |
 | Understand the layering / import rules | [Layer Architecture](architecture/layers.md) |
 | Understand degrade-to-⊤ semantics | [Conservatism](architecture/conservatism.md) |
-| Understand why the IR is frozen / the KB is embedded / ⊤ is used / one module / the tool is named `flowsh` / public analysis and policy packages exist | [Decisions](decisions/_template.md) (ADR-0001 … ADR-0020) |
+| Understand why the IR is frozen / the KB is embedded / ⊤ is used / one module / the tool is named `flowsh` / public analysis and policy packages exist / abandoned parses are bounded by a ledger | [Decisions](decisions/_template.md) (ADR-0001 … ADR-0024) |
 | Add a new spec document | [META.md](META.md), [WORKFLOW.md](WORKFLOW.md) |
 
 ## Dependency Graph
@@ -82,6 +83,7 @@ Spec-level view of the layered system (arrows point from a layer to what it depe
               0017 report-policy-package 0018 javascript-semantic-kernel
               0019 determinism-gate 0020 js-filesystem-models 0021 public-parse-surface
               0022 parse-budget-test-tolerance 0023 parse-surface-v2
+              0024 abandoned-parse-ledger
 ```
 
 ## Directory Listing
@@ -148,7 +150,8 @@ specs/
     ├── 0020-javascript-filesystem-models.md
     ├── 0021-public-parse-surface.md
     ├── 0022-parse-budget-trip-tolerant-tests.md
-    └── 0023-parse-surface-v2-peeled-scope-payloads.md
+    ├── 0023-parse-surface-v2-peeled-scope-payloads.md
+    └── 0024-abandoned-parse-ledger.md
 ```
 
 ## Full File List
@@ -190,6 +193,7 @@ Every spec file, by path relative to `specs/`:
 - `decisions/0021-public-parse-surface.md`
 - `decisions/0022-parse-budget-trip-tolerant-tests.md`
 - `decisions/0023-parse-surface-v2-peeled-scope-payloads.md`
+- `decisions/0024-abandoned-parse-ledger.md`
 - `domains/analysis-report.md`
 - `domains/bash-frontend/README.md`
 - `domains/bash-frontend/abstract-exec.md`

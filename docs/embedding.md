@@ -94,6 +94,30 @@ unanalysable input does not fail, it degrades to ⊤ and sets `Report.Top`. Only
 `NewAnalyzer` (the one-time knowledge-base load) and `Encode` (report
 validation) return errors. The snippet above also imports `os`.
 
+### Concurrent analyses and the PowerShell parse budget
+
+`Analyze` is safe to call from many goroutines, and on an unloaded host
+concurrent analyses do not change one another's results. A PowerShell parse
+runs under a wall-clock budget, and a parse that trips it is abandoned rather
+than stopped: its goroutine runs until its next cancellation poll. `front/ps`
+therefore keeps a process-wide ledger of abandoned parses still outstanding
+and, while three of them (`maxAbandonedParses = 3`) are outstanding, answers
+the next PowerShell analysis with ⊤ — without starting another parse — and the
+reason
+
+```
+parse refused: 3 parses abandoned after exceeding their µs budget are still running (limit 3): treating source as ⊤
+```
+
+The refusal is a host-load artifact exactly like a budget timeout: retry the
+analysis, and it clears as the abandoned goroutines exit (typically
+milliseconds). On an unloaded host it does not happen — a parse that finishes
+inside its budget never takes a ledger slot — and the bound is at most three
+abandoned parses plus the parses that were already in flight when the third
+slot was taken. The ledger itself is silent; the report's `reason` is its only
+observable output. See
+[ADR-0024](../specs/decisions/0024-abandoned-parse-ledger.md).
+
 ## Choosing the dialect
 
 The dialect is an `api.Lang`. Use the constants, or map a user-supplied name

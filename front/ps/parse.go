@@ -16,6 +16,15 @@
 // Top=true with a human-readable Reason, so that Lower emits ⊤ (CodeExec) and
 // nothing else.
 //
+// A timed-out parse is abandoned, not stopped: the goroutine running it is left
+// to observe the cancellation flag at its next poll and exit, which on the
+// grammar's super-linear paths can take seconds. The process-wide
+// abandoned-parse ledger (ADR-0024) bounds how many such goroutines may be
+// outstanding at once; while three abandoned parses are outstanding,
+// ParseTimeout degrades to ⊤ without starting another. The ledger is silent:
+// it writes no log and keeps no source text, and its only observable output is
+// the ⊤ reason of a refused parse.
+//
 // Dependency direction is one-way: this package is a frontend and may import
 // the frontend-agnostic core (github.com/v0lka/flowsh/engine), never the other
 // way around. It does not import the bash frontend or the binder: PowerShell
@@ -26,6 +35,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -509,6 +519,17 @@ func Parse(name, src string) *Program { return ParseTimeout(name, src, parseBudg
 // ParseTimeout is Parse with an explicit per-parse budget in microseconds. A
 // timeoutMicros of 0 disables the timeout (not recommended for untrusted
 // input).
+//
+// A budgeted parse that trips its deadline is abandoned (see parseWithBudget)
+// and counts on the abandoned-parse ledger; while maxAbandonedParses abandoned
+// goroutines are still outstanding, ParseTimeout does not start another and
+// answers ⊤ with a reason that names the ledger (ADR-0024). A parse that
+// returns inside its budget never takes a slot, so the limit is invisible on
+// an unloaded host: a refusal requires a host that has already failed to give
+// three parses their budget. The refusal reason deliberately carries the same
+// `µs budget` fragment as a timeout, because it is the same host-load artifact
+// one step removed: the tests that tolerate a budget trip (internal/testutil,
+// ADR-0019/ADR-0022) must tolerate it too.
 func ParseTimeout(name, src string, timeoutMicros uint64) (prog *Program) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -527,7 +548,7 @@ func ParseTimeout(name, src string, timeoutMicros uint64) (prog *Program) {
 	if lang == nil {
 		return topProgram(name, src, Pos{}, "powershell grammar unavailable")
 	}
-	parser := gotreesitter.NewParser(lang)
+	parser := newTreeSitterParser(lang)
 	parser.SetTimeoutMicros(timeoutMicros)
 
 	// The `.Where{ … }` operator shorthand is rewritten into the call form
@@ -537,9 +558,12 @@ func ParseTimeout(name, src string, timeoutMicros uint64) (prog *Program) {
 	// wrote. prog.Source below stays the original text for the same reason.
 	norm, pmap := normalizeSource(src)
 
-	tree, err, timedOut := parseWithBudget(parser, []byte(norm), timeoutMicros)
-	if timedOut {
-		return topProgram(name, src, Pos{}, fmt.Sprintf("parse exceeded its %d µs budget: treating source as ⊤", timeoutMicros))
+	tree, stop, err := parseWithBudget(parser, []byte(norm), timeoutMicros)
+	if stop != nil {
+		if stop.timedOut {
+			return topProgram(name, src, Pos{}, fmt.Sprintf("parse exceeded its %d µs budget: treating source as ⊤", timeoutMicros))
+		}
+		return topProgram(name, src, Pos{}, refusedParseReason(stop.abandoned))
 	}
 	if err != nil {
 		return topProgram(name, src, Pos{}, err.Error())
@@ -858,6 +882,145 @@ func topProgram(name, src string, errPos Pos, reason string) *Program {
 	return p
 }
 
+// ===========================================================================
+// Parser seam
+// ===========================================================================
+
+// treeSitterParser is the slice of *gotreesitter.Parser the budgeted parse
+// path drives: ParseTimeout builds one through newTreeSitterParser and
+// parseWithBudget runs it. It exists so a test can substitute a parser whose
+// Parse never returns (TestAbandonedParseLedgerRefusesFourthParse): the real
+// parser's abandoned goroutines stop at their next cancellation poll, which is
+// far too soon to show that the ledger refuses to start a fourth one.
+type treeSitterParser interface {
+	Parse(src []byte) (*gotreesitter.Tree, error)
+	SetTimeoutMicros(timeoutMicros uint64)
+	SetCancellationFlag(flag *uint32)
+}
+
+// newTreeSitterParser builds the production parser for lang. It is a package
+// variable so the ledger test can substitute a blocking fake; production code
+// never reassigns it.
+var newTreeSitterParser = func(lang *gotreesitter.Language) treeSitterParser {
+	return gotreesitter.NewParser(lang)
+}
+
+// ===========================================================================
+// Abandoned-parse ledger (ADR-0024)
+// ===========================================================================
+
+// maxAbandonedParses bounds the parse goroutines the deadline has abandoned
+// that have not exited yet. An abandoned parse is not stopped — it stops at
+// its next cancellation poll, and the grammar's recursive tree-materialisation
+// paths can run for seconds between polls (see parseWithBudget) — so without
+// a bound a stream of pathological sources under load accumulates goroutines
+// that are each still burning CPU.
+//
+// The ledger counts abandonments, not concurrency: a budgeted parse that
+// returns inside its budget never takes a slot, so the limit is invisible on
+// an unloaded host however many analyses run at once. It takes effect only
+// once the host has already failed to give three parses their budget: while
+// three abandoned goroutines are outstanding, the next budgeted parse is
+// refused ⊤ before it starts. The check is a plain read and the slot is taken
+// later, by the deadline that abandons the parse, so parses that were already
+// in flight when the third slot was taken may still be abandoned. The bound is
+// therefore at most maxAbandonedParses plus the parses that were in flight at
+// that moment, and it heals as the abandoned goroutines exit. The ledger is
+// not a cumulative trip counter: a host that recovers parses normally again.
+const maxAbandonedParses = 3
+
+// abandonedLedgerT is the process-wide abandoned-parse ledger.
+type abandonedLedgerT struct {
+	// abandoned counts parse goroutines the deadline has abandoned that have
+	// not exited yet. It is the one piece of mutable shared state SECURITY.md
+	// sanctions on the analysis path (Concurrency & Resource Bounds): it
+	// stores no source text, and its only effect on a report is to push a
+	// refused parse toward ⊤.
+	abandoned atomic.Int64
+}
+
+var abandonedLedger abandonedLedgerT
+
+// count reports the ledger's current count and whether it is full. One read
+// serves both the refusal decision and the refusal reason, so a ledger that is
+// draining cannot produce a reason whose count is below the limit.
+func (l *abandonedLedgerT) count() (abandoned int64, full bool) {
+	abandoned = l.abandoned.Load()
+	return abandoned, abandoned >= maxAbandonedParses
+}
+
+// parseAttempt tracks one budgeted parse's relation to the abandoned-parse
+// ledger. The deadline and the parse goroutine race to be the first to leave
+// the running state, and whichever wins decides whether the goroutine ever
+// held a slot.
+type parseAttempt struct {
+	// state is one of attemptRunning, attemptAbandoned or attemptExited. mu
+	// makes the state change and the ledger update one step, so the count can
+	// never include a goroutine that has already exited (a phantom slot) or
+	// exclude one that is still running.
+	mu    sync.Mutex
+	state uint8
+}
+
+const (
+	attemptRunning uint8 = iota
+	attemptAbandoned
+	attemptExited
+)
+
+// abandon marks the attempt abandoned and takes a ledger slot, reporting
+// whether it took one. False means the parse goroutine has already exited: it
+// is not outstanding, so there is nothing to bound and no slot to take.
+func (a *parseAttempt) abandon() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state != attemptRunning {
+		return false
+	}
+	a.state = attemptAbandoned
+	abandonedLedger.abandoned.Add(1)
+	return true
+}
+
+// exit records that the parse goroutine has left the parser. When the deadline
+// abandoned the parse first, it gives the ledger slot back; when the parse
+// finished first, it never held one.
+func (a *parseAttempt) exit() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch a.state {
+	case attemptRunning:
+		a.state = attemptExited
+	case attemptAbandoned:
+		abandonedLedger.abandoned.Add(-1)
+		a.state = attemptExited
+	}
+}
+
+// refusedParseReason is the ⊤ reason of a parse the ledger refused to start.
+// It names the budget on purpose — the refusal is the budget's consequence
+// under load: it can only follow three abandonments, and an abandonment only
+// happens when the host could not give a parse its budget — so every consumer
+// that classifies a budget ⊤ by its `µs budget` fragment
+// (internal/testutil.ParseBudgetTop, ADR-0019/ADR-0022) classifies a refusal
+// the same way: a host-load artifact to retry, never a result the analyser
+// decided about the source. The word "abandoned" distinguishes it for a reader.
+func refusedParseReason(abandoned int64) string {
+	return fmt.Sprintf("parse refused: %d parses abandoned after exceeding their µs budget are still running (limit %d): treating source as ⊤",
+		abandoned, maxAbandonedParses)
+}
+
+// parseStop explains why parseWithBudget returned without a tree. Exactly one
+// field is set.
+type parseStop struct {
+	// timedOut: the wall-clock deadline fired and the parse goroutine was
+	// abandoned (it keeps running until its next cancellation poll).
+	timedOut bool
+	// abandoned is the ledger count at a refusal: the abandoned parses that
+	// were still outstanding when the ledger declined to start this one.
+	abandoned int64
+}
+
 // parseWithBudget runs parser.Parse under a deadline the analyser itself
 // enforces.
 //
@@ -871,16 +1034,30 @@ func topProgram(name, src string, errPos Pos, reason string) *Program {
 // flag, so the abandoned parse stops at its next poll instead of running to the
 // limits of the grammar.
 //
+// The abandoned goroutine is therefore not a leak in the channel sense — it
+// writes to a buffered channel, so it never blocks and the tree it eventually
+// builds is simply dropped — but it is still running, and it stays on the
+// abandoned-parse ledger until it exits. Before starting a goroutine the
+// caller consults the ledger; while maxAbandonedParses abandoned goroutines
+// are outstanding it refuses the parse outright (a parseStop with abandoned
+// set) instead of adding another (ADR-0024). A parse that returns inside its
+// budget never takes a slot. The slot is taken by the deadline when it
+// abandons the parse and given back when that abandoned goroutine exits; the
+// two race over parseAttempt's state, so a goroutine that exits first leaves
+// no phantom slot behind. Nothing is logged: the ledger is silent, and the
+// refusal reason is its only observable output.
+//
 // timeoutMicros == 0 disables the enforcement (the race-detector build's
 // advisory budget; see budget_race.go), in which case the parse is called
-// in-line and the parser's deterministic node/iteration limits are the bound.
-//
-// The goroutine writes to a buffered channel, so an abandoned parse never
-// blocks and never leaks; the tree it eventually builds is simply dropped.
-func parseWithBudget(parser *gotreesitter.Parser, src []byte, timeoutMicros uint64) (tree *gotreesitter.Tree, err error, timedOut bool) {
+// in-line under the parser's deterministic node/iteration limits, and the
+// ledger is not involved: no goroutine, nothing to abandon.
+func parseWithBudget(parser treeSitterParser, src []byte, timeoutMicros uint64) (tree *gotreesitter.Tree, stop *parseStop, err error) {
 	if timeoutMicros == 0 {
 		tree, err = parser.Parse(src)
-		return tree, err, false
+		return tree, nil, err
+	}
+	if abandoned, full := abandonedLedger.count(); full {
+		return nil, &parseStop{abandoned: abandoned}, nil
 	}
 	var cancel uint32
 	parser.SetCancellationFlag(&cancel)
@@ -889,20 +1066,31 @@ func parseWithBudget(parser *gotreesitter.Parser, src []byte, timeoutMicros uint
 		err  error
 	}
 	done := make(chan parseResult, 1)
+	attempt := &parseAttempt{}
 	go func() {
 		t, e := parser.Parse(src)
+		// exit precedes the send: when the deadline finds the attempt already
+		// exited, the result is on its way and the read below cannot block.
+		attempt.exit()
 		done <- parseResult{tree: t, err: e}
 	}()
 	timer := time.NewTimer(time.Duration(timeoutMicros) * time.Microsecond)
 	defer timer.Stop()
 	select {
 	case r := <-done:
-		return r.tree, r.err, false
+		return r.tree, nil, r.err
 	case <-timer.C:
 		// Ask the abandoned parse to stop, then report the budget as exhausted.
 		// The flag is read by the parser with atomic.LoadUint32.
 		atomic.StoreUint32(&cancel, 1)
-		return nil, nil, true
+		if attempt.abandon() {
+			return nil, &parseStop{timedOut: true}, nil
+		}
+		// The goroutine exited first: the parse beat the deadline, never held a
+		// slot, and its result is already on the channel. Reporting it keeps the
+		// outcome from depending on which ready channel the select picked.
+		r := <-done
+		return r.tree, nil, r.err
 	}
 }
 

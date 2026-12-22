@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/v0lka/flowsh/api"
 	"github.com/v0lka/flowsh/engine"
@@ -310,17 +311,22 @@ func TestExportedAnalyzeWithOptionsVars(t *testing.T) {
 // goroutines race the one-time knowledge-base load as well as the subsequent
 // concurrent use of the shared analyser.
 //
-// Exactly one outcome is excluded from the byte-identity claim: a PowerShell
-// parse runs under a wall-clock budget (front/ps.DefaultTimeoutMicros), so on a
-// loaded host the budget can expire for a benign 15-byte source and the analysis
-// answers ⊤. That is the *sound* direction — ⊤ is the top element, and the
-// report stays covered and conservative — and it is a property of the host, not
-// of the analyser's determinism, so it is classified separately (ADR-0019): the
-// input is re-analysed sequentially and the trip is tolerated only when the
-// reference report comes back. A concrete result that still differs, or a ⊤ for
-// any other reason (a panic, a grammar failure), stays a real mismatch and
-// fails. Under -race the parse budget is disabled (ADR-0012), so the
-// byte-identity claim holds unconditionally there.
+// One class of outcome is excluded from the byte-identity claim: a ⊤ the
+// shared parse-budget classifier recognises (internal/testutil, ADR-0019). A
+// PowerShell parse runs under a wall-clock budget (front/ps.DefaultTimeoutMicros),
+// so on a loaded host the budget can expire for a benign 15-byte source and the
+// analysis answers ⊤; under the same load the abandoned-parse ledger may refuse
+// the next parse while three abandoned parses are outstanding (ADR-0024), with
+// a reason that carries the same budget fragment. Both are the same host-load
+// artifact one step apart and neither happens on an unloaded host. That is the
+// *sound* direction — ⊤ is the top element, and the report stays covered and
+// conservative — and it is a property of the host, not of the analyser's
+// determinism, so it is classified separately: the input is re-analysed
+// sequentially and the trip is tolerated only when the reference report comes
+// back. A concrete result that still differs, or a ⊤ for any other reason (a
+// panic, a grammar failure), stays a real mismatch and fails. Under -race the
+// parse budget is disabled (ADR-0012), so the byte-identity claim holds
+// unconditionally there.
 //
 // Run it under -race for the gate: `go test -race ./...`.
 func TestAnalyzeConcurrentMatchesSequential(t *testing.T) {
@@ -415,7 +421,7 @@ func TestAnalyzeConcurrentMatchesSequential(t *testing.T) {
 				case retryReproduced:
 					trips++
 					if trips <= 5 {
-						t.Logf("goroutine %d round %d case %q: the parse budget expired on the concurrent analysis (host load); the reference report is reproduced sequentially",
+						t.Logf("goroutine %d round %d case %q: the concurrent analysis degraded to ⊤ on the parse budget or the abandoned-parse ledger (host load); the reference report is reproduced sequentially",
 							g, r, p.name)
 					}
 				case retryStarved:
@@ -435,7 +441,7 @@ func TestAnalyzeConcurrentMatchesSequential(t *testing.T) {
 			mismatches, goroutines*rounds*len(probe))
 	}
 	if trips > 0 {
-		t.Logf("concurrency: %d of %d analyses exhausted the PowerShell parse budget under host load and answered ⊤ (each reproduced the reference sequentially); every other result was byte-identical to the sequential run",
+		t.Logf("concurrency: %d of %d analyses degraded to ⊤ on the PowerShell parse budget or the abandoned-parse ledger under host load (each reproduced the reference sequentially); every other result was byte-identical to the sequential run",
 			trips, goroutines*rounds*len(probe))
 	} else {
 		t.Logf("concurrency: %d goroutines x %d rounds x %d cases = %d analyses, all byte-identical to sequential",
@@ -482,9 +488,15 @@ const (
 
 // retrySequentially re-analyses p up to attempts times and classifies the
 // outcome. It stops at the first reference match (the trip was transient) and at
-// the first report that is not a parse-budget ⊤ (a real divergence).
+// the first report that is not a parse-budget ⊤ (a real divergence). The
+// attempts are spaced by testutil.ParseBudgetRetryPause: a ledger refusal clears
+// only as the abandoned goroutines drain (ADR-0024), so a dense loop would spend
+// every attempt against the same full ledger.
 func retrySequentially(p probeCase, want string, attempts int) retryOutcome {
 	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			time.Sleep(testutil.ParseBudgetRetryPause)
+		}
 		rep, err := api.Analyze(p.lang, p.src)
 		if err != nil {
 			return retryDiverged
@@ -528,6 +540,9 @@ func TestRetrySequentiallyClassification(t *testing.T) {
 
 	if res := (concurrentResult{json: "…", top: true, reason: "parse exceeded its 250000 µs budget: treating source as ⊤"}); !res.parseBudgetTop() {
 		t.Error("a parse-budget ⊤ must be classified as a host artifact")
+	}
+	if res := (concurrentResult{json: "…", top: true, reason: "parse refused: 3 parses abandoned after exceeding their µs budget are still running (limit 3): treating source as ⊤"}); !res.parseBudgetTop() {
+		t.Error("a ledger refusal must be classified as the same host artifact as a budget trip")
 	}
 	for _, tc := range []struct {
 		name string

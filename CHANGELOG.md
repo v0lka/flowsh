@@ -11,6 +11,77 @@ the two *frozen* wire-contract tags that the analyser emits — `effect-ir/v2`
 frozen contract is called out in the entry that makes it; the contract tags move
 only on a breaking shape change, not on every module release.
 
+## [v0.11.1] - 2026-12-23
+
+A resource-bound release for the PowerShell frontend. A parse that trips its
+wall-clock budget is abandoned rather than stopped — its goroutine runs until
+its next cancellation poll, which the grammar's recursive paths can delay for
+seconds — and under sustained host load nothing bounded how many such
+goroutines were outstanding. `front/ps` now keeps a process-wide
+abandoned-parse ledger: while three abandoned parses are still running, the
+next budgeted parse is answered with ⊤ instead of another goroutine, and the
+refusal carries the `µs budget` fragment so the shared test tolerance and the
+embedding determinism gate retry it exactly as a budget timeout. The bound is
+recorded in ADR-0024, `SECURITY.md` and `docs/embedding.md`; the frozen
+contract tags (`effect-ir/v2`, `flowsh/v3`, `parse-surface/v2`) do not move.
+
+### Added
+
+- **Abandoned-parse ledger in the PowerShell frontend** (`front/ps/parse.go`,
+  [ADR-0024](specs/decisions/0024-abandoned-parse-ledger.md)). A parse that
+  trips its wall-clock budget is abandoned, not stopped: its goroutine runs
+  until its next cancellation poll, which the grammar's recursive paths can
+  delay for seconds, and under sustained host load nothing bounded how many
+  such goroutines were outstanding. `front/ps` now keeps a process-wide ledger
+  of abandoned parses that are still running: the deadline takes one of
+  `maxAbandonedParses = 3` slots when it abandons a parse, the abandoned
+  goroutine gives it back when it exits, and `ParseTimeout` consults the
+  ledger before starting a parse — so while three abandoned parses are
+  outstanding the next budgeted parse degrades to ⊤ at once, without starting
+  a goroutine, with the reason `parse refused: 3 parses abandoned after
+  exceeding their µs budget are still running (limit 3): treating source as
+  ⊤`. A parse that finishes inside its budget never takes a slot, so the limit
+  is invisible on an unloaded host however many analyses run concurrently; the
+  bound is at most three plus the parses already in flight when the third slot
+  was taken. A goroutine that exits before the deadline's abandonment leaves
+  no phantom slot (pinned by a test). The reason carries the `µs budget`
+  fragment on purpose, so the shared budget-⊤ tolerance
+  (`internal/testutil.ParseBudgetTop`, ADR-0019/ADR-0022) and the embedding
+  determinism gate classify a refusal as the same host-load artifact as a
+  timeout, and `testutil.RetryParseBudget` now pauses between attempts so a
+  refusal clears as the abandoned goroutines drain. The ledger is silent: it
+  logs nothing and stores no source text (SECURITY.md forbids the analyser to
+  log), and the refusal reason is its only observable output. The parser sits
+  behind the `treeSitterParser` interface so the test can hold three abandoned
+  parses still with a blocking fake. The race-detector build (`timeoutMicros ==
+  0`), `DefaultTimeoutMicros`, the structural bounds and the timeout ⊤'s
+  wording are unchanged; no frozen contract moves.
+
+### Changed
+
+- **Regression coverage and specifications.** New tests pin the ledger
+  (`front/ps/parse_ledger_test.go`): three abandoned parses keep their slots
+  and the fourth budgeted call is refused ⊤ — a valid, conservative
+  `CodeExec`-only program — without starting a goroutine, a budgeted parse
+  starts again once the abandoned goroutines exit (the ledger is not a
+  cumulative trip counter), a parse that exits before the deadline's
+  abandonment takes no slot and an abandoned one gives its slot back exactly
+  once, the refusal reason is a budget ⊤ to the shared classifier, and neither
+  an abandonment nor a refusal writes to `slog.Default` at any level. The
+  existing parse tests drain the ledger before the next test starts
+  (`front/ps/lower_test.go`); the shared classifier's tests gain the refusal
+  wording and the retry pause (`internal/testutil/parsebudget_test.go`), and
+  the embedding determinism gate's classification test accepts a ledger
+  refusal as the same host artifact as a budget trip (`api/api_test.go`). The
+  corpus and the latency baseline are unchanged. Specs and docs updated: the
+  new ADR-0024, historical notes on ADR-0019 and ADR-0022, `specs/INDEX.md`,
+  `specs/META.md`, `specs/architecture/conservatism.md`,
+  `specs/domains/analysis-report.md`, `specs/domains/powershell-frontend.md`,
+  `SECURITY.md` (the named limits, the ledger as the one sanctioned piece of
+  mutable shared state on the analysis path, an accepted risk and the revision
+  log) and `docs/embedding.md` (a new section on concurrent analyses and the
+  PowerShell parse budget).
+
 ## [v0.11.0] - 2026-12-16
 
 A parse-surface release. `api.Parse` grows to `parse-surface/v2` with the
