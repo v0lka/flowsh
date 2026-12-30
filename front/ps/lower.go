@@ -24,6 +24,8 @@ type Options struct {
 	// not of the host the analysis runs on, so a registry target always
 	// lowers to Persist — only the note differs.
 	Windows bool
+	// Bun optionally models literal external Bun calls. Nil keeps normal lowering.
+	Bun BunHandler `json:"-"`
 }
 
 // Result is the outcome of lowering one normalized PowerShell program into the
@@ -76,6 +78,7 @@ func lowerWithBudget(p *Program, opts Options, budget int) (res *Result) {
 	l := &lowerer{
 		prog:        p,
 		windows:     opts.Windows,
+		bun:         opts.Bun,
 		aliases:     map[string]aliasBinding{},
 		state:       NewState(),
 		budget:      budget,
@@ -706,6 +709,7 @@ func (l *lowerer) step() {
 // ===========================================================================
 
 type lowerer struct {
+	bun          BunHandler
 	prog         *Program
 	windows      bool
 	effects      []engine.Effect
@@ -990,6 +994,10 @@ func (l *lowerer) command(s *Stmt) {
 	}
 	if funcName := strings.ToLower(canonical); funcName != strings.ToLower(c.Name) && l.prog != nil && l.prog.Funcs[funcName] {
 		l.opaqueShellFunc(c, canonical, funcName)
+		l.redirs(c)
+		return
+	}
+	if !viaAlias && l.externalBun(c) {
 		l.redirs(c)
 		return
 	}

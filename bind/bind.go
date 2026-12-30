@@ -374,6 +374,12 @@ func (b *Binder) bind(c *Call, depth int) *Result {
 			} else {
 				r.Notes = append(r.Notes, quote(res.command.Name)+" resolved behind "+quote(callName(c))+": wrapped command not analyzable; assuming ⊤ (CodeExec)")
 			}
+		} else if res.command != nil && res.command.Name == "bun" {
+			bun := bindBun(res.command, res.args, c.Pos)
+			raw = append(raw, bun.Effects...)
+			ders = append(ders, bun.Derivations...)
+			r.Notes = append(r.Notes, bun.Notes...)
+			r.Conservative = bun.Conservative
 		} else if res.command != nil {
 			eff, ds, ms, unknown, posModelled, opFlagEffect, _ := b.bindCommand(res.command, res.args, c.StdinTaint, c.Pos, c.Env, depth)
 			// Finding 23: `npm run SCRIPT` (pnpm/bun run) executes the package's

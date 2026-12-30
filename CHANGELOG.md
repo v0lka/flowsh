@@ -11,6 +11,23 @@ the two *frozen* wire-contract tags that the analyser emits — `effect-ir/v2`
 frozen contract is called out in the entry that makes it; the contract tags move
 only on a breaking shape change, not on every module release.
 
+## [Unreleased]
+
+### Added
+
+- `--lang js` now recognises the unshadowed `Bun` global and reviewed imports
+  from `bun`, `bun:sqlite` and `bun:ffi`. The [Bun models](specs/domains/javascript-bun.md)
+  cover lazy files, standard streams, environment access, networking, DNS,
+  SQLite, native code and child processes. Unsupported execution retains ⊤.
+- Folded Bun shell tags retain `CodeExec` and add effects from bounded static
+  Bash analysis. `spawn` and `spawnSync` bind argv directly against the command
+  knowledge base, preserving word boundaries and destructive findings.
+- [Bun CLI](specs/domains/bun-cli.md) analysis distinguishes scripts from
+  builtins and keeps known inputs and outputs alongside unknown execution.
+  For example, `bun fmt --check src` reads `src` without a formatter write.
+- 37 Bun API and 8 CLI corpus cases bring the total to 742 without changing latency or
+  recall thresholds. The report and effect IR versions are unchanged.
+
 ## [v0.11.1] - 2026-12-23
 
 A resource-bound release for the PowerShell frontend. A parse that trips its

@@ -6,9 +6,12 @@ The knowledge base (`kb`) is the effect dataset of the analysis: a hand-verified
 
 ## Key Files
 
+- `kb/data/toolchain.yaml` — the `bun` row supplies [contextual CLI effects](bun-cli.md), including build outputs, coverage and lint writes. Option scope is selected by `bind/bun.go`, not by global matching of the flat parameter list.
+
 - `kb/schema.go` — the frozen document schema and its types: `SchemaVersion`, `KnownVersions`, `Dialect`, `ParamKind`, `ValueSource`, `Effect`, `Param`, `Command`, `DestructiveClass`, `Destructive`, `KB`, and the validation methods.
 - `kb/js.go`, `kb/js_decode.go`, `kb/js_test.go` — JS schema, validated decoding/indexing, and rejection tests.
-- `kb/data/js-filesystem.yaml`, `kb/data/js-path.yaml` — filesystem API shapes and offline path/home operations.
+- `kb/data/js-filesystem.yaml`, `kb/data/js-path.yaml` — [filesystem API shapes and offline path/home operations](javascript-filesystem.md).
+- `kb/data/js-bun.yaml` — [Bun acceptance matrix](javascript-bun.md), including internal file, DNS and environment identities.
 - `kb/loader.go` — the loader: `go:embed data` (the whole directory — a `data/*.yaml` glob would silently drop a `.yml` document that discovery nonetheless reports), `Load`/`loadFS`/`documentNames`, `EmbeddedFiles` (the sorted names of the embedded documents), the decode/merge/build/validate pipeline, `Default`, and a dependency-free minimal YAML reader.
 
 The `kb/data/` directory holds one YAML document per command tradition (discovery is automatic, so the set grows by adding files):
@@ -38,9 +41,9 @@ The `kb/data/` directory holds one YAML document per command tradition (discover
 - `kb/data/destructive.yaml` — the destructive-flags table: `(command, spec)` pairs known to be destructive, with a severity class and a reason.
 - `kb/loader_test.go` — loader tests, including version-rejection and referential-integrity cases, and the load-budget gate `TestLoadUnderBudget`: the acceptance criterion "loads from go:embed within a fixed budget and with no external files" — both the fastest and the average of 50 `Load()` runs must stay under 150 ms, a smoke budget generous enough for the slowest shared CI runner while still failing an order-of-magnitude regression or any accidental disk I/O ([ADR-0011](../decisions/0011-ci-tolerant-load-budget.md), [ADR-0016](../decisions/0016-kb-load-budget-release-headroom.md)); it skips under the race detector, where wall-clock timing is not meaningful.
 - `kb/race_test.go` — the build-tagged `raceDetectorEnabled` constant: the race detector instruments every memory access and inflates wall-clock time several-fold, so the package's timing gate skips under `-race`; the gate still runs — and still enforces the budget — in the ordinary (non-race) test step on every OS.
-- `kb/coverage_test.go` — the common-binary inventory gate: every maintained routine CLI binary resolves (no ⊤), and a representative command per family binds to a bounded, non-conservative report.
+- `tests/kb/coverage_test.go` — the common-binary inventory gate: every maintained routine CLI binary resolves (no ⊤), and a representative command per family binds to a bounded, non-conservative report.
 - `kb/also_test.go` — the `also` secondary-effect parameter: `TestParamAlsoParses`, `TestParamAlsoValidation` (distinct kinds, no secondary `fileRef`), and `TestPackageInstallDeclaresBothEffects` (a package manager declares both `NetEgress` and `FSWrite`).
-- `kb/egress_model_test.go` — the egress-model gates, including `TestCodeHostEgressIsUnresolved` (a code-host URL never resolves to a concrete egress target).
+- `tests/kb/egress_model_test.go` — the egress-model gates, including `TestCodeHostEgressIsUnresolved` (a code-host URL never resolves to a concrete egress target).
 - `kb/norace_test.go` — the `!race` build-tagged half of the `raceDetectorEnabled` constant (false in an ordinary build) that the load-budget gate reads.
 
 ## Core Types
@@ -197,7 +200,26 @@ type Destructive struct {
 
 ### JavaScript models
 
-JS knowledge uses separate `JSModules` and `JSCalls` collections and indexes. `JSModule` declares a canonical namespace, aliases, properties referring to canonical modules, integer constants exposed as exact numbers, and an `internal` flag for property-only namespaces (such as `fs.constants`) that `require`/`import` never resolve. `JSCall` declares Module/Export, Style, Operation, Return, MinArgs/MaxArgs, Options/ModeArg/DataArg, OptionShape/OptionKeys, FlagOption/FlagDefault, Effects, and Destructive. Omitted selectors use -1. `JSEffect` selects a required positional argument and a path/prefix target; `JSDestructive` selects recursive/force and carries the shared A–E severity class. Return models are unknown, undefined, opaque content, or unknown boolean. Styles are sync, callback, promise, stream, and pure; operation names select filesystem or bounded POSIX path/home behavior. See [JavaScript Filesystem Models](javascript-filesystem.md) for the full API matrix and conservative boundaries.
+JS knowledge uses separate `JSModules` and `JSCalls` collections and indexes. `JSModule` declares a canonical namespace, aliases, properties referring to canonical modules and exact integer constants. `internal` defaults to `false`; `true` marks property-only namespaces such as `fs.constants`, and `env` additionally sets `JSModule.Env` for dynamic environment access. Neither internal form resolves via `require`/`import`.
+
+`JSCall` declares Module/Export, Style, Operation, Return, MinArgs/MaxArgs, Options/ModeArg/DataArg, OptionShape/OptionKeys, FlagOption/FlagDefault, Effects and Destructive. Omitted optional selectors use -1. Return models are `unknown`, `undefined`, `content`, `boolean` and `fileref` (a lazy synchronous filesystem reference with a required path and no effects, or a standard stream). `JSDestructive` selects recursive/force and carries the shared A–E severity class.
+
+| Operation | Styles | Allowed effects |
+| --- | --- | --- |
+| `join`, `resolve`, `dirname`, `basename`, `homedir` | pure | none |
+| `filesystem` | sync, callback, promise, stream | FSRead, FSWrite, FSMeta; at least one unless returning fileref |
+| `shell` | tagged, value | exactly one CodeExec |
+| `spawn` | sync, promise | exactly one ProcSpawn |
+| `ffi` | sync | CodeExec, optionally FSRead |
+| `listen` | sync | exactly one NetIngress |
+| `connect`, `dns` | promise, sync | exactly one NetEgress |
+| `env` | value, sync | EnvRead and/or EnvWrite |
+| `stdio` | value, stream, sync, promise | exactly one Stdio |
+| `sqlite` | construct | FSRead and/or FSWrite |
+
+`JSEffect.arg` indexes a required argument for `path` (FS kinds), `prefix` (filesystem only) or `value` (non-FS). `receiver` selects a BunFile for filesystem methods; `implicit` selects a non-FS target when `minArgs` is zero. Both require `arg: -1`. Non-filesystem operations cannot repeat an effect kind. Option keys are closed per operation in `jsOperationFor`: examples include `cmd`, `cwd`, `env`, `stdin`, `stdout`, `stderr` for spawn, `hostname`, `port`, `socket`, `tls` for listen/connect, `family` for DNS, and `readonly`, `create` for SQLite. A valid key is not a guarantee that every runtime value is supported.
+
+These are additional values, not new YAML fields, in `effect-kb/v4`. See [ADR-0025](../decisions/0025-bun-javascript-models.md) for the resolver and egress rules and [JavaScript Filesystem Models](javascript-filesystem.md) for the Node API matrix.
 
 `JSModule(name)` and `JSCall(module, export)` return reviewed identities without adding shell commands. Load rejects unknown keys, duplicate identities/aliases, invalid selectors/options/operations/returns/styles, conflicting module properties/constants/exports, non-integer or inexact (beyond ±2^53) constants, internal modules that declare aliases or are not referenced by a property, and broken module references. v2/v3 shell-only documents remain readable; v4 JS fields require v4 even when their collections are empty. All documents in one load use the same version. Module and export names (module names, aliases, properties, constants) are bounded by `validJSName` — at most 128 bytes, no whitespace or NUL (`kb/js.go`) — and integer constants by `maxJSConstant` (±2^53 inclusive: the integers exact in float64).
 

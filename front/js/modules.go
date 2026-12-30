@@ -26,7 +26,7 @@ func (e *evaluator) importValue(n *node, s *state) Value {
 
 // resolveModule returns a reviewed module identity, or ⊤.
 func (e *evaluator) resolveModule(module string, loc engine.SourceLoc) (Value, bool) {
-	r := e.resolver(Call{Kind: "module", Module: module, Loc: loc})
+	r := e.resolver(Call{Kind: "module", Module: module, Loc: loc, Charge: e.charge})
 	if r.Handled && r.Value.kind == "module" {
 		return r.Value, true
 	}

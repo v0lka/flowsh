@@ -18,6 +18,7 @@ type JSModule struct {
 	Properties map[string]string
 	Constants  map[string]int64
 	Internal   bool
+	Env        bool // internal: env; dynamic environment property access
 }
 
 // JSCall describes a builtin export's arguments and effects.
@@ -32,7 +33,7 @@ type JSCall struct {
 	Destructive                              []JSDestructive
 }
 
-// JSEffect selects a positional path or a generated path prefix.
+// JSEffect selects a positional argument, the receiver or an implicit target.
 type JSEffect struct {
 	Kind   engine.EffectKind
 	Arg    int
@@ -150,9 +151,75 @@ func validJSName(s string) bool {
 	return s != "" && len(s) <= 128 && !strings.ContainsAny(s, " \t\r\n\x00")
 }
 
+type jsOperation struct {
+	styles []string
+	kinds  []engine.EffectKind
+	keys   []string
+}
+
+func jsOperationFor(op string) (jsOperation, bool) {
+	switch op {
+	case "join", "resolve", "dirname", "basename", "homedir":
+		return jsOperation{styles: []string{"pure"}}, true
+	case "filesystem":
+		return jsOperation{
+			styles: []string{"sync", "promise", "callback", "stream"},
+			kinds:  []engine.EffectKind{engine.KindFSRead, engine.KindFSWrite, engine.KindFSMeta},
+			keys:   []string{"encoding", "flag", "flags", "mode", "recursive", "force", "maxRetries", "retryDelay", "bigint", "throwIfNoEntry", "flush", "autoClose", "emitClose", "start", "end", "highWaterMark", "fd", "fs", "signal", "type", "createPath"},
+		}, true
+	case "shell":
+		return jsOperation{styles: []string{"tagged", "value"}, kinds: []engine.EffectKind{engine.KindCodeExec}}, true
+	case "spawn":
+		return jsOperation{
+			styles: []string{"sync", "promise"}, kinds: []engine.EffectKind{engine.KindProcSpawn},
+			keys: []string{"cmd", "cwd", "env", "stdin", "stdout", "stderr", "stdio", "signal", "timeout", "killSignal", "onExit", "ipc", "detached", "lazy", "windowsHide", "windowsVerbatimArguments", "argv0", "maxBuffer"},
+		}, true
+	case "ffi":
+		return jsOperation{styles: []string{"sync"}, kinds: []engine.EffectKind{engine.KindCodeExec, engine.KindFSRead}}, true
+	case "listen", "connect":
+		rule := jsOperation{
+			styles: []string{"sync"}, kinds: []engine.EffectKind{engine.KindNetIngress},
+			keys: []string{"hostname", "port", "unix", "socket", "tls", "data", "binaryType", "allowHalfOpen"},
+		}
+		if op == "connect" {
+			rule.styles = []string{"promise", "sync"}
+			rule.kinds = []engine.EffectKind{engine.KindNetEgress}
+		} else {
+			rule.keys = append(rule.keys, "reusePort", "exclusive", "ipv6Only", "fetch", "error", "websocket", "development", "idleTimeout", "maxRequestBodySize", "routes")
+		}
+		return rule, true
+	case "dns":
+		return jsOperation{styles: []string{"promise", "sync"}, kinds: []engine.EffectKind{engine.KindNetEgress}, keys: []string{"family", "backend", "socketType", "flags", "protocol", "port"}}, true
+	case "env":
+		return jsOperation{styles: []string{"value", "sync"}, kinds: []engine.EffectKind{engine.KindEnvRead, engine.KindEnvWrite}}, true
+	case "stdio":
+		return jsOperation{styles: []string{"value", "stream", "sync", "promise"}, kinds: []engine.EffectKind{engine.KindStdio}}, true
+	case "sqlite":
+		return jsOperation{styles: []string{"construct"}, kinds: []engine.EffectKind{engine.KindFSRead, engine.KindFSWrite}, keys: []string{"readonly", "readwrite", "create", "strict", "safeIntegers"}}, true
+	}
+	return jsOperation{}, false
+}
+
+func (c JSCall) validTarget(e JSEffect) bool {
+	positional := e.Arg >= 0 && e.Arg < c.MinArgs
+	switch e.Kind {
+	case engine.KindFSRead, engine.KindFSWrite, engine.KindFSMeta:
+		if c.Operation == "filesystem" && e.Target == "receiver" {
+			return e.Arg == -1
+		}
+		return positional && (e.Target == "path" || (c.Operation == "filesystem" && e.Target == "prefix"))
+	default:
+		return (positional && e.Target == "value") || (c.MinArgs == 0 && e.Arg == -1 && e.Target == "implicit")
+	}
+}
+
 func (c JSCall) validate() error {
-	if !slices.Contains([]string{"sync", "promise", "callback", "stream", "pure"}, c.Style) {
-		return fmt.Errorf("invalid style %q", c.Style)
+	rule, ok := jsOperationFor(c.Operation)
+	if !ok {
+		return fmt.Errorf("invalid operation %q", c.Operation)
+	}
+	if !slices.Contains(rule.styles, c.Style) {
+		return fmt.Errorf("invalid style %q for %s", c.Style, c.Operation)
 	}
 	if c.ModeArg < -1 || c.ModeArg >= c.MinArgs || c.DataArg < -1 || c.DataArg >= c.MinArgs {
 		return fmt.Errorf("invalid mode selector")
@@ -160,10 +227,14 @@ func (c JSCall) validate() error {
 	if c.MinArgs < 0 || c.MaxArgs < c.MinArgs || c.MaxArgs > 1024 || c.Options < -1 || c.Options >= c.MaxArgs {
 		return fmt.Errorf("invalid argument/option selector")
 	}
-	if !slices.Contains([]string{"filesystem", "join", "resolve", "dirname", "basename", "homedir"}, c.Operation) {
-		return fmt.Errorf("invalid operation %q", c.Operation)
+	if c.Operation != "filesystem" && (c.ModeArg >= 0 || c.DataArg >= 0 || c.FlagOption != "" || len(c.Destructive) != 0) {
+		return fmt.Errorf("filesystem selectors not allowed for %s", c.Operation)
 	}
-	if !slices.Contains([]string{"unknown", "undefined", "content", "boolean"}, c.Return) {
+	if c.Return == "fileref" {
+		if c.Operation != "stdio" && !(c.Operation == "filesystem" && c.Style == "sync" && c.MinArgs >= 1 && len(c.Effects) == 0) {
+			return fmt.Errorf("fileref requires stdio or a lazy synchronous filesystem path")
+		}
+	} else if !slices.Contains([]string{"unknown", "undefined", "content", "boolean"}, c.Return) {
 		return fmt.Errorf("invalid return model %q", c.Return)
 	}
 	if !slices.Contains([]string{"record", "encoding", "mode", "number"}, c.OptionShape) {
@@ -174,7 +245,7 @@ func (c JSCall) validate() error {
 	}
 	keys := map[string]bool{}
 	for _, key := range c.OptionKeys {
-		if !slices.Contains([]string{"encoding", "flag", "flags", "mode", "recursive", "force", "maxRetries", "retryDelay", "bigint", "throwIfNoEntry", "flush", "autoClose", "emitClose", "start", "end", "highWaterMark", "fd", "fs", "signal"}, key) || keys[key] {
+		if !slices.Contains(rule.keys, key) || keys[key] {
 			return fmt.Errorf("invalid or duplicate option %q", key)
 		}
 		keys[key] = true
@@ -185,21 +256,32 @@ func (c JSCall) validate() error {
 	if c.FlagOption == "" && c.FlagDefault != "" {
 		return fmt.Errorf("flag default requires a flag selector")
 	}
-	if c.Operation != "filesystem" && (c.Style != "pure" || len(c.Effects) != 0) {
+	if len(rule.kinds) == 1 && len(c.Effects) != 1 {
+		return fmt.Errorf("%s requires exactly one %s effect", c.Operation, rule.kinds[0])
+	}
+	if len(rule.kinds) == 0 && len(c.Effects) != 0 {
 		return fmt.Errorf("path operation must be pure")
 	}
-	if c.Operation == "filesystem" && (c.Style == "pure" || len(c.Effects) == 0) {
-		return fmt.Errorf("filesystem operation requires effects")
+	if len(rule.kinds) > 1 && len(c.Effects) == 0 && c.Return != "fileref" {
+		return fmt.Errorf("%s operation requires effects", c.Operation)
 	}
 	effects := map[JSEffect]bool{}
+	seen := map[engine.EffectKind]bool{}
 	for _, eff := range c.Effects {
-		if !slices.Contains([]engine.EffectKind{engine.KindFSRead, engine.KindFSWrite, engine.KindFSMeta}, eff.Kind) || eff.Arg < 0 || eff.Arg >= c.MinArgs || !slices.Contains([]string{"path", "prefix"}, eff.Target) {
-			return fmt.Errorf("invalid effect selector")
+		if !slices.Contains(rule.kinds, eff.Kind) {
+			return fmt.Errorf("invalid effect kind %q for %s", eff.Kind, c.Operation)
 		}
-		if effects[eff] {
+		if effects[eff] || (c.Operation != "filesystem" && seen[eff.Kind]) {
 			return fmt.Errorf("duplicate effect selector")
 		}
+		if !c.validTarget(eff) {
+			return fmt.Errorf("invalid %s effect selector target=%q arg=%d", eff.Kind, eff.Target, eff.Arg)
+		}
 		effects[eff] = true
+		seen[eff.Kind] = true
+	}
+	if c.Operation == "ffi" && !seen[engine.KindCodeExec] {
+		return fmt.Errorf("ffi requires a CodeExec effect")
 	}
 	destructive := map[string]bool{}
 	for _, d := range c.Destructive {

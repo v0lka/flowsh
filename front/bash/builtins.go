@@ -85,6 +85,20 @@ func PackageManagerForm(name string, argv []string) bool {
 		if bunEvalForm(argv) {
 			return false
 		}
+		form := ParseBunCLI(name, argv)
+		if !bunPackageOperations[form.Command] || form.Command == "pm" {
+			return false
+		}
+		// Only retain the legacy --cwd prefix, not runtime switches
+		// whose operands could look like package commands.
+		if form.Ambiguous && !(len(argv) >= 3 && argv[0] == "--cwd" && argv[2] == form.Command) {
+			return false
+		}
+		for _, arg := range form.Args {
+			if arg == "" || strings.HasPrefix(arg, "-") {
+				return false
+			}
+		}
 		sub, ok := firstOperand(argv, bunOperationValueFlags)
 		return ok && bunPackageOperations[sub]
 	case "python", "python2", "python3":

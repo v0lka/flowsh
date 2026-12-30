@@ -1,0 +1,330 @@
+version: effect-kb/v4
+# See specs/domains/javascript-bun.md for dispatch, overloads and sources.
+jsModules:
+  - name: bun
+    properties:
+      env: Bun.env
+      stdin: BunFile
+      stdout: BunFile
+      stderr: BunFile
+      dns: Bun.dns
+  - name: bun:sqlite
+  - name: bun:ffi
+  - name: BunFile
+    internal: true
+  - name: Bun.env
+    internal: env
+  - name: Bun.dns
+    internal: true
+jsCalls:
+  - module: bun
+    export: write
+    style: promise
+    operation: filesystem
+    return: unknown
+    minArgs: 2
+    maxArgs: 2
+    dataArg: 1
+    effects:
+      - kind: FSWrite
+        arg: 0
+        target: path
+  - module: bun
+    export: file
+    style: sync
+    operation: filesystem
+    return: fileref
+    minArgs: 1
+    maxArgs: 2
+    options: 1
+    optionKeys: [type]
+  - module: BunFile
+    export: text
+    style: promise
+    operation: filesystem
+    return: content
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: FSRead
+        arg: -1
+        target: receiver
+  - module: BunFile
+    export: json
+    style: promise
+    operation: filesystem
+    return: content
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: FSRead
+        arg: -1
+        target: receiver
+  - module: BunFile
+    export: bytes
+    style: promise
+    operation: filesystem
+    return: content
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: FSRead
+        arg: -1
+        target: receiver
+  - module: BunFile
+    export: arrayBuffer
+    style: promise
+    operation: filesystem
+    return: content
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: FSRead
+        arg: -1
+        target: receiver
+  - module: BunFile
+    export: stream
+    style: stream
+    operation: filesystem
+    return: unknown
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: FSRead
+        arg: -1
+        target: receiver
+  - module: BunFile
+    export: exists
+    style: promise
+    operation: filesystem
+    return: boolean
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: FSMeta
+        arg: -1
+        target: receiver
+  - module: BunFile
+    export: delete
+    style: promise
+    operation: filesystem
+    return: undefined
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: FSWrite
+        arg: -1
+        target: receiver
+  - module: BunFile
+    export: writer
+    style: stream
+    operation: filesystem
+    return: unknown
+    minArgs: 0
+    maxArgs: 1
+    options: 0
+    optionKeys: [highWaterMark]
+    effects:
+      - kind: FSWrite
+        arg: -1
+        target: receiver
+  # Internal value selectors, not methods on arbitrary file instances.
+  - module: BunFile
+    export: stdin
+    style: value
+    operation: stdio
+    return: fileref
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: Stdio
+        arg: -1
+        target: implicit
+  - module: BunFile
+    export: stdout
+    style: value
+    operation: stdio
+    return: fileref
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: Stdio
+        arg: -1
+        target: implicit
+  - module: BunFile
+    export: stderr
+    style: value
+    operation: stdio
+    return: fileref
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: Stdio
+        arg: -1
+        target: implicit
+  - module: bun
+    export: $
+    style: tagged
+    operation: shell
+    return: unknown
+    minArgs: 1
+    maxArgs: 1
+    effects:
+      - kind: CodeExec
+        arg: 0
+        target: value
+  - module: bun
+    export: spawn
+    style: sync
+    operation: spawn
+    return: unknown
+    minArgs: 1
+    maxArgs: 2
+    options: 1
+    optionKeys: [cmd, cwd, env, stdin, stdout, stderr, onExit]
+    effects:
+      - kind: ProcSpawn
+        arg: 0
+        target: value
+  - module: bun
+    export: spawnSync
+    style: sync
+    operation: spawn
+    return: unknown
+    minArgs: 1
+    maxArgs: 2
+    options: 1
+    optionKeys: [cmd, cwd, env, stdin, stdout, stderr]
+    effects:
+      - kind: ProcSpawn
+        arg: 0
+        target: value
+  - module: bun:ffi
+    export: dlopen
+    style: sync
+    operation: ffi
+    return: unknown
+    minArgs: 2
+    maxArgs: 2
+    effects:
+      - kind: CodeExec
+        arg: 0
+        target: value
+      - kind: FSRead
+        arg: 0
+        target: path
+  # Defensive fallback only: not a documented JS export.
+  - module: bun:ffi
+    export: dlsym
+    style: sync
+    operation: ffi
+    return: unknown
+    minArgs: 2
+    maxArgs: 2
+    effects:
+      - kind: CodeExec
+        arg: 1
+        target: value
+  - module: bun:sqlite
+    export: Database
+    style: construct
+    operation: sqlite
+    return: unknown
+    minArgs: 1
+    maxArgs: 2
+    options: 1
+    optionKeys: [readonly, create, strict, safeIntegers]
+    effects:
+      - kind: FSRead
+        arg: 0
+        target: path
+      - kind: FSWrite
+        arg: 0
+        target: path
+  - module: bun
+    export: serve
+    style: sync
+    operation: listen
+    return: unknown
+    minArgs: 1
+    maxArgs: 1
+    options: 0
+    optionKeys: [hostname, port, fetch, routes, tls]
+    effects:
+      - kind: NetIngress
+        arg: 0
+        target: value
+  - module: bun
+    export: listen
+    style: sync
+    operation: listen
+    return: unknown
+    minArgs: 1
+    maxArgs: 1
+    options: 0
+    optionKeys: [hostname, port, socket, tls]
+    effects:
+      - kind: NetIngress
+        arg: 0
+        target: value
+  - module: bun
+    export: connect
+    style: promise
+    operation: connect
+    return: unknown
+    minArgs: 1
+    maxArgs: 1
+    options: 0
+    optionKeys: [hostname, port, socket, tls]
+    effects:
+      - kind: NetEgress
+        arg: 0
+        target: value
+  - module: Bun.dns
+    export: lookup
+    style: promise
+    operation: dns
+    return: unknown
+    minArgs: 1
+    maxArgs: 2
+    options: 1
+    optionKeys: [backend, family, flags, port, socketType]
+    effects:
+      - kind: NetEgress
+        arg: 0
+        target: value
+  - module: Bun.dns
+    export: prefetch
+    style: sync
+    operation: dns
+    return: undefined
+    minArgs: 1
+    maxArgs: 2
+    options: 1
+    optionShape: number
+    effects:
+      - kind: NetEgress
+        arg: 0
+        target: value
+  - module: Bun.env
+    export: read
+    style: value
+    operation: env
+    return: unknown
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: EnvRead
+        arg: -1
+        target: implicit
+  - module: Bun.env
+    export: write
+    style: value
+    operation: env
+    return: unknown
+    minArgs: 0
+    maxArgs: 0
+    effects:
+      - kind: EnvWrite
+        arg: -1
+        target: implicit

@@ -25,9 +25,16 @@ func (a *Analyzer) analyzeJS(src string, opts Options) *Report {
 		kbDestruct  engine.Destructiveness
 	)
 	resolver := func(call js.Call) js.Resolution {
+		if method := bunShellMethod(call); method.Handled {
+			return method
+		}
 		var bound bind.JSResult
 		if a != nil && a.binder != nil {
 			bound = a.binder.BindJS(call, jsCtx)
+			switch bound.Binding.Resolution.Name {
+			case "bun.spawn", "bun.spawnSync":
+				a.bindBunSpawn(call, &bound)
+			}
 		}
 		if call.Kind == "module" || call.Kind == "property" {
 			return bound.Resolution
@@ -46,6 +53,10 @@ func (a *Analyzer) analyzeJS(src string, opts Options) *Report {
 			args[i] = arg.Projection()
 		}
 		calls = appendCall(calls, seenCalls, CommandCall{Invoked: call.Callee, Resolved: res.Name, Args: args})
+		if child := a.composeBunShell(call, &bound); child != nil {
+			remaining := maxJSMetadata - len(destructive)
+			destructive = append(destructive, child.Destructive[:min(remaining, len(child.Destructive))]...)
+		}
 		kbDestruct = kbDestruct.Join(bound.Binding.Destructiveness)
 		found := destructiveFindings(bound.Binding.Destructive)
 		destructive = append(destructive, found[:min(len(found), maxJSMetadata-len(destructive))]...)
@@ -58,9 +69,8 @@ func (a *Analyzer) analyzeJS(src string, opts Options) *Report {
 	// The remote-write rule is a facade-level pass, so the JavaScript
 	// composition applies it exactly as the bash and PowerShell ones do: a
 	// copy/write onto a UNC share or an scp-style remote path is a network
-	// egress carrying what was read, and pairs with it (Finding 97). The JS
-	// models can only express FSRead/FSWrite/FSMeta, so the frontend cannot
-	// emit the egress itself.
+	// egress carrying what was read, and pairs with it (Finding 97). This
+	// inferred sink complements explicit NetEgress effects from JS models.
 	rep.Effects = applyRemoteWriteSinks(normalizeEffects(res.Effects))
 	rep.Score = engine.ScoreEffects(rep.Effects)
 	rep.Score.Destructiveness = rep.Score.Destructiveness.Join(kbDestruct)

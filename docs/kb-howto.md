@@ -48,10 +48,30 @@ Choose the `kb/data/*.yaml` document for the command's tradition (e.g.
 `destructive.yaml` for the destructive table). Adding a **new** `*.yaml` file is
 also fine, since discovery is automatic, but keep one tradition per document.
 
-Two documents are not command traditions: `js-filesystem.yaml` and `js-path.yaml`
-carry the JavaScript model namespace (`jsModules`/`jsCalls`, which require
-`effect-kb/v4`) and are documented by the [JavaScript filesystem
-spec](../specs/domains/javascript-filesystem.md) instead.
+Three documents use the JavaScript model namespace (`jsModules`/`jsCalls`,
+requiring `effect-kb/v4`) instead of command traditions: `js-filesystem.yaml`
+and `js-path.yaml` follow the [filesystem matrix](../specs/domains/javascript-filesystem.md);
+[js-bun.yaml](../kb/data/js-bun.yaml) follows the [Bun matrix](../specs/domains/javascript-bun.md).
+
+For a Bun API, update the matrix and `kb/js_test.go` alongside the YAML.
+Check the exact target and the fallback for unknown input in `bind/js_test.go`.
+Test report composition in `tests/analysis`: a shell tag uses bounded Bash
+analysis, whereas `spawn` passes each argv element as a separate word.
+
+For [Bun CLI](../specs/domains/bun-cli.md), check dispatch before editing
+`kb/data/toolchain.yaml` and `bind/bun.go`. `bun build a.ts --outdir dist`
+reads `a.ts` and writes `dist`, but project code still contributes `CodeExec(⊤)`.
+In `bun run build add pkg`, `add pkg` belongs to the script, not the installer.
+
+`Bun.spawn(['bun','build','a.ts','--outfile','out file.js'])` adds `ProcSpawn`
+and keeps `out file.js` as one path. Neither spawn variant parses argv as shell
+text. Unknown words, non-string elements and unmodelled options limit precision.
+PowerShell matches Bash for the literal Bun calls in the
+[frontend matrix](../tests/analysis/bun_cli_frontends_test.go). For example,
+`bun build a.ts --outdir dist` reports the input and output alongside unknown
+execution. Dynamic arguments retain the conservative external-command fallback.
+
+The following command-tradition steps apply to CLI commands, not JS calls.
 
 ### 2. Add the command entry
 

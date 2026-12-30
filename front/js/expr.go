@@ -11,6 +11,11 @@ import (
 )
 
 func (e *evaluator) eval(n *node, s *state) Value {
+	return e.evalRef(n, s, nil)
+}
+
+// evalRef preserves a method receiver through parentheses, but not value copies.
+func (e *evaluator) evalRef(n *node, s *state, receiver *Value) Value {
 	e.step()
 	if n == nil {
 		return undefined()
@@ -48,8 +53,14 @@ func (e *evaluator) eval(n *node, s *state) Value {
 				return undefined()
 			}
 			e.possibleThrow(s)
-			if n.text == "require" && !s.poisoned && e.resolver != nil {
-				return Value{kind: "loader"}
+			if !s.poisoned && e.resolver != nil {
+				switch n.text {
+				case "require":
+					return Value{kind: "loader"}
+				case "Bun":
+					module, _ := e.resolveModule("bun", e.location(n))
+					return module
+				}
 			}
 			return Value{}
 		}
@@ -60,7 +71,7 @@ func (e *evaluator) eval(n *node, s *state) Value {
 		}
 		return v.value
 	case "parenthesized_expression":
-		return e.eval(n.first(), s)
+		return e.evalRef(n.first(), s, receiver)
 	case "sequence_expression":
 		v := undefined()
 		for _, c := range n.namedChildren() {
@@ -86,7 +97,7 @@ func (e *evaluator) eval(n *node, s *state) Value {
 				e.degrade(c, "unsupported JavaScript template component")
 			}
 			switch part.kind {
-			case "", "object", "function", "module", "builtin", "promise", "loader":
+			case "", "object", "function", "module", "builtin", "promise", "loader", "fileref", "env":
 				e.unmodelled(c, s, "JavaScript object-to-string conversion is unmodelled")
 			}
 			text, ok := part.primitiveString()
@@ -113,6 +124,9 @@ func (e *evaluator) eval(n *node, s *state) Value {
 		if !known {
 			return unknown(base.Taint)
 		}
+		if receiver != nil && (base.kind == "fileref" || base.IsShellPromise()) {
+			*receiver = base
+		}
 		return e.readProperty(n, s, base, key)
 	case "assignment_expression", "augmented_assignment_expression":
 		left := n.get("left")
@@ -130,7 +144,25 @@ func (e *evaluator) eval(n *node, s *state) Value {
 		}
 		// Evaluate receiver/key before the RHS; writes may invoke setters.
 		if left != nil && (left.kind == "member_expression" || left.kind == "subscript_expression") {
-			e.eval(left.get("object"), s)
+			base := e.eval(left.get("object"), s)
+			if base.kind == "env" && n.kind == "assignment_expression" && e.resolver != nil {
+				keyNode := left.get("property")
+				if keyNode == nil {
+					keyNode = left.get("index")
+				}
+				key, known := e.propertyKey(keyNode, s)
+				value := e.eval(n.get("right"), s)
+				if known && !s.poisoned {
+					e.charge(len(key) + modelWork(value))
+					r := e.resolver(Call{Kind: "property-write", Receiver: base, Export: key, Args: []Value{value}, Loc: e.location(left), Charge: e.charge})
+					if r.Handled {
+						e.applyResolution(n, s, r)
+					}
+				}
+				// Even a known outer write does not model mutation or coercion.
+				e.bindPattern(left, value, s, "")
+				return value
+			}
 			if key := left.get("index"); key != nil {
 				e.eval(key, s)
 			}
@@ -150,7 +182,7 @@ func (e *evaluator) eval(n *node, s *state) Value {
 			}
 			value = numberValue(old.number + delta)
 			value.Taint = old.Taint
-		case "", "object", "function":
+		case "", "object", "function", "fileref", "env":
 			e.unmodelled(n, s, "JavaScript update coercion is unmodelled")
 		default:
 			e.degrade(n, "JavaScript update coercion is unmodelled")
@@ -203,7 +235,7 @@ func (e *evaluator) eval(n *node, s *state) Value {
 				return unknown(value.Taint)
 			case "boolean-unknown":
 				kind = "boolean"
-			case "null", "module", "promise":
+			case "null", "module", "promise", "fileref", "env":
 				kind = "object"
 			case "builtin":
 				kind = "function"
@@ -280,10 +312,13 @@ func (e *evaluator) propertyKey(n *node, s *state) (string, bool) {
 }
 
 func (e *evaluator) readProperty(n *node, s *state, v Value, key string) Value {
-	if v.kind == "module" && !s.poisoned && e.resolver != nil {
-		r := e.resolver(Call{Kind: "property", Module: v.module, Export: key, Loc: e.location(n)})
+	if (v.kind == "module" || v.kind == "fileref" || v.kind == "env" || v.IsShellPromise()) && !s.poisoned && e.resolver != nil {
+		e.charge(len(key) + modelWork(v))
+		r := e.resolver(Call{Kind: "property", Module: v.module, Export: key, Receiver: v, Loc: e.location(n), Charge: e.charge})
 		if r.Handled {
-			return r.Value
+			result := e.applyResolution(n, s, r)
+			result.Taint = result.Taint.Join(v.Taint)
+			return result
 		}
 	}
 	if v.object == nil {
@@ -377,18 +412,33 @@ func (e *evaluator) call(n *node, s *state) Value {
 	if callee == nil {
 		callee = n.get("constructor")
 	}
-	value := e.eval(callee, s)
 	call := Call{Loc: e.location(n), Charge: e.charge}
+	value := e.evalRef(callee, s, &call.Receiver)
+	if call.Receiver.kind == "fileref" {
+		e.charge(modelWork(call.Receiver))
+	}
 	if value.kind == "builtin" && !s.poisoned {
 		call.Module, call.Export = value.module, value.export
+		if n.kind == "new_expression" {
+			call.Kind = "construct"
+		}
 	}
 	if callee != nil {
 		e.charge(len(callee.text))
 		call.Callee = callee.text
 	}
 	taint := value.Taint
-	if args := n.get("arguments"); args != nil {
-		for _, arg := range args.namedChildren() {
+	args := n.get("arguments")
+	tagged := args != nil && args.kind == "template_string"
+	call.Tagged = tagged
+	if args != nil {
+		var arguments []*node
+		if tagged {
+			arguments = []*node{args}
+		} else {
+			arguments = args.namedChildren()
+		}
+		for _, arg := range arguments {
 			if len(call.Args) >= maxRecorded {
 				panic(budgetExhausted{})
 			}
@@ -399,45 +449,17 @@ func (e *evaluator) call(n *node, s *state) Value {
 			taint = taint.Join(v.Taint)
 		}
 	}
-	if value.kind == "loader" && !s.poisoned && n.kind == "call_expression" && len(call.Args) == 1 {
+	if value.kind == "loader" && !tagged && !s.poisoned && n.kind == "call_expression" && len(call.Args) == 1 {
 		if module, ok := call.Args[0].String(); ok {
 			if v, ok := e.resolveModule(module, call.Loc); ok {
 				return v
 			}
 		}
 	}
-	if value.kind != "function" && n.kind == "call_expression" && e.resolver != nil {
+	if value.kind != "function" && (n.kind == "call_expression" || call.Kind == "construct") && e.resolver != nil {
 		r := e.resolver(call)
 		if r.Handled {
-			for _, eff := range r.Effects {
-				e.step()
-				if eff.Validate() != nil {
-					e.degrade(n, "invalid JavaScript resolver effect")
-					e.havoc(s)
-					return unknown(engine.TaintTop())
-				}
-				if len(e.result.Effects) >= maxRecorded {
-					panic(budgetExhausted{})
-				}
-				e.result.Effects = append(e.result.Effects, eff)
-				if eff.Kind == engine.KindCodeExec && eff.Target.IsTop() {
-					e.degrade(n, "JavaScript resolver reported unknown execution")
-				}
-			}
-			for _, d := range r.Derivations {
-				e.step()
-				if len(e.result.Derivations) >= maxRecorded {
-					panic(budgetExhausted{})
-				}
-				e.result.Derivations = append(e.result.Derivations, d)
-			}
-			if r.MayThrow {
-				e.possibleThrow(s)
-			}
-			if r.Reason != "" {
-				e.unmodelled(n, s, r.Reason)
-			}
-			return r.Value
+			return e.applyResolution(n, s, r)
 		}
 	}
 	reason := "JavaScript call effects are unmodelled"
@@ -446,6 +468,38 @@ func (e *evaluator) call(n *node, s *state) Value {
 	}
 	e.unmodelled(n, s, reason)
 	return unknown(taint.Join(engine.TaintTop()))
+}
+
+func (e *evaluator) applyResolution(n *node, s *state, r Resolution) Value {
+	for _, eff := range r.Effects {
+		e.step()
+		if eff.Validate() != nil {
+			e.degrade(n, "invalid JavaScript resolver effect")
+			e.havoc(s)
+			return unknown(engine.TaintTop())
+		}
+		if len(e.result.Effects) >= maxRecorded {
+			panic(budgetExhausted{})
+		}
+		e.result.Effects = append(e.result.Effects, eff)
+		if eff.Kind == engine.KindCodeExec && eff.Target.IsTop() {
+			e.degrade(n, "JavaScript resolver reported unknown execution")
+		}
+	}
+	for _, d := range r.Derivations {
+		e.step()
+		if len(e.result.Derivations) >= maxRecorded {
+			panic(budgetExhausted{})
+		}
+		e.result.Derivations = append(e.result.Derivations, d)
+	}
+	if r.MayThrow {
+		e.possibleThrow(s)
+	}
+	if r.Reason != "" {
+		e.unmodelled(n, s, r.Reason)
+	}
+	return r.Value
 }
 
 func (e *evaluator) logical(n *node, s *state, left Value, op string) Value {
@@ -488,7 +542,7 @@ func (e *evaluator) binary(op string, a, b Value, n *node, s *state) Value {
 			equal = !equal
 		}
 		result = boolValue(equal)
-	} else if a.kind == "object" || b.kind == "object" || a.kind == "function" || b.kind == "function" {
+	} else if a.kind == "fileref" || b.kind == "fileref" || a.kind == "env" || b.kind == "env" || a.kind == "object" || b.kind == "object" || a.kind == "function" || b.kind == "function" {
 		e.unmodelled(n, s, "JavaScript coercion or object operation is unmodelled")
 	} else if op == "+" && (a.kind == "string" || b.kind == "string") {
 		left, lk := a.primitiveString()
@@ -650,6 +704,9 @@ func decodeString(raw string) (string, bool) {
 // modelWork counts reused strings and options before binding.
 func modelWork(v Value) int {
 	work := 1 + len(v.text)
+	if v.filePath != nil {
+		work += len(v.filePath.text)
+	}
 	if v.object != nil {
 		for _, key := range v.object.keys {
 			work += 1 + len(key) + len(v.object.fields[key].text)

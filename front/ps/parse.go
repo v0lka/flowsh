@@ -217,6 +217,8 @@ type Command struct {
 	// into elements, so the operands cannot be bounded and the command lowers
 	// to ⊤ rather than to a garbled target set.
 	ArrayComma bool `json:"arrayComma,omitempty"`
+	// bunArgs is non-nil only for a complete literal argv, before cmdlet binding.
+	bunArgs []string
 }
 
 // HasParam reports whether the command carries the named parameter (bare, no
@@ -1976,6 +1978,9 @@ func (w *walker) command(n *gotreesitter.Node) *Command {
 		case "command_elements":
 			w.elements(c, ch)
 		}
+	}
+	if bunName(c.Name) && !n.HasError() {
+		c.bunArgs = w.literalBunArgs(n)
 	}
 	return c
 }

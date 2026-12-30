@@ -42,6 +42,8 @@ specs/
 │   │   ├── parse-normalize.md      parse + normalize detail
 │   │   ├── wrappers.md             the wrapper inventory + peel rules
 │   │   └── abstract-exec.md        abstract execution detail
+│   ├── bun-cli.md                 Bun CLI dispatch and command matrix
+│   ├── javascript-bun.md           Bun API acceptance matrix and shell composition
 │   ├── javascript-filesystem.md    filesystem API acceptance matrix (front/js + kb JS models)
 │   ├── javascript-frontend.md      bounded JavaScript values/control flow (front/js)
 │   ├── powershell-frontend.md      the PowerShell frontend (front/ps)
@@ -80,7 +82,11 @@ specs/
     ├── 0021-public-parse-surface.md
     ├── 0022-parse-budget-trip-tolerant-tests.md
     ├── 0023-parse-surface-v2-peeled-scope-payloads.md
-    └── 0024-abandoned-parse-ledger.md
+    ├── 0024-abandoned-parse-ledger.md
+    ├── 0025-bun-javascript-models.md
+    ├── 0026-bun-shell-composition.md
+    ├── 0027-bun-cli-effects.md
+    └── 0028-ps-bun-handler.md
 ```
 
 Specs are organized by domain, never by this layout. The mapping of a domain to the source packages it documents is:
@@ -93,6 +99,8 @@ Specs are organized by domain, never by this layout. The mapping of a domain to 
 | `domains/bash-frontend/` | `front/bash/` |
 | `domains/powershell-frontend.md` | `front/ps/` |
 | `domains/javascript-frontend.md` | `front/js/` |
+| `domains/bun-cli.md` | `front/bash/bun_cli.go`, `front/bash/builtins.go` |
+| `domains/javascript-bun.md` | `front/js/`, `bind/js*.go`, `kb/js*.go`, `kb/data/js-bun.yaml`, `internal/analysis/javascript_bun.go` |
 | `domains/javascript-filesystem.md` | `front/js/`, `bind/js*.go`, `kb/js*.go`, `kb/data/js-filesystem.yaml`, `kb/data/js-path.yaml` |
 | `domains/analysis-report.md` | `internal/analysis/`, `internal/corpus/`, `api/` |
 | `domains/policy.md` | `policy/` |

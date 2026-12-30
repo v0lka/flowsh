@@ -20,7 +20,14 @@ consults before deciding whether a command is safe to run. Through the public
 (`parse-surface/v2`) of a shell command line — the program's shape, not a
 verdict.
 
-JavaScript source is also accepted through the bounded `front/js` evaluator. Unmodelled execution emits `CodeExec(⊤)` with `conservative` true; parser and analysis-bound failures also set `top`. Pure understood programs may produce empty-effect reports, which remain uncovered and deny under report policy. Reviewed builtin filesystem/path models are interpreted through an injected YAML-backed binder; callback execution and general function invocation remain conservative. Home/cwd use explicit abstract context, with no host-state reads.
+JavaScript source is also accepted through the bounded `front/js` evaluator. Unmodelled execution emits `CodeExec(⊤)` with `conservative` true; parser and analysis-bound failures also set `top`. Pure understood programs may produce empty-effect reports, which remain uncovered and deny under report policy. Reviewed Node filesystem/path and Bun models are interpreted through an injected YAML-backed binder; callback execution and general function invocation remain conservative. Home/cwd use explicit abstract context, with no host-state reads.
+
+Treat [Bun CLI](specs/domains/bun-cli.md) targets as evidence from argv, not a
+list of everything a project can do. Analysis does not consult the manifest,
+resolve installed tools or execute plugins. Preserve `CodeExec(⊤)` alongside
+known paths when project execution is unknown. A bounded named dependency
+operation is not proof that lifecycle scripts are absent. Do not join JS
+spawn arguments into a shell string or treat a PowerShell fallback as benign.
 
 Three consequences follow for anyone consuming a verdict, and they are the reason
 this policy is strict about direction rather than about features:
@@ -111,9 +118,9 @@ control** and the data it unavoidably touches.
 | ----- | ----------- | ----------- |
 | Effect-report integrity | **Critical** | The report is the control surface. An under-report (a dangerous command reported as benign) is a false negative that can lead a consumer to execute a destructive or exfiltrating command. |
 | Parse-surface integrity | **High** | `api.Parse` returns the `Surface`: a quote-provenanced structural view of a shell source (segment names, field words, redirection targets and here-document bodies, nested-shell payloads). Its fields echo attacker-influenced text; corrupting what it reports misleads a consumer that builds a policy on word boundaries or quote provenance. |
-| Knowledge-base integrity | **Critical** | `kb/data/*.yaml` is the authoritative command/parameter→effect dataset, and now also the JavaScript model documents (`js-filesystem.yaml`, `js-path.yaml`) that decide which Node `fs`/`path` calls report precise effects instead of ⊤ ([kb/schema.go](kb/schema.go), [kb/js_decode.go](kb/js_decode.go)). Poisoning it — marking `rm -rf` benign, declaring a destructive `fs` option inert, or narrowing a model's target — silently blinds every consumer. |
+| Knowledge-base integrity | **Critical** | `kb/data/*.yaml` is the authoritative command/parameter→effect dataset, and now also the JavaScript model documents (`js-filesystem.yaml`, `js-path.yaml`, `js-bun.yaml`) that decide which Node and Bun operations report precise effects instead of ⊤ ([kb/schema.go](kb/schema.go), [kb/js_decode.go](kb/js_decode.go)). Poisoning it — marking `rm -rf` benign, declaring a destructive `fs` option inert, or narrowing a model's target — silently blinds every consumer. |
 | Destructive-flags table integrity | **High** | The `(command, spec)`→class table (`kb/data/destructive.yaml`) drives severity; corrupting it distorts the score. |
-| Conformance-corpus integrity | **High** | `testdata/corpus/*.json` (the nine `corpus.Group*` groups: GuardFall classes A–E, destructive, benign, PS, name-resolution, degradation, the external malicious/benign samples, and the download-cradle cases; 697 cases pinned in `engine/testdata/latency_baseline.json`) is the no-silent-miss gate; weakening it lets regressions ship. |
+| Conformance-corpus integrity | **High** | `testdata/corpus/*.json` (the nine `corpus.Group*` groups: GuardFall classes A–E, destructive, benign, PS, name-resolution, degradation, the external malicious/benign samples, and the download-cradle cases; 742 cases pinned in `engine/testdata/latency_baseline.json`) is the no-silent-miss gate; weakening it lets regressions ship. |
 | Analysed command text (input) | **High** | The command under analysis is attacker-influenced and may embed secrets (e.g. an inline bearer token). |
 | Emitted reports | **High** | A report echoes the analysed command verbatim and carries the verdict; it may therefore contain secret-bearing text and is sensitive data. |
 | Build & release pipeline integrity | **High** | A compromised build produces a doctored analyser that still looks trustworthy. |
@@ -139,9 +146,9 @@ control** and the data it unavoidably touches.
 - **Bash parser** — `mvdan.cc/sh/v3` over untrusted source ([front/bash/parse.go](front/bash/parse.go)). A shell binary's own `-c CMD` operand is walked as the shell program it is in a fresh external-shell state, nested to `maxPayloadDepth` (4); an unknown, operand-less, or unparsable payload keeps the sink's ⊤. SSH's words after the destination are remote command text: a multi-word remote command escalates to ⊤ whether quoted or not, while single-word remote commands and `-o ProxyCommand=…` keep their modelled effects ([front/bash/interp_extensions.go](front/bash/interp_extensions.go), [front/bash/exec.go](front/bash/exec.go)).
 - **Cross-command cradle assembly** — the composition facade ([internal/analysis/download_cradle.go](internal/analysis/download_cradle.go)) links a file a download client wrote (`FSWrite` carrying `FlowIngest`) to a later execution of that same file, adding the `FlowCradle` `CodeExec` sink the frontends cannot see across two commands. The link is order-aware, uses the binder's ingest derivations, refuses a `||` failure branch or an unknown branch view, and is additive and one-sided (it never removes an effect).
 - **PowerShell parser** — the pure-Go tree-sitter runtime over untrusted source ([front/ps/parse.go](front/ps/parse.go)).
-- **JavaScript parser and model binder** — the same pure-Go tree-sitter runtime over untrusted source, ahead of the bounded abstract evaluator. A module-resolution seam maps each callee to a builtin module/export identity (CJS `require`, ESM imports, `node:` aliases, `fs/promises`, destructuring, local aliases), which the YAML-backed JavaScript models then lower to filesystem effects ([front/js/parse.go](front/js/parse.go), [front/js/analyze.go](front/js/analyze.go), [front/js/modules.go](front/js/modules.go), [bind/js.go](bind/js.go), [bind/js_options.go](bind/js_options.go), [bind/js_path.go](bind/js_path.go), [JavaScript filesystem models](specs/domains/javascript-filesystem.md)).
+- **JavaScript parser and model binder** — the same pure-Go tree-sitter runtime over untrusted source, ahead of the bounded abstract evaluator. A module-resolution seam maps each callee to a builtin module/export identity (CJS `require`, ESM imports, `node:` aliases, `fs/promises`, destructuring, local aliases, unshadowed `Bun`), which the YAML-backed JavaScript models then lower to effects ([front/js/parse.go](front/js/parse.go), [front/js/analyze.go](front/js/analyze.go), [front/js/modules.go](front/js/modules.go), [bind/js.go](bind/js.go), [bind/js_options.go](bind/js_options.go), [bind/js_path.go](bind/js_path.go), [JavaScript filesystem models](specs/domains/javascript-filesystem.md)).
 - **Embedded knowledge base** — `kb/data/*.yaml`, a build-time input reached through pull requests ([kb/loader.go](kb/loader.go), with the strict JavaScript-model decoder [kb/js_decode.go](kb/js_decode.go) and the builtin-namespace rules [kb/js.go](kb/js.go)).
-- **Conformance corpus** — `testdata/corpus/*.json` (nine groups, 697 cases), a test-time input.
+- **Conformance corpus** — `testdata/corpus/*.json` (nine groups, 742 cases), a test-time input.
 - **CI/CD** — `.github/workflows/ci.yml` (push to `main`/`master` and every pull request, including from forks).
 - **Dependency graph** — `go.mod` / `go.sum`.
 - **Report consumers** — downstream systems that parse, render, or act on the JSON/text report ([specs/contracts/report-json.md](specs/contracts/report-json.md)).
@@ -448,7 +455,7 @@ The report deliberately embeds attacker-controlled text. Requirements:
 - CI MUST run `gofmt`, `go build`, `go vet`, `go mod verify`, `govulncheck
   ./...`, the pinned linter (`golangci-lint` with `.golangci.yml`), the
   dead-code gate (`deadcode -test ./...`), the documentation hygiene gate, the
-  corpus + latency/recall gates (which include the 697-case corpus pinned in
+  corpus + latency/recall gates (which include the 742-case corpus pinned in
   `engine/testdata/latency_baseline.json`, the CLI smoke test
   `cmd/flowsh/smoke_test.go`, the parse-surface golden fixture
   `front/bash/testdata/surface.golden.json`, and the four fuzz targets'
@@ -841,13 +848,21 @@ operation and stores no key material. Consequently:
   keys did for `effect-kb/v4` (the loader still accepts `effect-kb/v2` and
   `effect-kb/v3`).
 - The JavaScript model documents ([kb/data/js-filesystem.yaml](kb/data/js-filesystem.yaml),
-  [kb/data/js-path.yaml](kb/data/js-path.yaml)) are held to a **stricter** decoder
+  [kb/data/js-path.yaml](kb/data/js-path.yaml), and
+  [kb/data/js-bun.yaml](kb/data/js-bun.yaml)) are held to a **stricter** decoder
   than the command documents and MUST stay so: [kb/js_decode.go](kb/js_decode.go)
   rejects unknown keys, duplicate names and aliases, invalid
   selectors/styles/operations/return models, and broken module references at
   *load* time, while [kb/js.go](kb/js.go) enforces the name and constant limits
   (`validJSName`, `maxJSConstant`). A malformed model MUST fail the build; it
   must never be tolerated into a run-time analysis degradation.
+- [Bun models](specs/domains/javascript-bun.md) MUST respect lexical shadowing
+  and receiver identity. Environment and file references are abstract values,
+  not access to host state. Filter connect and DNS targets with
+  `engine.FilterEgressTargets` before recording egress evidence.
+  [Shell composition](internal/analysis/javascript_bun.go) MUST retain `CodeExec`
+  and enforce work and nesting limits. Bash approximates Bun Shell; never run
+  a payload. Bind spawn arguments as separate words, not shell source.
 - A model MUST NOT invent evidence. No result may fabricate file content,
   existence, stats, or a `mkdtemp` suffix; an unknown required path MUST become
   scope ⊤ with a diagnostic rather than a guessed name; and an unsupported flag,
@@ -1004,14 +1019,14 @@ repository:
 | [.goreleaser.yaml](.goreleaser.yaml) | GoReleaser release configuration: the four-target cross-build matrix (linux/amd64, linux/arm64, darwin/arm64, windows/amd64) built with `CGO_ENABLED=0` and `-trimpath`, the `-ldflags` build stamp (`main.buildVersion`), archive naming, SHA-256 `checksums.txt` and changelog generation. The build is deliberately reproducible — no build date or commit hash is injected and `mod_timestamp` is pinned to the commit time — so one tag yields byte-identical archives and therefore stable checksums. |
 | [.golangci.yml](.golangci.yml) | The pinned `golangci-lint` (v2 schema) configuration the CI lint step enforces: `errcheck`, `govet`, `ineffassign`, `staticcheck`, `unused` and `misspell`, plus the `gofmt`/`goimports` formatters. `max-issues-per-linter` and `max-same-issues` are `0`, so no finding is hidden behind a per-linter reporting cap. |
 | [go.mod](go.mod) / [go.sum](go.sum) | Dependency graph and exact-version pinning (hash verification). |
-| [kb/data/](kb/data) (`kb/data/*.yaml` — 25 reviewed documents: `archive`, `bsd`, `build`, `builtins`, `cloud`, `codehost`, `containers`, `coreutils`, `datatools`, `destructive`, `findutils`, `gnu`, `linting`, `net`, `pkgmgr`, `plumbing`, `procps`, `remote`, `security`, `systemd`, `toolchain`, `util-linux`, `vcs`, `js-filesystem`, `js-path`) | Embedded, reviewed knowledge-base dataset — security-sensitive to change. |
+| [kb/data/](kb/data) (`kb/data/*.yaml` — 26 reviewed documents: `archive`, `bsd`, `build`, `builtins`, `cloud`, `codehost`, `containers`, `coreutils`, `datatools`, `destructive`, `findutils`, `gnu`, `linting`, `net`, `pkgmgr`, `plumbing`, `procps`, `remote`, `security`, `systemd`, `toolchain`, `util-linux`, `vcs`, `js-filesystem`, `js-path`, [js-bun.yaml](kb/data/js-bun.yaml)) | Embedded, reviewed knowledge-base dataset — security-sensitive to change. |
 | [kb/schema.go](kb/schema.go) | Frozen, versioned knowledge-base document schema (`effect-kb/v4`; `KnownVersions` still accepts `effect-kb/v2` and `effect-kb/v3`). |
 | [kb/js.go](kb/js.go) / [kb/js_decode.go](kb/js_decode.go) | The offline JavaScript builtin namespaces, and the strict decoder that validates the JavaScript model documents at **load** time (`validJSName` ≤128 bytes with no whitespace/NUL, `maxJSConstant` ±2^53, no unknown keys, duplicate names/aliases, invalid selectors/styles/operations/returns, or broken module references). |
-| [bind/js.go](bind/js.go), [bind/js_options.go](bind/js_options.go), [bind/js_path.go](bind/js_path.go) | The JavaScript model binder: evaluated-identity lookup, typed option selectors, and offline POSIX path computation — no host filesystem, environment, cwd, or module code is consulted. |
+| [bind/js.go](bind/js.go), [bind/js_options.go](bind/js_options.go), [bind/js_path.go](bind/js_path.go), [bind/js_bun.go](bind/js_bun.go) | The JavaScript model binder: evaluated-identity lookup, typed option selectors, and offline POSIX path computation — no host filesystem, environment, cwd, or module code is consulted. |
 | [internal/analysis/javascript.go](internal/analysis/javascript.go) | JavaScript report assembly, the `maxJSMetadata` 1,024-item cap per metadata collection, and the `Charge` hook that spends budget on caller-supplied context before a model materialises. |
 | Fuzz targets — [bind/fuzz_test.go](bind/fuzz_test.go), [front/bash/normalize_test.go](front/bash/normalize_test.go), [tests/ps/fuzz_test.go](tests/ps/fuzz_test.go), [front/js/analyze_test.go](front/js/analyze_test.go) | Panic-freedom and the ⊤/no-silent-miss contract over arbitrary input, with adversarial seed corpora (malformed trivia, NUL/control bytes, deep nesting, huge pipelines) that run under a plain `go test ./...`. |
-| [engine/testdata/latency_baseline.json](engine/testdata/latency_baseline.json) | The pinned per-host latency budget, recall-miss baseline and corpus size (currently **697 cases**, across nine groups); the gate fails on a size mismatch, so the corpus can neither shrink nor grow silently. |
-| [testdata/corpus/](testdata/corpus) | Conformance corpus — the nine `corpus.Group*` groups (GuardFall A–E, destructive, benign, PS, resolution, degradation, external malicious/benign, and download-cradle cases); 697 cases, the no-silent-miss gate (see [testdata/corpus/README.md](testdata/corpus/README.md)). |
+| [engine/testdata/latency_baseline.json](engine/testdata/latency_baseline.json) | The pinned per-host latency budget, recall-miss baseline and corpus size (currently **742 cases**, across nine groups); the gate fails on a size mismatch, so the corpus can neither shrink nor grow silently. |
+| [testdata/corpus/](testdata/corpus) | Conformance corpus — the nine `corpus.Group*` groups (GuardFall A–E, destructive, benign, PS, resolution, degradation, external malicious/benign, and download-cradle cases); 742 cases, the no-silent-miss gate (see [testdata/corpus/README.md](testdata/corpus/README.md)). |
 | [api/parse.go](api/parse.go), [internal/analysis/parse.go](internal/analysis/parse.go), [front/bash/surface.go](front/bash/surface.go) | The public parse surface (`api.Parse`, `SurfaceVersion` `parse-surface/v2`): the quote-provenanced structural view of untrusted shell source, sharing the bounded, panic-recovering parser path and degrading unparseable input to `Surface.Top` with a reason. |
 | [internal/analysis/download_cradle.go](internal/analysis/download_cradle.go) | The cross-command download-then-run cradle pass: links an `FSWrite` carrying `FlowIngest` to a later execution of the same path (`FlowCradle` sink), order-aware, derivation-driven, and refusing a `||` failure branch or unknown branch view. |
 | [AGENTS.md](AGENTS.md) | Instructions for AI coding agents; points to this policy. |

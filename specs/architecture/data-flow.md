@@ -2,7 +2,7 @@
 
 ## Context
 
-All registered dialects end in the same place — a `analysis.Report` whose `effects` are the frozen `engine.Effect` IR and whose `score` is the composite `engine.Score` — but they reach it along three frontend paths. Bash is analysed by *abstract execution*: the frontend walks the syntax tree with an abstract state and interprets control flow, pipelines and redirections, asking the binding layer for the effects of ordinary commands. PowerShell is analysed by *lowering*: the frontend folds a normalized AST directly into effects, with no abstract state and no binder. This document traces all three paths end to end, then the shared resolution, scoring, facade and CLI stages. JavaScript adds a third bounded parsing/evaluation path: pure values and control flow are evaluated; reviewed filesystem calls bind through YAML, and unsupported execution degrades to top.
+All registered dialects end in the same place — a `analysis.Report` whose `effects` are the frozen `engine.Effect` IR and whose `score` is the composite `engine.Score` — but they reach it along three frontend paths. Bash is analysed by *abstract execution*: the frontend walks the syntax tree with an abstract state and interprets control flow, pipelines and redirections, asking the binding layer for the effects of ordinary commands. PowerShell is analysed by *lowering*: the frontend folds a normalized AST directly into effects, using local command tables and an injected handler for literal external Bun calls. This document traces all three paths end to end, then the shared resolution, scoring, facade and CLI stages. JavaScript adds a third bounded parsing/evaluation path: pure values and control flow are evaluated; reviewed filesystem calls bind through YAML, and unsupported execution degrades to top.
 
 ## Bash path: parse → normalize / abstract-exec → bind
 
@@ -112,6 +112,7 @@ Notes on the bash stage:
      │    resolve(name) → canonical cmdlet (script aliases ⧺ built-in aliases)
      │    topReason(c, canonical)?  ⇒ ⊤ CodeExec           (see conservatism.md)
      │    shell function?           ⇒ ⊤ CodeExec (transitive)
+     │    literal external Bun?     ⇒ opts.Bun → Binder.Bind (if handled)
      │    unknown cmdlet?           ⇒ ⊤ CodeExec
      │    known cmdlet ⇒ emit one effect per Spec, mapping
      │      Target{X}, provider Env/Variable/Registry, credentials
@@ -255,7 +256,7 @@ and `Score.Grade` are joined the same raise-only way (D6), so neither can sit
 below a matched destructive class. `analyzeJS` joins its bound destructive
 severity identically.
 
-`normalizeEffects` (`internal/analysis/analyze.go`) re-runs `engine.Report.Normalize` (`engine/report.go`), which merges effects sharing `(Kind, Mode, NetFlow)` and sorts them — so two reports built from the same effects normalise to byte-identical JSON. `analyzePS` is a free function (no binder needed); `analyzeJS` is an Analyzer method in `javascript.go`, injects BindJS, and joins the bound destructive severity into the shared score without shell command tokens. `analyzeBash` uses the process-wide `bind.Binder` memoised by `defaultAnalyzer`.
+`normalizeEffects` (`internal/analysis/analyze.go`) re-runs `engine.Report.Normalize` (`engine/report.go`), which merges effects sharing `(Kind, Mode, NetFlow)` and sorts them — so two reports built from the same effects normalise to byte-identical JSON. `AnalyzeWith` supplies `analyzePS` with `opts.Bun = a.bindPSBun` when a binder is available. The [handler](../contracts/frontend-engine.md) binds ordered argv directly and returns effects, derivations, notes, conservative status and severity. Redirects and program-level failures stay with PowerShell. `analyzeJS` is an Analyzer method in `javascript.go`, injects BindJS, and joins the bound destructive severity into the shared score without shell command tokens. `analyzeBash` uses the process-wide `bind.Binder` memoised by `defaultAnalyzer`.
 
 ## CLI (`cmd/flowsh`)
 
@@ -357,8 +358,8 @@ Features the code covers beyond the paths above, kept concise:
 - A source produces exactly one `analysis.Report`; all dialects terminate at
   `internal/analysis`'s `Report`.
 - The bash path reaches command effects only through the injected `Resolver`
-  seam; the PowerShell path reaches them only through its own alias/cmdlet
-  tables.
+  seam; PowerShell resolves names locally before delegating literal external
+  [Bun](../domains/bun-cli.md) calls through `ps.Options.Bun`.
 - The resolution chain is ordered `alias → function → builtin → command`, then
   the path-basename and package-runner links, then `⊤`, and stops at the first
   match.
@@ -381,7 +382,7 @@ Features the code covers beyond the paths above, kept concise:
 - **Threading a pipeline value as per-script rather than per-command taint.**
   Would turn mere co-occurrence of a read and an egress into a false
   exfiltration pairing.
-- **Resolving commands in the PowerShell path through the bash knowledge base.**
+- **Resolving PowerShell cmdlets through the bash knowledge base.**
   Tokens such as `rm`, `curl` and `iex` mean different things in the two
   dialects.
 - **Adding a second facade that wires the frontends itself.** Frontend + binder

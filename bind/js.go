@@ -34,9 +34,33 @@ func (b *Binder) BindJS(call js.Call, context JSContext) JSResult {
 			out.Resolution = js.Resolution{Handled: true, Value: js.BuiltinValue(module.Name, "")}
 		}
 		return out
-	case "property":
+	case "property", "property-write":
+		if call.Kind == "property-write" && call.Receiver.Kind() != "env" {
+			return out
+		}
+		switch call.Receiver.Kind() {
+		case "env":
+			selector := "read"
+			if call.Kind == "property-write" {
+				selector = "write"
+			}
+			model, ok := b.k.JSCall("Bun.env", selector)
+			if !ok {
+				return out
+			}
+			return bindJSValue(call, model)
+		case "fileref":
+			call.Module = "BunFile"
+		}
 		if module, ok := b.k.JSModule(call.Module); ok {
 			if target := module.Properties[call.Export]; target != "" {
+				if namespace, ok := b.k.JSModule(target); ok && namespace.Env {
+					out.Resolution = js.Resolution{Handled: true, Value: js.EnvValue()}
+					return out
+				}
+				if stream, ok := b.k.JSCall(target, call.Export); ok && stream.Operation == "stdio" {
+					return bindJSValue(call, stream)
+				}
 				out.Resolution = js.Resolution{Handled: true, Value: js.BuiltinValue(target, "")}
 				return out
 			}
@@ -45,13 +69,13 @@ func (b *Binder) BindJS(call js.Call, context JSContext) JSResult {
 				return out
 			}
 		}
-		if _, ok := b.k.JSCall(call.Module, call.Export); ok {
+		if m, ok := b.k.JSCall(call.Module, call.Export); ok && m.Style != "value" {
 			out.Resolution = js.Resolution{Handled: true, Value: js.BuiltinValue(call.Module, call.Export)}
 		}
 		return out
 	}
 	model, ok := b.k.JSCall(call.Module, call.Export)
-	if !ok {
+	if !ok || model.Style == "value" || call.Tagged != (model.Style == "tagged") || (call.Kind == "construct") != (model.Style == "construct") {
 		return out
 	}
 	if call.Charge != nil {
@@ -81,7 +105,16 @@ func (b *Binder) BindJS(call js.Call, context JSContext) JSResult {
 	if len(args) < model.MinArgs || len(args) > model.MaxArgs {
 		out.Resolution.Reason = "unsupported JavaScript API argument shape"
 	}
-	if model.Operation != "filesystem" {
+	switch model.Operation {
+	case "shell", "spawn", "ffi", "listen", "connect", "dns", "sqlite":
+		out.lowerBun(call, model, context)
+		return out.finishJS(model)
+	case "filesystem":
+		if model.Module == "bun" || model.Module == "BunFile" {
+			out.lowerBun(call, model, context)
+			return out.finishJS(model)
+		}
+	default:
 		out.Resolution.Value = jsPathValue(model.Operation, args, context)
 		if out.Resolution.Value.Kind() == "" {
 			out.Resolution.Reason = "JavaScript path helper requires known strings and abstract context"
@@ -129,17 +162,7 @@ func (b *Binder) BindJS(call js.Call, context JSContext) JSResult {
 		if kind == engine.KindFSWrite && model.DataArg >= 0 {
 			taint = taint.Join(jsArg(args, model.DataArg).Taint)
 		}
-		effect := kb.Effect{Kind: kind, Mode: engine.ModeDirect}.EngineEffect(target, taint, engine.CertaintyCertain)
-		out.Binding.Effects = append(out.Binding.Effects, effect)
-		loc := call.Loc
-		if index < len(call.ArgLocs) {
-			loc = call.ArgLocs[index]
-		}
-		atoms := []engine.Atom{
-			{Kind: engine.AtomCommand, Text: name, Loc: &call.Loc},
-			{Kind: engine.AtomLiteral, Text: jsEvidence(value), Loc: &loc},
-		}
-		out.Binding.Derivations = append(out.Binding.Derivations, engine.Derivation{Effect: effect, Atoms: atoms, Rules: []string{"js.kb.filesystem"}})
+		out.emitJS(call, model, kind, index, value, target, taint)
 	}
 	for _, effect := range model.Effects {
 		add(effect.Kind, effect.Arg, effect.Target == "prefix")
@@ -202,6 +225,10 @@ func (b *Binder) BindJS(call js.Call, context JSContext) JSResult {
 	if model.ModeArg >= 0 && !jsModeValid(jsArg(args, model.ModeArg)) {
 		out.Resolution.Reason = "JavaScript permission mode requires destructive classification"
 	}
+	return out.finishJS(model)
+}
+
+func (out JSResult) finishJS(model *kb.JSCall) JSResult {
 	if model.Return == "undefined" {
 		out.Resolution.Value = js.UndefinedValue()
 	}

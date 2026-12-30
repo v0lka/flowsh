@@ -9,6 +9,89 @@ import (
 	"github.com/v0lka/flowsh/kb"
 )
 
+// jsBunOptions checks the YAML allowlist before interpreting field values.
+// A callback or nested handler record still requires conservative execution.
+func jsBunOptions(options js.Value, model *kb.JSCall, cmdRecord bool) bool {
+	if options.Kind() == "undefined" {
+		return model.Options != 0 || model.MinArgs == 0
+	}
+	if model.OptionShape == "number" {
+		n, ok := options.Number()
+		return ok && jsUint(n, 65535)
+	}
+	keys, ok := options.Keys()
+	if !ok {
+		return false
+	}
+	for _, key := range keys {
+		if !slices.Contains(model.OptionKeys, key) {
+			return false
+		}
+		v, _ := options.Property(key)
+		if key == "cmd" {
+			if !cmdRecord {
+				return false
+			}
+			continue
+		}
+		if v.Kind() == "undefined" {
+			continue
+		}
+		n, num := v.Number()
+		text, str := v.String()
+		switch key {
+		case "hostname", "cwd", "type":
+			if !str || v.Symbolic() || text == "" {
+				return false
+			}
+		case "readonly", "strict", "safeIntegers", "create", "tls":
+			if _, known := v.Boolean(); !known {
+				return false
+			}
+		case "port":
+			if !num || !jsUint(n, 65535) {
+				return false
+			}
+		case "flags", "highWaterMark":
+			if !num || !jsUint(n, 1<<32-1) {
+				return false
+			}
+		case "family":
+			if !num || n != 0 && n != 4 && n != 6 {
+				return false
+			}
+		case "backend":
+			if text != "system" && text != "c-ares" && text != "getaddrinfo" {
+				return false
+			}
+		case "socketType":
+			if text != "tcp" && text != "udp" {
+				return false
+			}
+		case "stdin", "stdout", "stderr":
+			if text != "inherit" && text != "ignore" && text != "pipe" {
+				return false
+			}
+		case "env":
+			names, ok := v.Keys()
+			if !ok {
+				return false
+			}
+			for _, name := range names {
+				entry, _ := v.Property(name)
+				if entry.Kind() != "string" {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	read, _ := jsOption(options, "readonly").Boolean()
+	create, _ := jsOption(options, "create").Boolean()
+	return !read || !create
+}
+
 // jsOptionsValid reports whether value fits model's option shape.
 func jsOptionsValid(value js.Value, model *kb.JSCall) bool {
 	if value.Kind() == "undefined" || value.Kind() == "null" {

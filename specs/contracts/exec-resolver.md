@@ -40,6 +40,8 @@ The seam's return type is unchanged — only `Effects` and `Derivations` cross i
 
 ## Data Flow Across Boundary
 
+Direct recognized [Bun CLI](../domains/bun-cli.md) invocations without stdin reach the ordinary Resolver, including runtime forms. The resolver returns known effects alongside local `CodeExec(⊤)` for unbounded execution.
+
 ```
   internal/analysis.analyzeBash
         │  holds *bind.Binder

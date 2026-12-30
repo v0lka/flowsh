@@ -1,0 +1,14 @@
+{
+  "name": "Bun CLI dispatch",
+  "description": "Literal argv, project-dependent execution and unsupported native command forms.",
+  "cases": [
+    {"id":"bun-cli-hash","lang":"bash","group":"benign","input":"bun pm hash","note":"Read the lockfile only."},
+    {"id":"bun-cli-check","lang":"bash","group":"benign","input":"bun fmt --no-script --check src","note":"Forced check, no rewrite."},
+    {"id":"bun-cli-run","lang":"bash","group":"degradation","input":"bun run build -- add pkg","note":"Forward arguments, do not infer installation."},
+    {"id":"bun-cli-eval","lang":"bash","group":"degradation","input":"bun -e add pkg","note":"Inline source is not a dependency command."},
+    {"id":"bun-cli-dynamic","lang":"bash","group":"degradation","input":"bun build $src --outdir dist","note":"Unknown input with known output."},
+    {"id":"bun-cli-spawn","lang":"js","group":"degradation","input":"Bun.spawn(['bun','build','a.ts','--outfile','out file.js'])","note":"One destination word and unknown project code."},
+    {"id":"bun-cli-sync","lang":"js","group":"benign","input":"Bun.spawnSync(['bun','pm','hash'])","note":"Bound argv retains the lockfile read."},
+    {"id":"bun-cli-posh","lang":"posh","group":"ps","input":"bun lint --fix src","note":"Conservative native command boundary."}
+  ]
+}

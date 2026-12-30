@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`front/js` parses JavaScript targeting Node.js and evaluates a bounded statement/expression subset. It produces values and control flow; builtin module identity and filesystem/path knowledge flow through an injected YAML-backed binder; general function invocation and the remaining Node families belong to later milestones. Unsupported execution degrades to the shared top effect.
+`front/js` parses JavaScript targeting Node.js or Bun and evaluates a bounded statement/expression subset. It produces values and control flow; builtin module identity and filesystem/path knowledge flow through an injected YAML-backed binder; general function invocation and the remaining Node families belong to later milestones. Unsupported execution degrades to the shared top effect.
 
 ## Key Files
 
@@ -14,7 +14,7 @@
 - `front/js/exec.go` — statements, scope, hoisting, completion states, loops, switch, and exceptions.
 - `front/js/analyze_test.go` — semantic matrix, resolver witnesses, bounds, concurrency, and fuzz seeds.
 - `front/js/regressions_test.go` — reachable-call, signed-zero, key, and identifier regressions.
-- `internal/analysis/analyze.go`, `internal/analysis/analyze_javascript_test.go` — report assembly and source locations.
+- `internal/analysis/analyze.go`, `tests/analysis/js_pipeline_test.go` — report assembly and source locations.
 - `api/api_test.go`, `cmd/flowsh/smoke_test.go`, `policy/policy_test.go` — consumer contracts.
 - `testdata/corpus/guardfall_js.json` — GuardFall A–E conservative coverage.
 
@@ -30,7 +30,10 @@ type Result struct {
 }
 
 type Call struct {
-    Kind, Module, Export, Callee string
+    Kind string
+    Receiver Value
+    Tagged bool
+    Module, Export, Callee string
     Args []Value
     ArgLocs []engine.SourceLoc
     Loc engine.SourceLoc
@@ -51,6 +54,8 @@ func AnalyzeWith(name, src string, resolver Resolver) *Result
 ```
 
 `Value` is a frontend-local lattice, separate from the frozen effect IR. Its zero value is unknown; exact elements include strings, numbers, booleans, null, undefined, function bodies, bounded plain objects/arrays, builtin modules/exports, the unshadowed `require` loader, trusted modeled promises, opaque filesystem content, and unknown booleans. A join preserves equal primitive values or identical immutable snapshots; disagreement becomes unknown. Taint always joins, independently of knownness. Unknown is distinct from JavaScript `undefined`.
+
+`FileRefValue(path, stdio)` constructs a `fileref`: an opaque handle with an abstract string path (unknown for non-strings) and a standard-stream marker. `Value.FileRef()` exposes both, preserving taint. Distinct handles do not join merely because their paths match. `EnvValue()` represents the `env` object, not a snapshot of host variables. Both kinds are truthy objects for `typeof` and neither implicitly supplies a string.
 
 Numeric lattice equivalence follows [ECMAScript SameValue](https://tc39.es/ecma262/multipage/ecmascript-data-types-and-values.html#sec-numeric-types-number-sameValue): signed zeros differ and NaNs agree. JavaScript strict equality still equates the zero signs and rejects NaN equality. Unsupported primitive update conversions return unknown for both the stored value and the postfix result, preserving taint, and emit a conservative top effect with a reason; numeric updates remain exact.
 
@@ -90,6 +95,9 @@ explicit --lang js/javascript/node/nodejs
 | Object/array destructuring, defaults, rest, holes | Exact own literal fields/elements; missing properties and unknown receivers/iterables degrade | `TestValuesAndStatements`, `TestDegradeRules` |
 | String/number/boolean/null/undefined literals | Exact primitive values; hex/octal/binary integers up to 2^53 fold exactly, while legacy octal (`0123`) and `BigInt` (`n`) forms yield unknown; unsupported encodings/numeric forms yield unknown and conservative top with a reason | `TestValuesAndStatements`, `TestUnsupportedValuesDegrade` |
 | Plain object/array and JSON-shaped literals | Immutable bounded snapshots; literal property/index reads | `TestValuesAndStatements` |
+| Global `Bun` | Only after lexical lookup misses, and under the same resolver and unpoisoned-state guards as `require`, request module `bun`. Hoisted and uninitialized bindings shadow it. | `TestBunGlobalShadowing` |
+| File methods and environment reads | Literal member/index keys pass through property resolution. The base is evaluated once. | `TestBunFileReceiver`, `TestBunEnvProperty` |
+| Tagged templates and builtin constructors | A `template_string` argument folds once into one argument with one source location, not a raw template array. `new` on a resolved builtin passes `Kind: "construct"`. | `TestBunTagAndConstruct` |
 | Templates and string concatenation | Known primitive components fold; template fragments normalize `\r\n` and lone `\r` to `\n`; unknown/coercible components yield unknown, with top for unmodelled conversion | `TestUnknownTemplateIsNotLiteral`, `TestDegradeRules` |
 | Numeric arithmetic, bitwise `&`/`\|`/`^`, numeric comparisons, equality, unary operations | Fold documented primitive cases; unsupported coercions yield unknown and top | `TestValuesAndStatements`, `TestDegradeRules`, `TestUnsupportedValuesDegrade` |
 | `&&`, `\|\|`, `??`, ternary | Respect known reachability; unknown alternatives join state and values | `TestValuesAndStatements`, `TestHeadersAndUnknownExceptions` |
@@ -103,7 +111,7 @@ explicit --lang js/javascript/node/nodejs
 | `import`/`export` | Evaluate local exported declarations; reviewed builtin namespaces/exports retain identity; unsupported external initialization degrades and binds unknown names | `TestValuesAndStatements`, `TestDegradeRules` |
 | `async`/`await` | Preserve async function bodies; sequential primitive/modeled-promise await with possible rejection; unknown thenables degrade | `TestValuesAndStatements`, `TestDegradeRules` |
 
-Function **invocation** always remains conservative in this milestone. Parameter binding, caller return propagation, recursion, closures, precise callback invocation, defaults, and IIFEs belong to #34. Builtin module aliases are implemented for the filesystem slice. The production evaluator does not traverse a dormant function as though it ran. `return` handling is exercised through the same body evaluator without implementing calls.
+User-defined function **invocation** always remains conservative in this milestone. Parameter binding, caller return propagation, recursion, closures, precise callback invocation, defaults, and IIFEs belong to #34. Builtin module aliases are implemented for the filesystem and [Bun](javascript-bun.md) models. The production evaluator does not traverse a dormant function as though it ran. `return` handling is exercised through the same body evaluator without implementing calls.
 
 ### Explicit degradation table
 
@@ -121,15 +129,19 @@ Function **invocation** always remains conservative in this milestone. Parameter
 | Unknown literal property keys | Unknown + top; containers, reads, destructured values, and rest objects lose precision; exact empty-string keys remain supported |
 | Computed property keys beyond literal member/index keys | Evaluate the key's expressions, then unknown + top |
 | Prototype-dependent property access, object spread, property writes/export mutation | Unknown + top; mutable state invalidated |
+| Environment member assignment | Evaluate receiver, computed index if present, and RHS; retain conservative top as for other unsupported property writes. For a simple assignment with a known key and trusted environment receiver, send `property-write` with the key in `Export` and RHS in `Args[0]`. The binder records `EnvWrite` without mutating host state. |
+| Unknown tagged interpolation | Pass one unknown argument, never a partial command. Keep top for unsupported coercion. |
 | Unresolved calls/constructors, including user functions and unmodeled Node APIs | Evaluate callee/arguments, return unknown + top unless an injected trusted resolver handles the call |
 | Unknown-value/object coercion or await of an unknown thenable | Unknown + top; retain possible throw path |
 | External module initialization | Unknown imported names + top; no runtime file resolution |
 
-The public facade injects `BindJS`. The function-valued seam accepts module/property requests and typed calls, and returns values/effects/derivations, possible throws, and conservative reasons without importing bind/KB into front/js. Constructors remain unmodeled. Work is charged before model execution, including reused strings and option records. Models share the existing 1024 argument/effect/derivation limits. `Value.String`, Kind, Boolean, Number, Property, and Keys expose bounded read-only model inputs; constructors create exact strings/undefined, reviewed builtin identities, opaque content, unknown booleans, and modeled promises. Projection supplies bounded report arguments: at most 4,096 bytes and 32 keys, with `<string>`/`<object>` placeholders past the bounds. Resolver output is never trusted: an effect failing `engine.Validate()` degrades with the fixed reason `invalid JavaScript resolver effect` and taints everything top, and a resolver-reported top-scope CodeExec degrades with `JavaScript resolver reported unknown execution`. See the [filesystem contract](javascript-filesystem.md) and [ADR-0020](../decisions/0020-javascript-filesystem-models.md).
+The public facade injects `BindJS`. The function-valued seam accepts module/property requests and typed calls, and returns values/effects/derivations, possible throws, and conservative reasons without importing bind/KB into front/js. `Kind: "property"` carries `Receiver` and the key in `Export`; the resolver supplies method identities or environment read effects. Property results use the same validation, budget, throw and degradation paths as calls. Direct `fileref` method calls retain `Receiver` through parentheses; extracted functions do not. Ordinary calls use empty `Kind`; the resolver must explicitly support construction for a builtin or decline it. Work is charged before model execution, including reused strings, file paths and option records. Models share the existing 1024 argument/effect/derivation limits. `Value.String`, Kind, Boolean, Number, Property, Keys, and Elements expose bounded read-only model inputs; constructors create exact strings/undefined, reviewed builtin identities, opaque content, unknown booleans, and modeled promises. Projection supplies bounded report arguments: at most 4,096 bytes and 32 keys, with `<string>`/`<object>` placeholders past the bounds. Resolver output is never trusted: an effect failing `engine.Validate()` degrades with the fixed reason `invalid JavaScript resolver effect` and taints everything top, and a resolver-reported top-scope CodeExec degrades with `JavaScript resolver reported unknown execution`. See the [filesystem contract](javascript-filesystem.md) and [ADR-0020](../decisions/0020-javascript-filesystem-models.md).
 
 ### Console and asynchronous policy
 
 `console.log` stdout does **not** fold into expression values. The evaluator does not capture stdout, inspect a Node process, or execute logging. Until a data-driven model exists, `console.log` is an unmodelled call and degrades. This explicitly differs from Bash command-substitution stdout folding. No Node API is special-cased in Go.
+
+A [Bun shell tag](javascript-bun.md#shell-composition) produces a marked trusted promise. Direct zero-argument `.quiet()` and `.nothrow()` preserve that receiver; `.text()` returns an ordinary promise of unknown output. These methods do not repeat the payload or prune possible rejection. Extracted methods, unsupported arguments and unrelated promise receivers remain conservative. The facade composes effects before JS validation and scoring ([ADR-0026](../decisions/0026-bun-shell-composition.md)).
 
 `await` uses sequential value semantics and trusted modeled-promise fulfillment/rejection. Event-loop ordering, scheduling, arbitrary thenables, and async callback execution are outside this milestone.
 
@@ -137,7 +149,7 @@ The public facade injects `BindJS`. The function-valued seam accepts module/prop
 
 An understood effect-free program (including empty library input, declarations, finite pure loops, and dormant functions) returns `effects: []`, no uncertainty flags, and no canonical form. It validates but `Covered()` is false; policy denies it with `uncovered_report`, matching existing benign Bash no-ops. The frontend manufactures neither an effect nor a conservative flag to satisfy coverage.
 
-Unsupported reached execution, literal decoding, and primitive coercions emit Direct `CodeExec(ScopeTop())`, certain and irreversible, with a fixed reason and a source-located derivation. `Conservative` is true; `Top` marks a whole-unit failure, not every local unknown call or value. Abstract unknowns produced by supported operations, such as joining different branch values, remain valid lattice results and do not by themselves imply unsupported analysis. Shared scoring supplies Critical severity for top. The facade preserves input/root and version tags. The facade carries filesystem binding metadata, destructive classes, source evidence, and bound-target canonical effects.
+Unsupported reached execution, literal decoding, and primitive coercions emit Direct `CodeExec(ScopeTop())`, certain and irreversible, with a fixed reason and a source-located derivation. `Conservative` is true; `Top` marks a whole-unit failure, not every local unknown call or value. Abstract unknowns produced by supported operations, such as joining different branch values, remain valid lattice results and do not by themselves imply unsupported analysis. Shared scoring supplies Critical severity for top. The facade preserves input/root and version tags. The facade carries Node and Bun binding metadata, destructive classes, source evidence, and bound-target canonical effects.
 
 Whole-unit failures without a parsed source location use the fixed `literal:js-opaque` marker without a location; the diagnostic stays in `reason`. Earlier derivations retain their source locations when evaluation exhausts its budget.
 

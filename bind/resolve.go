@@ -159,7 +159,9 @@ func (b *Binder) resolve(c *Call) resolved {
 	// operand that is itself a code-execution sink (npx node -e … — the
 	// frontend already forces the bare node -e … to ⊤, so the runner spelling
 	// must stay ⊤ rather than bind the interpreter's bounded signature).
-	if IsPackageRunner(c.Name) {
+	// Bun dispatch owns its forwarded tail. The standalone bunx runner
+	// still resolves known binaries through the ordinary runner chain.
+	if c.Name != "bun" && IsPackageRunner(c.Name) {
 		operand, rest, ok, applicable := runnerPayload(c.Name, c.Args)
 		if spec := packageRunners[c.Name]; spec.onlySinkPayload && applicable && (!ok || !bash.IsCodeExecutionSink(operand.Value)) {
 			applicable = false

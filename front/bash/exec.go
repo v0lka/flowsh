@@ -3282,7 +3282,10 @@ func (it *interp) dispatch(name string, nameOK, nameQuoted bool, argv []string, 
 	// store/registry effects — so they fall through to the declared-effects
 	// binding below instead of degrading to ⊤. Every other spelling of the
 	// same binary (bun run/create, python script/-c) keeps the ⊤.
-	if sink := sinkName(name, argv); sink != "" && (!PackageManagerForm(name, argv) || !it.packageManagerStartupBounded(name, argv)) {
+	// Direct Bun invocations carry contextual effects through the resolver.
+	// Keep the interpreter sink for stdin flows and opaque dispatch.
+	bunCLI := commandBase(name) == "bun" && !it.stdinFed && ParseBunCLI(name, argv).Command != ""
+	if sink := sinkName(name, argv); sink != "" && !bunCLI && (!PackageManagerForm(name, argv) || !it.packageManagerStartupBounded(name, argv)) {
 		// The shell's command-hash state can shadow the sink name itself: after
 		// `PATH=/tmp/evil:$PATH` (hashOpaque) or `hash -p /tmp/evil sh` (an
 		// untrusted binding), `sh` is not the system shell whose `-c` payload or

@@ -96,10 +96,14 @@ func decodeJSModules(n *yamlNode) ([]JSModule, error) {
 			if err != nil {
 				return nil, err
 			}
-			if text != "true" && text != "false" {
-				return nil, fmt.Errorf("internal must be true or false")
+			switch text {
+			case "false":
+			case "true", "env":
+				m.Internal = true
+				m.Env = text == "env"
+			default:
+				return nil, fmt.Errorf("internal must be true or false or env")
 			}
-			m.Internal = text == "true"
 		}
 		out = append(out, m)
 	}

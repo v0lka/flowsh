@@ -14,13 +14,15 @@ const (
 
 // Call is a reached call site with abstract arguments.
 type Call struct {
-	Kind    string // "module", "property", or "" for a call
-	Module  string
-	Export  string
-	Callee  string
-	Args    []Value
-	ArgLocs []engine.SourceLoc
-	Loc     engine.SourceLoc
+	Kind     string // "module", "property", "property-write" (RHS in Args), "construct", or "" for a call
+	Receiver Value  // property base or direct file/shell method receiver
+	Tagged   bool   // template invocation, not a regular argument list
+	Module   string
+	Export   string
+	Callee   string
+	Args     []Value
+	ArgLocs  []engine.SourceLoc
+	Loc      engine.SourceLoc
 	// Charge spends the work budget before modeling context.
 	Charge func(int)
 }

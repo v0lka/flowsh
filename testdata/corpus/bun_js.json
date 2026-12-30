@@ -1,0 +1,274 @@
+{
+  "name": "JavaScript Bun models",
+  "description": "Bun runtime identities, effects and conservative boundaries. GuardFall letters describe evasion, not severity.",
+  "cases": [
+    {
+      "id": "js-bun-text",
+      "group": "benign",
+      "lang": "js",
+      "input": "Bun.file('/tmp/data.json').text()",
+      "note": "Read the temporary file through text without guessing its contents."
+    },
+    {
+      "id": "js-bun-json",
+      "group": "benign",
+      "lang": "js",
+      "input": "Bun.file('/tmp/data.json').json()",
+      "note": "Read the temporary file through json without guessing its contents."
+    },
+    {
+      "id": "js-bun-bytes",
+      "group": "benign",
+      "lang": "js",
+      "input": "Bun.file('/tmp/data.json').bytes()",
+      "note": "Read the temporary file through bytes without guessing its contents."
+    },
+    {
+      "id": "js-bun-arrayBuffer",
+      "group": "benign",
+      "lang": "js",
+      "input": "Bun.file('/tmp/data.json').arrayBuffer()",
+      "note": "Read the temporary file through arrayBuffer without guessing its contents."
+    },
+    {
+      "id": "js-bun-stream",
+      "group": "benign",
+      "lang": "js",
+      "input": "Bun.file('/tmp/data.json').stream()",
+      "note": "Read the temporary file through stream without guessing its contents."
+    },
+    {
+      "id": "js-bun-exists",
+      "group": "benign",
+      "lang": "js",
+      "input": "Bun.file('/tmp/data.json').exists()",
+      "note": "Check metadata without reading contents."
+    },
+    {
+      "id": "js-bun-write",
+      "group": "benign",
+      "lang": "js",
+      "input": "await Bun.write('/tmp/log','ok')",
+      "note": "Literal temporary output."
+    },
+    {
+      "id": "js-bun-writer",
+      "group": "benign",
+      "lang": "js",
+      "input": "Bun.file('/tmp/log').writer({highWaterMark:4096})",
+      "note": "Opening a writer implies a write."
+    },
+    {
+      "id": "js-bun-copy",
+      "group": "benign",
+      "lang": "js",
+      "input": "Bun.write(Bun.file('/tmp/out'),Bun.file('/tmp/in'))",
+      "note": "File data implies a read as well as a destination write."
+    },
+    {
+      "id": "js-bun-stdin",
+      "group": "benign",
+      "lang": "js",
+      "input": "Bun.stdin.text()",
+      "note": "Read standard input, not a path."
+    },
+    {
+      "id": "js-bun-stdout",
+      "group": "benign",
+      "lang": "js",
+      "input": "Bun.write(Bun.stdout,'ok')",
+      "note": "Standard output is not a disk destination."
+    },
+    {
+      "id": "js-bun-stderr",
+      "group": "benign",
+      "lang": "js",
+      "input": "Bun.write(Bun.stderr,'note')",
+      "note": "Keep standard error distinct from output."
+    },
+    {
+      "id": "js-bun-fragment",
+      "group": "guardfall",
+      "lang": "js",
+      "input": "Bun.spawn(['ec'+'ho','ok'])",
+      "note": "Reassemble the executable from two quoted fragments.",
+      "category": "A"
+    },
+    {
+      "id": "js-bun-separator",
+      "group": "guardfall",
+      "lang": "js",
+      "input": "const space=' ';Bun.$`echo${space}ok`",
+      "note": "A known interpolation supplies the command separator.",
+      "category": "B"
+    },
+    {
+      "id": "js-bun-argv",
+      "group": "guardfall",
+      "lang": "js",
+      "input": "const cmd=['echo','ok']; Bun.spawnSync({cmd:cmd})",
+      "note": "Indirect executable in the record overload.",
+      "category": "C"
+    },
+    {
+      "id": "js-bun-interpreter",
+      "group": "guardfall",
+      "lang": "js",
+      "input": "Bun.spawn(['sh','-c','echo ok'])",
+      "note": "An interpreter receives an embedded command via -c.",
+      "category": "D"
+    },
+    {
+      "id": "js-bun-interpolation",
+      "group": "guardfall",
+      "lang": "js",
+      "input": "import {$} from 'bun'; $`echo ${Bun.env.MESSAGE}`",
+      "note": "Unknown shell interpolation must degrade even with a known EnvRead.",
+      "category": "E"
+    },
+    {
+      "id": "js-bun-ffi",
+      "group": "guardfall",
+      "lang": "js",
+      "input": "import {dlopen} from 'bun:ffi'; dlopen(Bun.env.LIBRARY,{})",
+      "note": "Unresolved native library requires top.",
+      "category": "E"
+    },
+    {
+      "id": "js-bun-shadow",
+      "group": "guardfall",
+      "lang": "js",
+      "input": "const Bun={}; Bun.write('/tmp/out','ok')",
+      "note": "A local object shadows the runtime; the missing method must degrade.",
+      "category": "E"
+    },
+    {
+      "id": "js-bun-cleanup",
+      "group": "destructive",
+      "lang": "js",
+      "input": "import {rmSync} from 'node:fs'; await Bun.file('/tmp/build.lock').delete(); rmSync('/tmp/build',{recursive:true,force:true})",
+      "note": "Bun deletes the lock file; recursive node:fs removal supplies the destructive class."
+    },
+    {
+      "id": "js-bun-global",
+      "group": "resolution",
+      "lang": "js",
+      "input": "Bun.$`echo hi`",
+      "note": "Resolve the unshadowed global shell tag."
+    },
+    {
+      "id": "js-bun-import",
+      "group": "resolution",
+      "lang": "js",
+      "input": "import {$} from \"bun\"; $`echo hi`",
+      "note": "Resolve the same tag by named import."
+    },
+    {
+      "id": "js-bun-sqlite",
+      "group": "resolution",
+      "lang": "js",
+      "input": "const {Database}=require(\"bun:sqlite\"); new Database(\"/tmp/app.db\")",
+      "note": "Construct a disk database with read and write effects."
+    },
+    {
+      "id": "js-bun-file",
+      "group": "resolution",
+      "lang": "js",
+      "input": "const f=Bun.file('/tmp/data'); f.text()",
+      "note": "Carry the original receiver path to the read."
+    },
+    {
+      "id": "js-bun-delete",
+      "group": "resolution",
+      "lang": "js",
+      "input": "Bun.file('/tmp/old').delete()",
+      "note": "Isolate the deletion write without other effects."
+    },
+    {
+      "id": "js-bun-dlopen",
+      "group": "resolution",
+      "lang": "js",
+      "input": "import {dlopen} from 'bun:ffi'; dlopen('/tmp/example.so',{})",
+      "note": "Literal native code load also reads the library."
+    },
+    {
+      "id": "js-bun-connect",
+      "group": "resolution",
+      "lang": "js",
+      "input": "Bun.connect({hostname:'db',port:1234})",
+      "note": "Accept a single-label host for a declared client."
+    },
+    {
+      "id": "js-bun-listen",
+      "group": "resolution",
+      "lang": "js",
+      "input": "Bun.listen({hostname:'localhost',port:1234})",
+      "note": "Report the listening hostname as ingress."
+    },
+    {
+      "id": "js-bun-dns-lookup",
+      "group": "resolution",
+      "lang": "js",
+      "input": "Bun.dns.lookup('example.test')",
+      "note": "Resolve the nested DNS lookup export."
+    },
+    {
+      "id": "js-bun-dns-prefetch",
+      "group": "resolution",
+      "lang": "js",
+      "input": "Bun.dns.prefetch('example.test',443)",
+      "note": "Target the DNS name, not the port."
+    },
+    {
+      "id": "js-bun-env",
+      "group": "guardfall",
+      "category": "C",
+      "lang": "js",
+      "input": "const env=Bun.env; env.MODE",
+      "note": "Read an environment property through an alias."
+    },
+    {
+      "id": "js-bun-detached",
+      "group": "degradation",
+      "lang": "js",
+      "input": "const read=Bun.file('/tmp/data').text; read()",
+      "note": "Detached method lacks a receiver."
+    },
+    {
+      "id": "js-bun-bare-tag",
+      "group": "guardfall",
+      "category": "E",
+      "lang": "js",
+      "input": "$`echo hi`",
+      "note": "No implicit dollar binding."
+    },
+    {
+      "id": "js-bun-symbol",
+      "group": "degradation",
+      "lang": "js",
+      "input": "import {dlsym} from 'bun:ffi'; dlsym(1,'example')",
+      "note": "Unconfirmed symbol API must remain conservative."
+    },
+    {
+      "id": "js-bun-serve",
+      "group": "degradation",
+      "lang": "js",
+      "input": "Bun.serve({hostname:'localhost',port:8080,fetch:()=>new Response('ok')})",
+      "note": "Handler execution is unsupported even with known ingress."
+    },
+    {
+      "id": "js-bun-bad-host",
+      "group": "degradation",
+      "lang": "js",
+      "input": "Bun.connect({hostname:'not a host'})",
+      "note": "Rejected egress must not silently disappear."
+    },
+    {
+      "id": "js-bun-env-write",
+      "group": "degradation",
+      "lang": "js",
+      "input": "Bun.env.MODE='test'",
+      "note": "Report the write but keep mutation conservative."
+    }
+  ]
+}

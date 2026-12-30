@@ -38,6 +38,8 @@ The KB is compiled into the binary: `kb/loader.go` embeds `data/*.yaml` via `//g
 
 ## Data Flow Across Boundary
 
+For [Bun CLI](../domains/bun-cli.md), `bindBun` selects `Command.Param` rows after dispatch. The operation supplies target selection and option scope; a missing row retains local ⊤.
+
 ```
   Call (normalized name + argv, wrappers)
         │

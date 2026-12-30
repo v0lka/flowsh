@@ -157,3 +157,116 @@ func TestJavaScriptModuleConstants(t *testing.T) {
 		t.Fatalf("constant/export conflict accepted or misreported: %v", err)
 	}
 }
+
+func TestBunEmbeddedReferences(t *testing.T) {
+	k, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bun, ok := k.JSModule("bun")
+	if !ok || bun.Internal {
+		t.Fatal("missing public bun module")
+	}
+	for property, target := range map[string]string{
+		"env": "Bun.env", "dns": "Bun.dns",
+		"stdin": "BunFile", "stdout": "BunFile", "stderr": "BunFile",
+	} {
+		m, ok := k.JSModule(bun.Properties[property])
+		if !ok || m.Name != target || !m.Internal || m.Env != (property == "env") {
+			t.Errorf("bun.%s must resolve to internal %s", property, target)
+		}
+	}
+	for _, group := range []struct{ module, operation, exports string }{
+		{"bun", "filesystem", "file write"},
+		{"bun", "shell", "$"},
+		{"bun", "spawn", "spawn spawnSync"},
+		{"bun", "listen", "serve listen"},
+		{"bun", "connect", "connect"},
+		{"bun:ffi", "ffi", "dlopen dlsym"},
+		{"bun:sqlite", "sqlite", "Database"},
+		{"BunFile", "filesystem", "text json bytes arrayBuffer stream exists delete writer"},
+		{"BunFile", "stdio", "stdin stdout stderr"},
+		{"Bun.dns", "dns", "lookup prefetch"},
+		{"Bun.env", "env", "read write"},
+	} {
+		for _, export := range strings.Fields(group.exports) {
+			c, ok := k.JSCall(group.module, export)
+			if !ok || c.Operation != group.operation {
+				t.Errorf("missing %s model for %s.%s", group.operation, group.module, export)
+				continue
+			}
+			if group.module == "BunFile" && group.operation == "filesystem" && (len(c.Effects) != 1 || c.Effects[0].Target != "receiver") {
+				t.Errorf("BunFile.%s must target its receiver", export)
+			}
+		}
+	}
+}
+
+func TestBunKnowledgeValidation(t *testing.T) {
+	const modules = `version: effect-kb/v4
+jsModules:
+  - name: bun
+    properties:
+      env: bun.env
+  - name: bun.env
+    internal: env
+jsCalls:
+  - module: bun
+    export: $
+`
+	const noArgs = "    minArgs: 0\n    maxArgs: 0\n"
+	const oneArg = "    minArgs: 1\n    maxArgs: 1\n"
+	const netOpts = "    options: 0\n    optionKeys: [hostname, port, socket, tls]\n"
+	value := func(kind string) string { return "      - kind: " + kind + "\n        arg: 0\n        target: value\n" }
+	implicit := func(kind string) string {
+		return "      - kind: " + kind + "\n        arg: -1\n        target: implicit\n"
+	}
+	path := func(kind string) string { return "      - kind: " + kind + "\n        arg: 0\n        target: path\n" }
+	const receiver = "      - kind: FSRead\n        arg: -1\n        target: receiver\n"
+	for _, tc := range []struct{ name, op, style, ret, args, effects, want string }{
+		{"lazy file", "filesystem", "sync", "fileref", oneArg, "", ""},
+		{"file method", "filesystem", "promise", "content", noArgs, receiver, ""},
+		{"tag", "shell", "tagged", "unknown", oneArg, value("CodeExec"), ""},
+		{"shell value", "shell", "value", "unknown", noArgs, implicit("CodeExec"), ""},
+		{"spawn", "spawn", "sync", "unknown", oneArg + "    options: 0\n    optionKeys: [cmd, cwd, env, stdin, stdout, stderr]\n", value("ProcSpawn"), ""},
+		{"ffi", "ffi", "sync", "unknown", oneArg, value("CodeExec") + path("FSRead"), ""},
+		{"listen", "listen", "sync", "unknown", oneArg + netOpts, value("NetIngress"), ""},
+		{"connect", "connect", "promise", "unknown", oneArg + netOpts, value("NetEgress"), ""},
+		{"dns", "dns", "promise", "unknown", oneArg, value("NetEgress"), ""},
+		{"env", "env", "value", "unknown", noArgs, implicit("EnvRead") + implicit("EnvWrite"), ""},
+		{"stdio", "stdio", "value", "fileref", noArgs, implicit("Stdio"), ""},
+		{"sqlite", "sqlite", "construct", "unknown", oneArg, path("FSRead") + path("FSWrite"), ""},
+		{"wrong constructor", "sqlite", "sync", "unknown", oneArg, path("FSRead"), `invalid style "sync" for sqlite`},
+		{"missing shell", "shell", "tagged", "unknown", oneArg, "", "shell requires exactly one CodeExec effect"},
+		{"duplicate shell", "shell", "tagged", "unknown", oneArg, value("CodeExec") + value("CodeExec"), "shell requires exactly one CodeExec effect"},
+		{"missing connect", "connect", "promise", "unknown", oneArg, "", "connect requires exactly one NetEgress effect"},
+		{"duplicate dns", "dns", "promise", "unknown", oneArg, value("NetEgress") + value("NetEgress"), "dns requires exactly one NetEgress effect"},
+		{"wrong direction", "listen", "sync", "unknown", oneArg, value("NetEgress"), `invalid effect kind "NetEgress" for listen`},
+		{"wrong env", "env", "value", "unknown", noArgs, implicit("Stdio"), `invalid effect kind "Stdio" for env`},
+		{"ffi without execution", "ffi", "sync", "unknown", oneArg, path("FSRead"), "ffi requires a CodeExec effect"},
+		{"wrong fs", "filesystem", "sync", "unknown", oneArg, path("CodeExec"), `invalid effect kind "CodeExec" for filesystem`},
+		{"wrong receiver", "filesystem", "sync", "unknown", oneArg, strings.Replace(receiver, "-1", "0", 1), `invalid FSRead effect selector target="receiver" arg=0`},
+		{"wrong return", "spawn", "sync", "fileref", oneArg, value("ProcSpawn"), "fileref requires stdio or a lazy synchronous filesystem path"},
+		{"wrong options", "spawn", "sync", "unknown", oneArg + netOpts, value("ProcSpawn"), `invalid or duplicate option "hostname"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := modules + "    operation: " + tc.op + "\n    style: " + tc.style + "\n    return: " + tc.ret + "\n" + tc.args
+			if tc.effects != "" {
+				src += "    effects:\n" + tc.effects
+			}
+			k, err := loadSrc(map[string]string{"a.yaml": src})
+			if tc.want != "" {
+				if err == nil || !strings.HasSuffix(err.Error(), "kb: JS bun.$: "+tc.want) {
+					t.Fatalf("got %v, want %s", err, tc.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m, ok := k.JSModule("bun.env"); !ok || !m.Internal || !m.Env {
+				t.Fatalf("env flags lost: %+v", m)
+			}
+		})
+	}
+}

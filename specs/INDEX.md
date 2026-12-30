@@ -35,7 +35,10 @@ For formats and update rules, see [META.md](META.md). For how to use the system,
 | Understand the end-to-end pipeline | [Data Flow](architecture/data-flow.md) |
 | Understand the layering / import rules | [Layer Architecture](architecture/layers.md) |
 | Understand degrade-to-⊤ semantics | [Conservatism](architecture/conservatism.md) |
-| Understand why the IR is frozen / the KB is embedded / ⊤ is used / one module / the tool is named `flowsh` / public analysis and policy packages exist / abandoned parses are bounded by a ledger | [Decisions](decisions/_template.md) (ADR-0001 … ADR-0024) |
+| Understand why the IR is frozen / the KB is embedded / ⊤ is used / one module / the tool is named `flowsh` / public analysis and policy packages exist / abandoned parses are bounded by a ledger | [Decisions](decisions/_template.md) (ADR-0001 … ADR-0028) |
+| Change PowerShell external Bun handling | [PowerShell Frontend](domains/powershell-frontend.md), [Frontend Contract](contracts/frontend-engine.md), [ADR-0028](decisions/0028-ps-bun-handler.md) |
+| Change Bun CLI dispatch or aliases | [Bun CLI](domains/bun-cli.md), [ADR-0027](decisions/0027-bun-cli-effects.md) |
+| Change Bun JavaScript models | [Bun Models](domains/javascript-bun.md), [Knowledge Base](domains/knowledge-base.md), [ADR-0025](decisions/0025-bun-javascript-models.md), [ADR-0026](decisions/0026-bun-shell-composition.md) |
 | Add a new spec document | [META.md](META.md), [WORKFLOW.md](WORKFLOW.md) |
 
 ## Dependency Graph
@@ -83,7 +86,8 @@ Spec-level view of the layered system (arrows point from a layer to what it depe
               0017 report-policy-package 0018 javascript-semantic-kernel
               0019 determinism-gate 0020 js-filesystem-models 0021 public-parse-surface
               0022 parse-budget-test-tolerance 0023 parse-surface-v2
-              0024 abandoned-parse-ledger
+              0024 abandoned-parse-ledger 0025 bun-javascript-models
+              0026 bun-shell-composition 0027 bun-cli-effects 0028 ps-bun-handler
 ```
 
 ## Directory Listing
@@ -112,6 +116,8 @@ specs/
 │   │   ├── parse-normalize.md                 parse + normalize detail
 │   │   ├── wrappers.md                        the wrapper inventory + peel rules
 │   │   └── abstract-exec.md                   abstract execution detail
+│   ├── bun-cli.md                 Bun CLI dispatch and command matrix
+│   ├── javascript-bun.md                      Bun API acceptance matrix
 │   ├── javascript-filesystem.md               filesystem API acceptance matrix
 │   ├── javascript-frontend.md                 Bounded JavaScript values/control flow (front/js)
 │   ├── powershell-frontend.md                 PowerShell parse (tree-sitter) + Σ lowering
@@ -151,7 +157,11 @@ specs/
     ├── 0021-public-parse-surface.md
     ├── 0022-parse-budget-trip-tolerant-tests.md
     ├── 0023-parse-surface-v2-peeled-scope-payloads.md
-    └── 0024-abandoned-parse-ledger.md
+    ├── 0024-abandoned-parse-ledger.md
+    ├── 0025-bun-javascript-models.md
+    ├── 0026-bun-shell-composition.md
+    ├── 0027-bun-cli-effects.md
+    └── 0028-ps-bun-handler.md
 ```
 
 ## Full File List
@@ -194,17 +204,23 @@ Every spec file, by path relative to `specs/`:
 - `decisions/0022-parse-budget-trip-tolerant-tests.md`
 - `decisions/0023-parse-surface-v2-peeled-scope-payloads.md`
 - `decisions/0024-abandoned-parse-ledger.md`
+- `decisions/0025-bun-javascript-models.md`
+- `decisions/0026-bun-shell-composition.md`
+- `decisions/0027-bun-cli-effects.md`
+- `decisions/0028-ps-bun-handler.md`
 - `domains/analysis-report.md`
 - `domains/bash-frontend/README.md`
 - `domains/bash-frontend/abstract-exec.md`
 - `domains/bash-frontend/parse-normalize.md`
 - `domains/bash-frontend/wrappers.md`
 - `domains/binding.md`
+- `domains/bun-cli.md`
 - `domains/cli.md`
 - `domains/engine/README.md`
 - `domains/engine/effect-ir.md`
 - `domains/engine/lattices.md`
 - `domains/engine/scoring.md`
+- `domains/javascript-bun.md`
 - `domains/javascript-filesystem.md`
 - `domains/javascript-frontend.md`
 - `domains/knowledge-base.md`

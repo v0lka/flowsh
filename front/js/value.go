@@ -13,18 +13,21 @@ import (
 // Value is a frontend-local lattice value.
 // Its zero value is unknown; objects are immutable snapshots.
 type Value struct {
-	kind      string
-	text      string
-	number    float64
-	boolean   bool
-	object    *object
-	body      *node
-	module    string
-	export    string
-	namespace bool
-	symbolic  bool // a placeholder string: a path, never compared
-	settled   *Value
-	Taint     engine.Taint
+	kind         string
+	text         string
+	number       float64
+	boolean      bool
+	object       *object
+	body         *node
+	module       string
+	export       string
+	namespace    bool
+	symbolic     bool // a placeholder string: a path, never compared
+	settled      *Value
+	shellPromise bool
+	filePath     *Value
+	stdio        bool
+	Taint        engine.Taint
 }
 
 type object struct {
@@ -71,6 +74,27 @@ func UndefinedValue() Value { return undefined() }
 // ContentValue represents opaque filesystem bytes or text.
 func ContentValue() Value { return Value{kind: "content"} }
 
+// FileRefValue represents an opaque file handle, not a string or file contents.
+func FileRefValue(path Value, stdio bool) Value {
+	if path.kind != "string" {
+		path = unknown(path.Taint)
+	}
+	return Value{kind: "fileref", filePath: new(path), stdio: stdio, Taint: path.Taint}
+}
+
+// FileRef returns the abstract path and standard-stream marker for a fileref.
+func (v Value) FileRef() (Value, bool) {
+	if v.filePath == nil {
+		return Value{}, false
+	}
+	path := *v.filePath
+	path.Taint = path.Taint.Join(v.Taint)
+	return path, v.stdio
+}
+
+// EnvValue represents the environment object without reading host state.
+func EnvValue() Value { return Value{kind: "env"} }
+
 // UnknownBoolean represents either true or false.
 func UnknownBoolean() Value { return Value{kind: "boolean-unknown"} }
 
@@ -91,6 +115,16 @@ func BuiltinValue(module, export string) Value {
 func PromiseValue(value Value) Value {
 	return Value{kind: "promise", settled: new(value), Taint: value.Taint}
 }
+
+// ShellPromiseValue marks a trusted promise with receiver-bound shell methods.
+func ShellPromiseValue(value Value) Value {
+	v := PromiseValue(value)
+	v.shellPromise = true
+	return v
+}
+
+// IsShellPromise distinguishes shell methods from ordinary promise properties.
+func (v Value) IsShellPromise() bool { return v.kind == "promise" && v.shellPromise }
 
 // Kind returns the value category.
 func (v Value) Kind() string { return v.kind }
@@ -120,6 +154,20 @@ func (v Value) Keys() ([]string, bool) {
 		return nil, false
 	}
 	return slices.Clone(v.object.keys), true
+}
+
+// Elements returns a bounded snapshot of a dense array, never a record.
+func (v Value) Elements() ([]Value, bool) {
+	o := v.object
+	if o == nil || !o.array || len(o.keys) != o.length {
+		return nil, false
+	}
+	values := make([]Value, o.length)
+	for i := range values {
+		values[i] = o.fields[strconv.Itoa(i)]
+		values[i].Taint = values[i].Taint.Join(v.Taint)
+	}
+	return values, true
 }
 
 const maxProjection = 4096
@@ -197,6 +245,8 @@ func sameValue(a, b Value) bool {
 		return a.body == b.body
 	case "module", "builtin":
 		return a.module == b.module && a.export == b.export && a.namespace == b.namespace
+	case "fileref":
+		return a.filePath == b.filePath && a.stdio == b.stdio
 	case "promise":
 		return a.settled == b.settled
 	default:
@@ -214,7 +264,7 @@ func (v Value) truth() (bool, bool) {
 		return v.number != 0 && !math.IsNaN(v.number), true
 	case "string":
 		return v.text != "", true
-	case "object", "function", "module", "builtin", "promise", "loader":
+	case "object", "function", "module", "builtin", "promise", "loader", "fileref", "env":
 		return true, true
 	default:
 		return false, false
@@ -301,7 +351,7 @@ func (e *evaluator) havoc(s *state) {
 	for _, scope := range s.scopes {
 		for name, v := range scope {
 			e.step()
-			if !v.constant || slices.Contains([]string{"object", "module", "builtin", "loader"}, v.value.kind) {
+			if !v.constant || slices.Contains([]string{"object", "module", "builtin", "loader", "fileref", "env"}, v.value.kind) {
 				v.value = unknown(v.value.Taint)
 				scope[name] = v
 			}

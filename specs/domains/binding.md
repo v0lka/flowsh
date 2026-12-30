@@ -8,6 +8,8 @@
 
 ## Key Files
 
+- `bind/bun.go` — [Bun CLI](bun-cli.md) contextual binding before generic positional matching. `bun run` and `bun x` retain Bun identity and isolate forwarded words; standalone `bunx` retains runner resolution.
+
 - `bind/js.go`, `bind/js_options.go`, `bind/js_path.go` — injected JS identity resolution, typed options/open flags, offline POSIX paths, effects, and metadata.
 - `bind/bind.go` — the binder: `Bind`, `BindBash`, `bindCommand`, `parseArgs` (flag/operand binding), `lowerParam` (parameter lowering, incl. the `@file` convention's effect side), `taintFor`, `argsTaint`, `taintEgress`, `wrapperElevation`/`declaresPrivEsc` (refined -u wrapper elevation), `FromBash` (the frontend bridge).
 - `bind/resolve.go` — name resolution: `ResolveKind`, `Resolution`, `resolved`, the `resolve` chain (alias → function → builtin → PATH, then the module-runner, path-basename and package-runner links), `expandAliases` and `tokenizeAlias`.
@@ -229,6 +231,8 @@ A `NetEgress` effect may only carry a target that passes the host/URL grammar (`
 - A **literal** target that names no address (a git subcommand, a SHA, a ref, a pathspec — the words the index-order positional fallback used to force-fit onto `clone`/`fetch`/`pull`/`push` network positionals) is dropped from the target set; when nothing host-shaped remains, **the effect is not created at all**. A command whose every parameter effect is so dropped falls back to its intrinsic `ProcSpawn` (never an empty, benign report).
 - An **unresolved** target (⊤ — the operand came from a dynamic word, `$URL`) passes through unchanged: it is the *unresolved egress* and keeps participating in the network controls. The safe side is never weakened.
 - A ⊥ target (payload-only egress) also passes through unchanged.
+
+The third target-consuming site is JavaScript `emitJS` in `bind/js_bun.go`. It calls `engine.FilterEgressTargets(target, true)` before creating either the effect or its derivation. All [Bun](javascript-bun.md) connect and DNS destinations use the **lenient** tier because they occupy dedicated host positions. ⊤ and ⊥ pass unchanged; a rejected literal leaves a conservative diagnostic but no `NetEgress`. `TestJSEgressTierInventory` checks the loaded JS model set and single-label destinations independently of shell dialects.
 - **Leniency tier**: a command of a *network-client dialect* (`curl`, `wget`, `netcat`, `openssh`, `net-tools`, `rsync`, `util-linux` for `logger -n`, and `systemd` — `systemctl -H`/`--host` declares a destination host) has destination positionals or destination flags by construction, so its bare single-label host names (`nc evil 4444`, `ssh bastion`) are accepted via `engine.HostShapedLenient`. Every other dialect (git, VCS, package managers, gpg) is strict: its operands are subcommands/refs/pathspecs first. The tier inventory is pinned by `bind`'s `TestEgressTierInventory`; the egress-declaring dialect inventory by `kb`'s `TestNetEgressDialectInventory`.
 
 The same gate applies at the two frontend-side egress creation points: the bash `/dev/tcp|/dev/udp` redirection (`redirectTarget` — the construct declares the destination, so the lenient grammar is used and a known-but-unaddressable token widens to ⊤ instead of being dropped) and the PowerShell cmdlet specs with `TargetURL`/`TargetName` targets (a `$variable` target is unresolved → ⊤; a non-host-shaped literal creates no egress).

@@ -402,7 +402,11 @@ func (a *Analyzer) AnalyzeWith(lang Lang, src string, opts Options) *Report {
 	case LangJavaScript:
 		return a.analyzeJS(src, opts)
 	case LangPowerShell:
-		return analyzePS(src, opts.psOptions(), opts.Root)
+		psOpts := opts.psOptions()
+		if a != nil && a.binder != nil {
+			psOpts.Bun = a.bindPSBun
+		}
+		return analyzePS(src, psOpts, opts.Root)
 	case LangPOSIX:
 		return a.analyzeBash(bash.POSIX, LangPOSIX, src, opts.Root, opts.Vars)
 	default:
@@ -535,6 +539,27 @@ func (a *Analyzer) analyzeBash(v bash.Variant, lang Lang, src, root string, vars
 	return rep
 }
 
+// bindPSBun receives already resolved external argv, not shell source.
+// Keep bunx distinct: the binder can resolve its runner operand.
+func (a *Analyzer) bindPSBun(name string, argv []string, pos ps.Pos) *ps.Result {
+	loc := engine.SourceLoc{Line: pos.Line, Col: pos.Col}
+	args := make([]bind.Arg, len(argv))
+	for i, word := range argv {
+		if strings.ContainsRune(word, 0) {
+			return nil
+		}
+		args[i] = bind.Arg{Value: word, Literal: true, Pos: loc}
+	}
+	r := a.binder.Bind(&bind.Call{
+		Style: bind.StyleBash, Name: name, NameOK: true, NamePresent: true,
+		Args: args, Pos: loc,
+	})
+	return &ps.Result{
+		Effects: r.Effects, Derivations: r.Derivations, Notes: r.Notes,
+		Conservative: r.Conservative, Destructiveness: r.Destructiveness,
+	}
+}
+
 // analyzePS parses and lowers src as PowerShell with the given provider
 // options (see Options.psOptions): LowerWith honours opts.Windows so the
 // Registry branches can be enabled independently of the host OS. root names the
@@ -564,8 +589,8 @@ func analyzePS(src string, opts ps.Options, root string) *Report {
 	rep.Score = engine.ScoreEffects(rep.Effects, psTokens(prog)...)
 	rep.Score.Destructiveness = rep.Score.Destructiveness.Join(psDestruct)
 	rep.Score.Grade = rep.Score.Grade.Join(psDestruct)
-	// The canonical form needs no binder (the PowerShell path resolves through
-	// its own tables), so it derives from the effects alone: no staging folds,
+	// PowerShell records no command calls, including for external Bun.
+	// The canonical form derives from effects alone: no staging folds,
 	// only the target-shape normalization. It is present only when the report
 	// has effects, matching its documented conditional presence.
 	if len(rep.Effects) > 0 {
