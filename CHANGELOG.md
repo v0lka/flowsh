@@ -11,22 +11,112 @@ the two *frozen* wire-contract tags that the analyser emits — `effect-ir/v2`
 frozen contract is called out in the entry that makes it; the contract tags move
 only on a breaking shape change, not on every module release.
 
-## [Unreleased]
+## [v0.12.0] - 2026-12-30
+
+A Bun release. The JavaScript frontend gains reviewed models for the unshadowed
+`Bun` global and the `bun`, `bun:sqlite` and `bun:ffi` imports — lazy files,
+standard streams, environment access, networking, DNS, SQLite, native code and
+child processes — composes Bun shell tags with bounded static Bash analysis,
+binds `spawn`/`spawnSync` argv word-by-word, and covers the Bun CLI across the
+bash, PowerShell and JavaScript frontends. The interpreter's code-execution
+sink decision is extracted into one shared predicate, `bash.SinkGate`, consumed
+by both the shell dispatch and the JavaScript `Bun.spawn`/`Bun.$` facade, so
+the two spellings of one program cannot reach divergent verdicts. 45 corpus
+cases bring the total to 742. The frozen contract tags (`effect-ir/v2`,
+`flowsh/v3`, `parse-surface/v2`) do not move.
 
 ### Added
 
-- `--lang js` now recognises the unshadowed `Bun` global and reviewed imports
-  from `bun`, `bun:sqlite` and `bun:ffi`. The [Bun models](specs/domains/javascript-bun.md)
-  cover lazy files, standard streams, environment access, networking, DNS,
-  SQLite, native code and child processes. Unsupported execution retains ⊤.
-- Folded Bun shell tags retain `CodeExec` and add effects from bounded static
-  Bash analysis. `spawn` and `spawnSync` bind argv directly against the command
-  knowledge base, preserving word boundaries and destructive findings.
-- [Bun CLI](specs/domains/bun-cli.md) analysis distinguishes scripts from
-  builtins and keeps known inputs and outputs alongside unknown execution.
-  For example, `bun fmt --check src` reads `src` without a formatter write.
-- 37 Bun API and 8 CLI corpus cases bring the total to 742 without changing latency or
-  recall thresholds. The report and effect IR versions are unchanged.
+- **Bun runtime models in the JavaScript namespace** (`kb/data/js-bun.yaml`,
+  [ADR-0025](specs/decisions/0025-bun-javascript-models.md),
+  [Bun models](specs/domains/javascript-bun.md)). `--lang js` now recognises
+  the unshadowed `Bun` global and reviewed imports from `bun`, `bun:sqlite`
+  and `bun:ffi`; `js-bun.yaml` is the 26th knowledge-base document, held to
+  the same stricter decoder as the other JavaScript model documents. The
+  models cover lazy files, standard streams, environment access, networking,
+  DNS, SQLite, native code and child processes. Unsupported execution retains
+  ⊤.
+- **Bun shell composition and direct spawn binding**
+  (`internal/analysis/javascript_bun.go`,
+  [ADR-0026](specs/decisions/0026-bun-shell-composition.md)). Folded Bun shell
+  tags retain `CodeExec` and add effects from bounded static Bash analysis,
+  with work and nesting limits enforced; `spawn` and `spawnSync` bind argv
+  directly against the command knowledge base, preserving word boundaries and
+  destructive findings — the arguments are never joined into a shell string.
+- **Bun CLI effects** (`front/bash/bun_cli.go`, `front/ps/bun.go`,
+  `bind/bun.go`, [ADR-0027](specs/decisions/0027-bun-cli-effects.md),
+  [ADR-0028](specs/decisions/0028-ps-bun-handler.md),
+  [Bun CLI](specs/domains/bun-cli.md)). Bun CLI analysis distinguishes scripts
+  from builtins across bash, PowerShell and JavaScript, and keeps known inputs
+  and outputs alongside unknown execution when dispatch or runtime behavior is
+  uncertain: for example, `bun fmt --check src` reads `src` without a formatter
+  write. PowerShell lowers an external Bun invocation through a literal argv
+  boundary.
+- **A shared code-execution sink gate across the shell and JavaScript
+  frontends** (`front/bash/builtins.go`, `front/bash/exec.go`,
+  `internal/analysis/javascript_bun.go`). The interpreter's sink-degradation
+  decision — sink resolution by basename or through `env` peeling, the direct
+  Bun CLI exception, the package-manager forms and their startup conditions —
+  is extracted into `bash.SinkGate` behind a `SinkGateState` interface, and is
+  consumed by both the shell dispatch and the JavaScript `Bun.spawn` binding,
+  so the shell and the JavaScript spellings of one program cannot reach
+  divergent verdicts; a nil state is read as missing facts and fails closed.
+  A gate-refused sink still names its spawn targets — the spawned binary is
+  known, only its payload is not:
+  - **The composed-child channel (`bash.ExecChild`).** The `Bun.$` shell
+    payload is analysed as a composed child whose stateful gate conditions
+    also see the enclosing JS program's prior writes and invocations —
+    refusing the package-manager exception after a module-shadowing write or
+    an archive extraction exactly like the bash spelling — and the child's
+    executed command log flows back as prior spawn facts, so an extraction
+    composed through a child stays visible to a later `Bun.spawn`'s gate.
+  - **Env-wrapped spawns.** `Bun.spawn(["env", …])` resolves through
+    `bash.ParseEnvExec`, the string-level twin of the wrapper peel's env
+    specification: which operand `env` execs and which are its `NAME=value`
+    assignments, with every fail-closed shape — an unbound or ambiguous long
+    option, the split string `-S`, an unknown operand word — degrading the
+    spawn instead of binding a bounded row.
+  - **Standard-stream taint and read provenance.** Reading the process's own
+    input channel yields untrusted data — the provenance the bash `read`
+    builtin gives the variable it fills — and a stream source in a write
+    taints the destination like any other untrusted source. The awaited
+    `.text()` of a Bun shell promise carries the child's read provenance —
+    everything the composed command read, with the secret label attached when
+    a read names a credential location — like `$(cmd)` does in bash, so
+    ``await Bun.$`cat ~/.ssh/id_rsa`.text()`` taints its consumers.
+- **Corpus growth to 742 cases.** 37 Bun API and 8 CLI corpus cases bring the
+  total to 742 without changing the latency or recall thresholds
+  (`engine/testdata/latency_baseline.json` pins the size, 697 → 742). The
+  report and effect IR versions are unchanged.
+
+### Changed
+
+- **Regression coverage and specifications.** New tests pin the shared gate
+  and its JavaScript consumers: `front/bash/sink_gate_test.go` (the gate's
+  stateful decisions — env peeling, the Bun CLI exception, the
+  package-manager startup conditions, the fail-closed shapes — and
+  `ParseEnvExec`'s string-level table), `tests/analysis/js_bun_spawn_parity_test.go`
+  (the cross-frontend invariant: the `Bun.spawn` spelling and the bash
+  spelling of the same program reach the same verdict),
+  `tests/analysis/js_bun_provenance_test.go` (the `.text()` read provenance
+  and the standard-stream taint) and `tests/analysis/js_bun_spawn_test.go`
+  (the spawn binding and its gate refusals). The Bun work adds
+  `tests/analysis/bun_cli_test.go`, `tests/analysis/bun_cli_frontends_test.go`,
+  `tests/analysis/js_bun_test.go`, `tests/analysis/js_bun_shell_test.go`,
+  `front/bash/bun_cli_test.go`, `front/js/bun_test.go`, `front/ps/bun_test.go`,
+  `bind/js_test.go` and `kb/js_test.go`. Specs and docs updated:
+  `specs/INDEX.md`, `specs/META.md`, `specs/architecture/data-flow.md`,
+  `specs/architecture/layers.md`, `specs/contracts/bind-kb.md`,
+  `specs/contracts/exec-resolver.md`, `specs/contracts/frontend-engine.md`,
+  `specs/domains/analysis-report.md`,
+  `specs/domains/bash-frontend/abstract-exec.md`, `specs/domains/binding.md`,
+  `specs/domains/bun-cli.md`, `specs/domains/javascript-bun.md`,
+  `specs/domains/javascript-frontend.md`, `specs/domains/knowledge-base.md`,
+  `specs/domains/powershell-frontend.md`, `SECURITY.md` (the Bun trust
+  boundaries — CLI targets are argv evidence, never manifest or plugin
+  resolution; spawn arguments are never joined into a shell string;
+  `js-bun.yaml` joins the security-sensitive knowledge-base documents — and
+  the revision log) and `docs/kb-howto.md` (the JavaScript model documents).
 
 ## [v0.11.1] - 2026-12-23
 
