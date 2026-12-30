@@ -744,12 +744,6 @@ func (f EnvExecForm) Execs() bool {
 	return f.Wrapped && !f.Unresolved && f.Command >= 0
 }
 
-// RunsNothing reports whether env names no operand to exec (the bare
-// environment-dump spelling) with a statically understood option run.
-func (f EnvExecForm) RunsNothing() bool {
-	return f.Wrapped && !f.Unresolved && f.Command < 0
-}
-
 // EnvExecForm resolves the operand an env-prefixed invocation execs, over
 // plain string operands. The scan is the string-level twin of the wrapper
 // peel's env specification (normalize.go): env's option run is consumed
