@@ -191,7 +191,8 @@ func (out *JSResult) bunPath(call js.Call, model *kb.JSCall, ctx JSContext, kind
 		out.Resolution.Reason = "unknown Bun filesystem path or receiver"
 	}
 	taint := v.Taint
-	if kind == engine.KindFSRead {
+	switch kind {
+	case engine.KindFSRead:
 		if stream {
 			// Standard-stream content arrives from outside the program —
 			// the process's own input channel — so reading it yields
@@ -204,7 +205,7 @@ func (out *JSResult) bunPath(call js.Call, model *kb.JSCall, ctx JSContext, kind
 			taint = jsReadTaint(taint, target)
 		}
 		out.Resolution.Value.Taint = out.Resolution.Value.Taint.Join(taint)
-	} else if kind == engine.KindFSWrite {
+	case engine.KindFSWrite:
 		taint = taint.Join(source)
 	}
 	if stream {

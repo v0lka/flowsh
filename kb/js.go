@@ -231,7 +231,7 @@ func (c JSCall) validate() error {
 		return fmt.Errorf("filesystem selectors not allowed for %s", c.Operation)
 	}
 	if c.Return == "fileref" {
-		if c.Operation != "stdio" && !(c.Operation == "filesystem" && c.Style == "sync" && c.MinArgs >= 1 && len(c.Effects) == 0) {
+		if c.Operation != "stdio" && (c.Operation != "filesystem" || c.Style != "sync" || c.MinArgs < 1 || len(c.Effects) != 0) {
 			return fmt.Errorf("fileref requires stdio or a lazy synchronous filesystem path")
 		}
 	} else if !slices.Contains([]string{"unknown", "undefined", "content", "boolean"}, c.Return) {

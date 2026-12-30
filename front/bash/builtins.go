@@ -91,7 +91,7 @@ func PackageManagerForm(name string, argv []string) bool {
 		}
 		// Only retain the legacy --cwd prefix, not runtime switches
 		// whose operands could look like package commands.
-		if form.Ambiguous && !(len(argv) >= 3 && argv[0] == "--cwd" && argv[2] == form.Command) {
+		if form.Ambiguous && (len(argv) < 3 || argv[0] != "--cwd" || argv[2] != form.Command) {
 			return false
 		}
 		for _, arg := range form.Args {

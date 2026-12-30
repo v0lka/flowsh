@@ -6,6 +6,7 @@ import (
 	"unicode"
 
 	"github.com/odvcencio/gotreesitter"
+
 	"github.com/v0lka/flowsh/engine"
 )
 
