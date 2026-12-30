@@ -6,7 +6,7 @@ This component is the frontend's transfer-function engine: it walks the parsed s
 
 ## Key Files
 
-- `front/bash/exec.go` — the interpreter: `Resolver`, `ExecResult`, bounds, `interp`, `Exec`/`ExecBash`/`ExecWithVars`, statement/command execution, pipelines, control flow, redirections, substitution capture, dispatch, and the ⊤/budget machinery.
+- `front/bash/exec.go` — the interpreter: `Resolver`, `ExecResult`, bounds, `interp`, `Exec`/`ExecBash`/`ExecWithVars`/`ExecChild` (the composed-child production entry, [exec-resolver contract](../../contracts/exec-resolver.md)), statement/command execution, pipelines, control flow, redirections, substitution capture, dispatch, and the ⊤/budget machinery.
 - `front/bash/expand.go` — Σ (`State`, `Var`, `NewState`, `Clone`, `joinStates`), the expansion configuration (`newCfg`), word expansion (`expandFields`/`expandLiteral`), static knownness (`wordKnown`/`partKnown`/`paramKnown`/`arithKnown`), the numeric-class predicates (`numericParam`/`knownParamText`/`numericConfinedDir`) and taint (`wordTaint`/`partTaint`).
 - `front/bash/builtins.go` — the sink set (matched by basename through `commandBase`, `env`-resolved through `envSink`, exported for the binder as `IsCodeExecutionSink`), code-executing/shell-only builtins, stdout folding (`stdoutOf`, `echoOut`, `printfOut`, `base64Out`) and builtin state transfer (`builtinState`).
 - `front/bash/glob.go` — the bash-faithful glob matcher (`globMatch`) used by `caseMatch`: `*` matches any run of characters *including* `/`, `?` any single one, `[…]` classes with `!`/`^` negation, ranges and POSIX classes; extglob and collating/equivalence symbols report *not faithfully decidable*, so the arm is treated as possibly matching.
@@ -110,6 +110,12 @@ dispatch(name, nameOK, nameQuoted, argv, cmd, effStart)
        also startup-safe (`packageManagerStartupBounded`):
        `bun add …` / `python -m pip install …` fall through to step 11
        (the sink name's own resolution is guarded before any `-c`/stdin walk)
+     [The whole step-5 condition is the exported `SinkGate` — the one shared
+     predicate the JavaScript Bun.spawn facade also consumes — with the
+     stateful questions read through the `SinkGateState` interface the
+     interpreter implements; a composed child program (`ExecChild`) answers
+     them against the enclosing program's observed effects and prior
+     invocations as well as its own.]
   6. stdinFed && stdinCodeClient(name, argv)?
                                   → ⊤ "command language on standard input to …";
                                     ssh (stdinClientKeepsRow) and the deferred
@@ -144,7 +150,7 @@ A word whose dynamic parts are all numeric-class (`$?`, `${PIPESTATUS[*]}`, `${#
 
 ### Host-seeded bindings (`ExecWithVars`)
 
-`ExecWithVars` runs `Exec` with the abstract state pre-seeded from a host-supplied `map[string]string`: bindings the embedding host knows from its own context (a session temp directory, a workspace root) that the script text alone does not determine. Each becomes a set, statically-known variable — exactly the state a literal in-script assignment produces — so later `$name` reads (and paths built from them) resolve concretely. Empty names and readonly collisions (the seeded status parameters) are skipped; an in-script assignment overrides a seed from the point it executes. A nil/empty table reproduces plain `Exec`.
+`ExecWithVars` runs `Exec` with the abstract state pre-seeded from a host-supplied `map[string]string`: bindings the embedding host knows from its own context (a session temp directory, a workspace root) that the script text alone does not determine. Each becomes a set, statically-known variable — exactly the state a literal in-script assignment produces — so later `$name` reads (and paths built from them) resolve concretely. Empty names and readonly collisions (the seeded status parameters) are skipped; an in-script assignment overrides a seed from the point it executes. A nil/empty table reproduces plain `Exec`. The production facade enters through `ExecChild`, which runs this same execution with the enclosing program's prior facts appended (`priorEffs`/`priorCmds`, the composed-child channel of the [exec-resolver contract](../../contracts/exec-resolver.md)); `ExecWithVars` itself is consumed by tests.
 
 ### Taint
 

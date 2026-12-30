@@ -131,13 +131,16 @@ two call sites are:
 
 - `bind.BindBash` (`bind/bind.go`) adapts a frontend command into the
   binder's own normalized call; and
-- `internal/analysis.analyzeBash` (`internal/analysis/analyze.go`) injects a
-  closure that runs `b.BindBash(cmd, prog)` and, before returning the
-  `Resolution{Effects, Derivations}`, aggregates the per-call resolution view,
-  the distinct command calls, the matched destructive findings (their severity
-  joined into a raise-only destructiveness) and the binder notes. It passes
-  that closure as the resolver when it calls
-  `bash.ExecWithVars(v, sourceName(root, "script"), src, resolver, vars)`.
+- `internal/analysis.analyzeBash` (`internal/analysis/analyze.go`, delegating
+  through `analyzeBashChild`) injects a closure that runs `b.BindBash(cmd, prog)`
+  and, before returning the `Resolution{Effects, Derivations}`, aggregates the
+  per-call resolution view, the distinct command calls, the matched destructive
+  findings (their severity joined into a raise-only destructiveness) and the
+  binder notes. It passes that closure as the resolver when it calls
+  `bash.ExecChild(v, sourceName(root, "script"), src, resolver, vars,
+  priorEffs, priorCmds)` (no prior facts for a top-level program; a composed
+  child shell program — the `Bun.$` payload — passes the enclosing program's
+  observed effects and prior invocations).
 
 `Resolver` being nil disables command binding; the shell then reports only its
 own intrinsic effects (`front/bash/exec.go`: "Passing nil disables command

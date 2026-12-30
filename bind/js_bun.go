@@ -192,7 +192,15 @@ func (out *JSResult) bunPath(call js.Call, model *kb.JSCall, ctx JSContext, kind
 	}
 	taint := v.Taint
 	if kind == engine.KindFSRead {
-		if !stream {
+		if stream {
+			// Standard-stream content arrives from outside the program —
+			// the process's own input channel — so reading it yields
+			// untrusted data, the provenance the bash read builtin gives the
+			// variable it fills from the same channel. A stream source in
+			// write then taints the destination like any other untrusted
+			// source.
+			taint = taint.Join(engine.TaintOf(engine.TaintUntrusted))
+		} else {
 			taint = jsReadTaint(taint, target)
 		}
 		out.Resolution.Value.Taint = out.Resolution.Value.Taint.Join(taint)

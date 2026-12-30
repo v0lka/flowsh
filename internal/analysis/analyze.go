@@ -422,6 +422,21 @@ func (a *Analyzer) AnalyzeWith(lang Lang, src string, opts Options) *Report {
 // or a stdin/argument marker); vars optionally seeds host-known variable
 // bindings into the initial abstract state.
 func (a *Analyzer) analyzeBash(v bash.Variant, lang Lang, src, root string, vars map[string]string) *Report {
+	rep, _ := a.analyzeBashChild(v, lang, src, root, vars, nil, nil)
+	return rep
+}
+
+// analyzeBashChild is analyzeBash for a composed child shell program: the
+// child's own statements, effect fold and state, with the enclosing program's
+// observed effects and prior invocations visible to the stateful gate
+// conditions (bash.ExecChild) — the Bun.$ composition, whose payload runs in
+// the same working directory after the JS program's own writes. It also
+// returns the child's executed command log (the ExecResult's resolved
+// invocations): the enclosing JavaScript analysis records it as prior spawn
+// facts, so a composed Bun.$ shell extraction (tar -xf …) is visible to a
+// later spawn's sink gate exactly as the `Bun.spawn(["tar",…])` and bash
+// spellings of the same extraction are.
+func (a *Analyzer) analyzeBashChild(v bash.Variant, lang Lang, src, root string, vars map[string]string, priorEffs []engine.Effect, priorCmds []*bash.Command) (*Report, []*bash.Command) {
 	var (
 		res         *bash.ExecResult
 		agg         aggregatedResolution
@@ -443,10 +458,10 @@ func (a *Analyzer) analyzeBash(v bash.Variant, lang Lang, src, root string, vars
 	)
 	if a == nil || a.binder == nil {
 		noResolver = true
-		res = bash.ExecWithVars(v, sourceName(root, "script"), src, nil, vars)
+		res = bash.ExecChild(v, sourceName(root, "script"), src, nil, vars, priorEffs, priorCmds)
 	} else {
 		b := a.binder
-		res = bash.ExecWithVars(v, sourceName(root, "script"), src, func(cmd *bash.Command, prog *bash.Program) bash.Resolution {
+		res = bash.ExecChild(v, sourceName(root, "script"), src, func(cmd *bash.Command, prog *bash.Program) bash.Resolution {
 			br := b.BindBash(cmd, prog)
 			agg.observe(br.Resolution)
 			// The resolver callback fires once per abstract execution, so a
@@ -459,7 +474,7 @@ func (a *Analyzer) analyzeBash(v bash.Variant, lang Lang, src, root string, vars
 			destructive = append(destructive, destructiveFindings(br.Destructive)...)
 			binderNotes = append(binderNotes, br.Notes...)
 			return bash.Resolution{Effects: br.Effects, Derivations: br.Derivations}
-		}, vars)
+		}, vars, priorEffs, priorCmds)
 	}
 
 	raw := res.Effects
@@ -536,7 +551,7 @@ func (a *Analyzer) analyzeBash(v bash.Variant, lang Lang, src, root string, vars
 	// as a destructiveness dimension.
 	rep.Score.Destructiveness = rep.Score.Destructiveness.Join(kbDestruct)
 	rep.Score.Grade = rep.Score.Grade.Join(kbDestruct)
-	return rep
+	return rep, res.Cmds
 }
 
 // bindPSBun receives already resolved external argv, not shell source.

@@ -262,6 +262,70 @@ func parsePythonModuleForm(argv []string) (pythonModuleSpec, bool) {
 // isPipModule reports whether module names the pip package manager.
 func isPipModule(module string) bool { return module == "pip" || module == "pip3" }
 
+// SinkGateState supplies the execution state the sink gate's package-manager
+// exception reads from the analysing frontend. Both dispatch paths that admit
+// the exception implement it with their own facts: the shell interpreter from
+// its Σ, its effect log and its command log; the JavaScript Bun.spawn facade
+// (internal/analysis) from the JS program's accumulated effects and prior
+// spawn invocations. Implementations must be safe on a nil receiver or a nil
+// interface: the gate treats missing state as unknown (fail closed).
+type SinkGateState interface {
+	// StdinFed reports whether the invocation's standard input is fed by the
+	// analysed program itself (a pipe, heredoc or redirection): a stdin-fed
+	// bun invocation is the runtime, not the CLI.
+	StdinFed() bool
+	// PythonStartupEnvSet reports whether any PYTHON* variable is in scope
+	// with a value the module-run analysis does not model; a known empty
+	// PYTHONPATH clears the search path and does not count.
+	PythonStartupEnvSet() bool
+	// WorkingDirKnown reports whether the tracked working directory is known
+	// and unambiguous (no CDPATH alternatives): CPython's -m resolution
+	// searches it first.
+	WorkingDirKnown() bool
+	// PythonModuleShadowed reports whether an earlier action of the analysed
+	// program could have placed a module-shadowing file — a content or
+	// metadata write naming the module, a write into the directory itself,
+	// or an archive extraction into it — where the tracked working
+	// directory's -m resolution looks first.
+	PythonModuleShadowed(module string) bool
+}
+
+// sinkGateNoState is the missing-state stand-in: without execution facts the
+// package-manager exception is refused (the tracked working directory is not
+// known), so a caller that cannot supply state keeps the conservative
+// verdict rather than binding the interpreter's bounded row.
+type sinkGateNoState struct{}
+
+func (sinkGateNoState) StdinFed() bool                   { return false }
+func (sinkGateNoState) PythonStartupEnvSet() bool        { return true }
+func (sinkGateNoState) WorkingDirKnown() bool            { return false }
+func (sinkGateNoState) PythonModuleShadowed(string) bool { return false }
+
+// StdinFed exposes the interpreter's stdin-fed fact to the shared sink gate.
+func (it *interp) StdinFed() bool { return it.stdinFed }
+
+// PythonStartupEnvSet exposes the Σ scan to the shared sink gate.
+func (it *interp) PythonStartupEnvSet() bool { return it.pythonStartupEnvSet() }
+
+// WorkingDirKnown exposes the tracked-working-directory fact to the shared
+// sink gate: PWD is known and no CDPATH alternative is tracked.
+func (it *interp) WorkingDirKnown() bool {
+	return it.state.PWD != "" && len(it.state.CwdAlt) == 0
+}
+
+// PythonModuleShadowed applies the shared module-shadowing rule to the
+// interpreter's own evidence — its effect log and its command log — plus, for
+// a composed child (ExecChild), the enclosing program's observed effects and
+// prior invocations: a parent's write or archive extraction places the
+// shadowing file just as the child's own would.
+func (it *interp) PythonModuleShadowed(module string) bool {
+	cwd := path.Clean(it.state.PWD)
+	if ModuleShadowingWrite(module, cwd, it.effs) || ArchiveExtractsIntoPWD(it.cmds, cwd) {
+		return true
+	}
+	return ModuleShadowingWrite(module, cwd, it.priorEffs) || ArchiveExtractsIntoPWD(it.priorCmds, cwd)
+}
+
 // packageManagerStartupBounded reports whether a package-manager sink form is
 // safe to bind without CPython's startup or module-resolution running attacker
 // code first. Only the Python module form has those channels: CPython imports
@@ -271,7 +335,10 @@ func isPipModule(module string) bool { return module == "pip" || module == "pip3
 // (unless the invocation isolates the environment with -E/-I), and when the
 // tracked working directory is unknown or the program itself wrote a
 // module-shadowing file into it (unless -P/-I keeps the cwd off sys.path).
-func (it *interp) packageManagerStartupBounded(name string, argv []string) bool {
+// The stateful conditions are read through SinkGateState, so every dispatch
+// path that admits the exception — the shell dispatch and the JavaScript
+// Bun.spawn gate — applies the same ones.
+func packageManagerStartupBounded(name string, argv []string, st SinkGateState) bool {
 	switch commandBase(name) {
 	case "python", "python2", "python3":
 	default:
@@ -281,16 +348,16 @@ func (it *interp) packageManagerStartupBounded(name string, argv []string) bool 
 	if !ok {
 		return true
 	}
-	if !spec.ignoreEnv && it.pythonStartupEnvSet() {
+	if !spec.ignoreEnv && st.PythonStartupEnvSet() {
 		return false
 	}
 	if spec.safePath {
 		return true
 	}
-	if it.state.PWD == "" || len(it.state.CwdAlt) > 0 {
+	if !st.WorkingDirKnown() {
 		return false
 	}
-	return !it.pythonModuleShadowed(spec.module)
+	return !st.PythonModuleShadowed(spec.module)
 }
 
 // pythonStartupEnvSet reports whether any PYTHON* variable is set in Σ: CPython
@@ -311,19 +378,20 @@ func (it *interp) pythonStartupEnvSet() bool {
 	return false
 }
 
-// pythonModuleShadowed reports whether an earlier filesystem write of this
-// program could have placed a module-shadowing file where CPython's -m
-// resolution looks first (the tracked working directory): pip.py, a pip
-// package, sitecustomize/usercustomize. A write to an unknown path could be
-// such a file, so it counts too.
-func (it *interp) pythonModuleShadowed(module string) bool {
+// ModuleShadowingWrite reports whether a filesystem write or metadata change
+// among effs could have placed a module-shadowing file where CPython's -m
+// resolution looks first (the tracked working directory cwd): the module
+// itself, the module's package, sitecustomize/usercustomize. A write to an
+// unknown path could be such a file, so it counts too. Exported so the
+// JavaScript Bun.spawn gate applies the same rule to the JS program's own
+// effect log.
+func ModuleShadowingWrite(module, cwd string, effs []engine.Effect) bool {
 	shadow := map[string]bool{
 		module: true, module + ".py": true, module + "/__init__.py": true,
 		"sitecustomize": true, "sitecustomize.py": true,
 		"usercustomize": true, "usercustomize.py": true,
 	}
-	cwd := path.Clean(it.state.PWD)
-	for _, e := range it.effs {
+	for _, e := range effs {
 		// A module shadow can also be created without a content write: `ln -s
 		// /tmp/evil.py pip.py` is an FSMeta effect, and a symlink or directory
 		// creation at the shadow path is enough for CPython's -m resolution.
@@ -363,17 +431,19 @@ func (it *interp) pythonModuleShadowed(module string) bool {
 			}
 		}
 	}
-	return it.archiveExtractsIntoPWD(cwd)
+	return false
 }
 
-// archiveExtractsIntoPWD reports whether an earlier tar/unzip invocation in
-// this execution extracts member files into the tracked working directory
-// without naming a different destination. The archive members' names are not
-// visible to the analysis, so one of them may be pip.py or sitecustomize.py;
-// treating the extraction as a possible cwd entry write is the fail-closed
-// reading of the same directory-scope rule as `cp ... .`.
-func (it *interp) archiveExtractsIntoPWD(cwd string) bool {
-	for _, c := range it.cmds {
+// ArchiveExtractsIntoPWD reports whether an earlier tar/unzip invocation among
+// cmds extracts member files into the tracked working directory cwd without
+// naming a different destination. The archive members' names are not visible
+// to the analysis, so one of them may be pip.py or sitecustomize.py; treating
+// the extraction as a possible cwd entry write is the fail-closed reading of
+// the same directory-scope rule as `cp ... .`. Exported so the JavaScript
+// Bun.spawn gate applies the same rule to the JS program's prior spawn
+// invocations.
+func ArchiveExtractsIntoPWD(cmds []*Command, cwd string) bool {
+	for _, c := range cmds {
 		if c == nil {
 			continue
 		}
@@ -596,6 +666,170 @@ func envSink(argv []string) string {
 		return ""
 	}
 	return ""
+}
+
+// SinkGate reports whether an invocation of name with argv operands must
+// degrade as a code-execution sink instead of binding the sink's bounded
+// knowledge-base row. It is the shared sink gate: the shell dispatch consumes
+// it with the interpreter as the state (exec.go), and the JavaScript
+// Bun.spawn binding consults it directly (internal/analysis), so the
+// invariant — a sink operand never binds the interpreter's bounded signature —
+// is enforced in one place and cannot diverge between the paths. The
+// composition is the shell dispatch's own:
+//
+//   - the effective sink is resolved as sinkName resolves it — by basename
+//     for a path-qualified interpreter, through env peeling for an
+//     env-wrapped one (EnvExecForm, so the gate and the package-manager
+//     exception read the interpreter's own words rather than env's option
+//     run);
+//   - an env option run that is not statically understood fails closed;
+//   - the bounded exceptions apply: the direct Bun CLI spellings the Bun CLI
+//     dispatch owns (a parseable subcommand, including the package-manager
+//     `pm` forms, and only when the invocation's stdin is not fed by the
+//     program), and the sink's declared package-manager forms (`bun add …`,
+//     `python -m pip …`) — the latter only when the package-manager startup
+//     conditions hold in st (packageManagerStartupBounded).
+//
+// A nil state is read as missing facts and fails closed.
+func SinkGate(name string, argv []string, st SinkGateState) bool {
+	if st == nil {
+		st = sinkGateNoState{}
+	}
+	if commandBase(name) == "env" {
+		form := ParseEnvExec(name, argv)
+		if form.Unresolved {
+			return true
+		}
+		if !form.Execs() {
+			return false
+		}
+		name, argv = argv[form.Command], argv[form.Command+1:]
+	}
+	if commandBase(name) == "bun" && !st.StdinFed() && ParseBunCLI(name, argv).Command != "" {
+		return false
+	}
+	if sinkName(name, argv) == "" {
+		return false
+	}
+	if !PackageManagerForm(name, argv) {
+		return true
+	}
+	return !packageManagerStartupBounded(name, argv, st)
+}
+
+// EnvExecForm is the resolved form of an env-prefixed invocation: which
+// operand word env execs and which operand words are its NAME=value
+// assignments. All indices address the invocation's operand list — the argv
+// words after the env name itself.
+type EnvExecForm struct {
+	// Wrapped reports whether the invocation is env-prefixed at all (matched
+	// by basename, so a path-qualified spelling counts).
+	Wrapped bool
+	// Command is the operand index env execs, or -1 when env names no
+	// operand — the bare environment-dump spelling (`env`, `env -i`,
+	// `env FOO=1`).
+	Command int
+	// Assigns are the operand indices of env's NAME=value assignments, in
+	// order.
+	Assigns []int
+	// Unresolved reports that env's own option run is not statically
+	// understood — an option word that binds to no single long option, or
+	// the split string whose value is itself the command line env runs — so
+	// the invocation is not known to name a bounded command at all.
+	Unresolved bool
+}
+
+// Execs reports whether env execs a statically resolved operand.
+func (f EnvExecForm) Execs() bool {
+	return f.Wrapped && !f.Unresolved && f.Command >= 0
+}
+
+// RunsNothing reports whether env names no operand to exec (the bare
+// environment-dump spelling) with a statically understood option run.
+func (f EnvExecForm) RunsNothing() bool {
+	return f.Wrapped && !f.Unresolved && f.Command < 0
+}
+
+// EnvExecForm resolves the operand an env-prefixed invocation execs, over
+// plain string operands. The scan is the string-level twin of the wrapper
+// peel's env specification (normalize.go): env's option run is consumed
+// first — a value-taking option consumes the following word as its value, a
+// GNU getopt_long abbreviation resolves to the canonical option, `--` and
+// `-` end the run — then its NAME=value assignments are collected, and the
+// first remaining operand is the command env execs with the rest as that
+// command's argv. Every fail-closed shape of the shell frontend's own peel is
+// unresolvable here too: an option word that binds to no single long option
+// (the wrapper consumes the line, the executor degrades to ⊤), the split
+// string (`-S`, `--split-string`, any abbreviation or short cluster — its
+// value is the command line env runs), and an empty operand word (the
+// caller's marker for a word that is not statically known). A name that is
+// not env (by basename) is its own effective command: the zero form, with
+// Wrapped false.
+//
+// The JavaScript Bun.spawn facade uses this form so an env-prefixed spawn
+// resolves exactly like the shell normalization peel resolves the `env
+// python …` spelling: the child binds the operand's row (env's assignments
+// lower through the binder's environment channel), and the shared sink gate
+// reads the interpreter's own words instead of env's option run.
+func ParseEnvExec(name string, argv []string) EnvExecForm {
+	if commandBase(name) != "env" {
+		return EnvExecForm{}
+	}
+	form := EnvExecForm{Wrapped: true, Command: -1}
+	spec := wrapperSpecs[WrapEnv]
+	i := 0
+	// The option run: env's own options and their values.
+	for i < len(argv) {
+		a := argv[i]
+		if a == "" {
+			form.Unresolved = true
+			return form
+		}
+		if a == "--" || a == "-" {
+			i++
+			break
+		}
+		if spec.splitString && envSplitStringOption(a) {
+			form.Unresolved = true
+			return form
+		}
+		if spec.unboundLongOption(a) {
+			form.Unresolved = true
+			return form
+		}
+		if !strings.HasPrefix(a, "-") {
+			break // a non-option word ends the option run
+		}
+		if spec.valueOption(a) && i+1 < len(argv) {
+			// The value word is consumed whether or not the caller knows it
+			// ("" is the unknown marker), exactly as the peel consumes a
+			// dynamic value into its "@" placeholder.
+			i += 2
+			continue
+		}
+		i++
+	}
+	// The assignment run: env's NAME=value operands.
+	for i < len(argv) {
+		a := argv[i]
+		if a == "" {
+			form.Unresolved = true
+			return form
+		}
+		if _, _, ok := splitEq(a); !ok {
+			break
+		}
+		form.Assigns = append(form.Assigns, i)
+		i++
+	}
+	if i < len(argv) {
+		if argv[i] == "" {
+			form.Unresolved = true
+			return form
+		}
+		form.Command = i
+	}
+	return form
 }
 
 // interpreterArgs returns the interpreter's own arguments within a

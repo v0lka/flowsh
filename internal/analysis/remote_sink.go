@@ -79,7 +79,7 @@ func applyRemoteWriteSinks(effects []engine.Effect) []engine.Effect {
 	if len(hosts) == 0 && !unresolved {
 		return effects
 	}
-	payload := remoteSinkPayload(effects)
+	payload := readProvenance(effects)
 	sort.Strings(hosts)
 	for _, host := range hosts {
 		e := engine.Effect{
@@ -111,11 +111,13 @@ func applyRemoteWriteSinks(effects []engine.Effect) []engine.Effect {
 	return normalizeEffects(effects)
 }
 
-// remoteSinkPayload is the provenance the remote write carries: everything the
-// command reads, with the secret label attached when a read names a credential
-// location — the same join bind.taintEgress applies to a declared egress
-// destination, so a remote copy of a credential file pairs like an upload.
-func remoteSinkPayload(effects []engine.Effect) engine.Taint {
+// readProvenance is the taint of data a command's output carries: everything
+// the command reads, with the secret label attached when a read names a
+// credential location — the same join bind.taintEgress applies to a declared
+// egress destination, so a remote copy of a credential file pairs like an
+// upload, and a Bun shell promise settling to the command's standard output
+// taints its consumers like $(cat …) does.
+func readProvenance(effects []engine.Effect) engine.Taint {
 	payload := engine.TaintBottom()
 	for _, e := range effects {
 		switch e.Kind {

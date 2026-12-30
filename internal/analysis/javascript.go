@@ -15,6 +15,10 @@ const maxJSMetadata = 1024
 // analyzeJS evaluates src with the injected JS binder.
 func (a *Analyzer) analyzeJS(src string, opts Options) *Report {
 	jsCtx, validCtx := jsContext(opts.JavaScript)
+	// The Bun.spawn sink gate's stateful conditions read the program's facts
+	// (jsSpawnFacts): the JS effects resolved so far and the earlier spawn
+	// invocations, accumulated in resolution order.
+	spawnFacts := newJSSpawnFacts(jsCtx, validCtx)
 	var (
 		agg         aggregatedResolution
 		calls       []CommandCall
@@ -33,10 +37,11 @@ func (a *Analyzer) analyzeJS(src string, opts Options) *Report {
 			bound = a.binder.BindJS(call, jsCtx)
 			switch bound.Binding.Resolution.Name {
 			case "bun.spawn", "bun.spawnSync":
-				a.bindBunSpawn(call, &bound)
+				a.bindBunSpawn(call, &bound, spawnFacts)
 			}
 		}
 		if call.Kind == "module" || call.Kind == "property" {
+			spawnFacts.observe(bound.Resolution.Effects)
 			return bound.Resolution
 		}
 		if max(len(sites), len(calls), len(notes), len(destructive)) >= maxJSMetadata {
@@ -53,7 +58,7 @@ func (a *Analyzer) analyzeJS(src string, opts Options) *Report {
 			args[i] = arg.Projection()
 		}
 		calls = appendCall(calls, seenCalls, CommandCall{Invoked: call.Callee, Resolved: res.Name, Args: args})
-		if child := a.composeBunShell(call, &bound); child != nil {
+		if child := a.composeBunShell(call, &bound, spawnFacts); child != nil {
 			remaining := maxJSMetadata - len(destructive)
 			destructive = append(destructive, child.Destructive[:min(remaining, len(child.Destructive))]...)
 		}
@@ -62,6 +67,10 @@ func (a *Analyzer) analyzeJS(src string, opts Options) *Report {
 		destructive = append(destructive, found[:min(len(found), maxJSMetadata-len(destructive))]...)
 		bn := bound.Binding.Notes
 		notes = append(notes, bn[:min(len(bn), maxJSMetadata-len(notes))]...)
+		// The resolved call's effects — including a composed Bun.$ shell
+		// child's effects, which composeBunShell appended to the resolution —
+		// become prior facts for a later spawn's sink gate.
+		spawnFacts.observe(bound.Resolution.Effects)
 		return bound.Resolution
 	}
 	res := js.AnalyzeWith(sourceName(opts.Root, "script"), src, resolver)

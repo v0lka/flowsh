@@ -207,8 +207,11 @@ the language:
 
 ```
  analyzeBash (analyze.go)                    analyzePS (analyze.go)
-   res := bash.ExecWithVars(v, source,            prog := ps.Parse(sourceName(root, "flowsh"), src)
-         src, resolver, vars)                     res  := ps.LowerWith(prog, opts)
+   res := bash.ExecChild(v, source,               prog := ps.Parse(sourceName(root, "flowsh"), src)
+         src, resolver, vars,                     res  := ps.LowerWith(prog, opts)
+         priorEffs, priorCmds)
+       (no prior facts at the top level; the Bun.$
+         composed child passes the JS program's)
        resolver = b.BindBash(cmd,prog)
        → Resolution{Effects, Derivations}; the closure aggregates
          the resolution view, command calls, destructive
@@ -331,7 +334,8 @@ Features the code covers beyond the paths above, kept concise:
   WhyGaps invariant (every non-empty effect explained) for every input,
   including ⊤.
 - **Library-only options.** `Options.Vars` seeds the shell state host-side
-  (via `ExecWithVars`); `Options.JavaScript` supplies the offline home/cwd
+  (via `bash.ExecChild`'s `vars` argument — the host-seeding semantics
+  `ExecWithVars` names); `Options.JavaScript` supplies the offline home/cwd
   context (an invalid context ⇒ "home and cwd treated as unknown" note). The
   CLI exposes neither.
 - **Batch contract.** One command per line is enforced by degradation, not

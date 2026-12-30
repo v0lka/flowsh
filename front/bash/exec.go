@@ -152,6 +152,16 @@ type interp struct {
 	top    bool
 	reason string
 
+	// priorEffs and priorCmds hold the enclosing program's observed effects
+	// and prior invocations when this interpreter analyses a composed child
+	// program (ExecChild): the stateful conditions that read "an earlier
+	// action of this program" — the module-shadowing rule of the sink gate's
+	// package-manager exception — must see the parent's actions, not only the
+	// child's own statements. They are analysis inputs only and never join
+	// the child's effect fold, which the enclosing analysis already reports.
+	priorEffs []engine.Effect
+	priorCmds []*Command
+
 	budget int
 	depth  int
 	// loopDepth counts the enclosing loops; a break/continue is only consumed
@@ -457,12 +467,33 @@ func (it *interp) resolutionProgramExcluding(name string) *Program {
 // no command binding). Exec never panics: a parse failure, an internal error, or
 // an exhausted budget all degrade to a ⊤ result.
 func Exec(v Variant, name, src string, r Resolver) (res *ExecResult) {
-	return execVars(v, name, src, r, nil)
+	return execChild(v, name, src, r, nil, nil, nil)
 }
 
-// execVars is Exec with an optional host-supplied set of variable bindings
+// ExecWithVars is Exec with an optional host-supplied set of variable bindings
 // seeded into the initial abstract state (nil/empty reproduces Exec).
-func execVars(v Variant, name, src string, r Resolver, vars map[string]string) (res *ExecResult) {
+func ExecWithVars(v Variant, name, src string, r Resolver, vars map[string]string) (res *ExecResult) {
+	return execChild(v, name, src, r, vars, nil, nil)
+}
+
+// ExecChild is ExecWithVars for a composed child shell program: the child is
+// analysed as its own program (its own statements, effect fold and state),
+// while the stateful conditions that read "an earlier action of this program"
+// — the sink gate's module-shadowing rule, and the archive extraction it
+// includes — also see the enclosing program's observed effects and prior
+// invocations. The JavaScript Bun.$ facade uses it so
+// `Bun.write(Bun.file("pip.py"), …); Bun.$\`python -m pip install …\“
+// degrades exactly like the Bun.spawn and bash spellings of the same program:
+// the composed child runs in the same working directory after the enclosing
+// program's writes, so CPython's -m resolution sees them. The prior facts are
+// analysis inputs only — they do not join the child's effect fold, which the
+// enclosing analysis already reports.
+func ExecChild(v Variant, name, src string, r Resolver, vars map[string]string, priorEffs []engine.Effect, priorCmds []*Command) (res *ExecResult) {
+	return execChild(v, name, src, r, vars, priorEffs, priorCmds)
+}
+
+// execChild is the shared entry: Exec and ExecWithVars pass no prior facts.
+func execChild(v Variant, name, src string, r Resolver, vars map[string]string, priorEffs []engine.Effect, priorCmds []*Command) (res *ExecResult) {
 	var it *interp
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -492,16 +523,9 @@ func execVars(v Variant, name, src string, r Resolver, vars map[string]string) (
 	newNormalizer(src).fill(f, prog)
 
 	it = newInterpVars(src, prog, r, f, vars)
+	it.priorEffs, it.priorCmds = priorEffs, priorCmds
 	it.execStmts(f.Stmts)
 	return it.result()
-}
-
-// ExecWithVars is Exec with the abstract state pre-seeded from vars: host-known
-// variable bindings (a session temp directory, …) resolved before the first
-// statement runs, as though the script had assigned them literally. See
-// newInterpVars for the seeding semantics.
-func ExecWithVars(v Variant, name, src string, r Resolver, vars map[string]string) (res *ExecResult) {
-	return execVars(v, name, src, r, vars)
 }
 
 // ExecBash is Exec for the bash dialect.
@@ -3284,8 +3308,13 @@ func (it *interp) dispatch(name string, nameOK, nameQuoted bool, argv []string, 
 	// same binary (bun run/create, python script/-c) keeps the ⊤.
 	// Direct Bun invocations carry contextual effects through the resolver.
 	// Keep the interpreter sink for stdin flows and opaque dispatch.
-	bunCLI := commandBase(name) == "bun" && !it.stdinFed && ParseBunCLI(name, argv).Command != ""
-	if sink := sinkName(name, argv); sink != "" && !bunCLI && (!PackageManagerForm(name, argv) || !it.packageManagerStartupBounded(name, argv)) {
+	//
+	// The whole composition — sink resolution, the Bun CLI exception, the
+	// package-manager forms and their startup conditions, env peeling — is
+	// SinkGate, the one shared predicate: the JavaScript Bun.spawn binding
+	// consults the same gate (with its own SinkGateState facts), so the two
+	// dispatch paths cannot drift apart.
+	if SinkGate(name, argv, it) {
 		// The shell's command-hash state can shadow the sink name itself: after
 		// `PATH=/tmp/evil:$PATH` (hashOpaque) or `hash -p /tmp/evil sh` (an
 		// untrusted binding), `sh` is not the system shell whose `-c` payload or
@@ -3296,7 +3325,7 @@ func (it *interp) dispatch(name string, nameOK, nameQuoted bool, argv []string, 
 		if name, cmd, top = it.sinkResolutionTop(name, argv, cmd, effStart); top {
 			return nil
 		}
-		sink = sinkName(name, argv)
+		sink := sinkName(name, argv)
 		// Statically-known stdin delivered to a shell sink — a heredoc body
 		// (`sh <<EOF … EOF`, roadmap T0.4) or an echo/printf pipe — is code
 		// the analysis CAN bound: walk it so its effects surface beside the

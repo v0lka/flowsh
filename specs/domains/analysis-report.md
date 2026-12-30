@@ -225,9 +225,10 @@ Analyze(lang, src)                       analyze.go (package func)
                  ├─ lang == LangPOSIX ───────► analyzeBash(bash.POSIX, LangPOSIX, src, opts.Root, opts.Vars)
                  │
                  └─ otherwise (LangBash) ────► analyzeBash(bash.Bash, LangBash, src, opts.Root, opts.Vars)
-                          binder != nil → bash.ExecWithVars(v, sourceName(root, "script"), src, resolver, vars)
+                          binder != nil → bash.ExecChild(v, sourceName(root, "script"), src, resolver, vars, priorEffs, priorCmds)
                                  resolver = b.BindBash(cmd, prog) → Resolution{Effects, Derivations}
-                          (no binder → ExecWithVars(…, nil, vars); see the no-resolver backstop)
+                          (no binder → ExecChild(…, nil, vars, …); see the no-resolver backstop)
+                          (analyzeBash passes no prior facts; the Bun.$ composed child does)
                           then normalizeEffects → ComputeDestructiveness
                                               → ScoreEffects(effects, tokens...)
                  │
